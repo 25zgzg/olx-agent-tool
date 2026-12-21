@@ -675,6 +675,8 @@ def test_parse_olx_item_maps_api_fields():
         "biz": False,
         "d": "2026-12-19",
         "u": "https://www.olx.ua/d/uk/obyavlenie/x-ABC.html",
+        "code": "",
+        "search_url": "",
         "desc": "",
     }
 
@@ -1146,8 +1148,8 @@ def test_search_olx_single_query_tsv(monkeypatch, capsys):
     rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "Tesla P40"])
     assert rc == 0
     lines = out.strip().splitlines()
-    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tdesc"
-    assert lines[1] == "101\t15000UAH\t1554\t\tKyiv\tTesla P40\thttps://www.olx.ua/d/uk/obyavlenie/item-101.html\t"
+    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tcode\tdesc"
+    assert lines[1] == "101\t15000UAH\t1554\t\tKyiv\tTesla P40\thttps://www.olx.ua/d/uk/obyavlenie/item-101.html\t\t"
     assert lines[2].startswith("102\tn/a\t")
     assert err == ""
     assert "query=Tesla+P40" in calls[0]["url"]
@@ -1202,7 +1204,7 @@ def test_search_olx_batch_multiple_args_has_query_column_and_dedup(monkeypatch, 
     rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "alpha", "beta", "--concurrency", "2"])
     assert rc == 0
     lines = out.strip().splitlines()
-    assert lines[0] == "query\tid\tprice\tcat\tst\tcity\ttitle\turl\tdesc"
+    assert lines[0] == "query\tid\tprice\tcat\tst\tcity\ttitle\turl\tcode\tdesc"
     assert lines[1].startswith("alpha\t1\t")
     assert lines[2].startswith("alpha\t2\t")
     assert lines[3].startswith("beta\t3\t")
@@ -1245,7 +1247,7 @@ def test_search_olx_duplicate_queries_are_merged(monkeypatch, capsys):
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "same", "same"])
     assert rc == 0
     assert len(calls) == 1
-    assert out.splitlines()[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tdesc"
+    assert out.splitlines()[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tcode\tdesc"
 
 
 def test_search_olx_batch_error_isolation(monkeypatch, capsys):
@@ -1383,10 +1385,11 @@ def test_search_olx_tsv_sanitizes_tabs_and_newlines(monkeypatch, capsys):
     lines = out.strip().splitlines()
     assert len(lines) == 2
     cells = lines[1].split("\t")
-    assert len(cells) == 8
+    assert len(cells) == 9
     assert cells[4] == "Kyiv City"
     assert cells[5] == "Bad Title Line"
-    assert cells[7] == "Desc Tab Line"
+    assert cells[7] == ""
+    assert cells[8] == "Desc Tab Line"
 
 
 def test_search_olx_skips_malformed_items(monkeypatch, capsys):
@@ -1746,15 +1749,17 @@ def test_search_olx_tsv_desc_column_default_and_no_desc(monkeypatch, capsys):
 
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q"])
     assert rc == 0
-    lines = out.strip().splitlines()
-    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tdesc"
-    assert lines[1].split("\t")[7] == "Line one Two"
+    # splitlines without .strip(): an empty trailing `code`/`desc` cell keeps its tab
+    lines = out.splitlines()
+    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tcode\tdesc"
+    assert lines[1].split("\t")[8] == "Line one Two"
 
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--no-desc"])
     assert rc == 0
-    lines = out.strip().splitlines()
-    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl"
-    assert len(lines[1].split("\t")) == 7
+    lines = out.splitlines()
+    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tcode"
+    assert len(lines[1].split("\t")) == 8
+    assert lines[1].split("\t")[7] == ""
 
 
 def test_search_olx_json_desc_chars_truncation(monkeypatch, capsys):
@@ -2002,10 +2007,11 @@ def test_search_olx_no_desc_with_filters_matches_description(monkeypatch, capsys
 
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--no-desc", "--must-match", "secret-keyword"])
     assert rc == 0
-    lines = out.strip().splitlines()
-    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl"
+    lines = out.splitlines()
+    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tcode"
     assert len(lines) == 2
-    assert len(lines[1].split("\t")) == 7
+    assert len(lines[1].split("\t")) == 8
+    assert lines[1].split("\t")[7] == ""
 
     rc, out, _ = _run_cli(
         monkeypatch, capsys,

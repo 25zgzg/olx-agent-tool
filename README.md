@@ -6,7 +6,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea043)
-![Tests](https://img.shields.io/badge/tests-308%20passed-2ea043)
+![Tests](https://img.shields.io/badge/tests-327%20passed-2ea043)
 ![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20DNS-1f6feb)
 ![Status](https://img.shields.io/badge/status-active-brightgreen)
 
@@ -30,7 +30,7 @@ machine-parseable output (TSV / JSON) that costs AI agents as few tokens as poss
 - **Token-cheap output** — TSV by default for listings, compact JSON for structured data, with token estimates.
 - **Resilient scraping** — retries with backoff on 429/5xx, bot-challenge detection, and a 403 fallback to HTML JSON-LD.
 - **Agent-safe** — blocks private/local addresses (SSRF), flags prompt-injection hints, strips scripts/styles/ads.
-- **Offline test suite** — 308 tests with mocked HTTP, DNS and sleep; the network is never touched.
+- **Offline test suite** — 327 tests with mocked HTTP, DNS and sleep; the network is never touched.
 
 ## ⚡ Quick start
 
@@ -61,10 +61,12 @@ python olx_agent_tool.py gpu-watch --tier T1 --delay 0 --db olx_cache.db
 
 ### `search-olx` output
 
-Single query → `id  price  cat  st  city  title  url  desc` (TSV).
+Single query → `id  price  cat  st  city  title  url  code  desc` (TSV).
 Multiple queries → an extra leading `query` column; rows are deduplicated by offer id.
 
 Descriptions are included by default (full text, no truncation); pass `--no-desc` to omit the `desc` key/column, or `--desc-chars N` to cap them (`0` = unlimited, the default).
+
+`code` is the OLX short ID from the listing URL (`-ID11UZjS.html` → `ID11UZjS`, empty when absent); JSON rows keep the compact `u` key (unchanged contract, now tracking-cleaned) and add `code` and `search_url` (`https://www.olx.ua/uk/list/q-<code>/`, empty when no short ID). Offer URLs are cleaned of tracking params (`utm_*`, `search_reason`, `ref`, `fbclid`, `gclid`, …) while meaningful params (`page`, `sort`, …) are preserved. In TSV, rows without any price data (`html_links_fallback`) get an empty price cell instead of `n/a`. When the HTML fallback has no JSON-LD, anchor-link rows take titles from link text, then `aria-label`, `title`, URL slug, short ID; `--skip-promoted` drops links whose URL carries `search_reason=search|promoted` / `search_reason=promoted`.
 
 `--stats-only` replaces listings with price/category statistics (`count`, `priced`, `cur`, `min`, `max`, `avg`, `median`, `mid_range`/`p25-p75`, `cats`). When no offers carry a price (`priced == 0`), only `count`, `priced`, `cur` and `cats` are present — `min`/`max`/`avg`/`median`/`mid_range` are omitted. Multi-query JSON returns `{"total": ..., "by_query": {query: stats}}`; multi-query `--format tsv --stats-only` prints only the `total` line.
 
@@ -99,10 +101,11 @@ Descriptions are included by default (full text, no truncation); pass `--no-desc
 ```
 web_agent_tool.py            universal web/OLX parser CLI
 olx_agent_tool.py            GPU-focused OLX watcher CLI
-test_web_agent_tool.py       123 tests: HTTP layer, parsing, OLX, CLI
+test_web_agent_tool.py       145 tests: HTTP layer, parsing, OLX, CLI
 test_olx_agent_tool.py       115 tests: parser, filters, dedup, CLI
 test_web_agent_tool_batch.py  48 tests: batch search, parallelism, dedup
-conftest.py                  shared fixtures & offline HTTP/DNS mocks
+test_web_agent_tool_fixes.py  19 tests: fallback anchor titles, short ID/code, URL cleanup, TSV contract
+conftest.py                  shared fixtures & offline HTTP/DNS mocks (params-shaped make_offer, URL-fragment OLXRouter routes)
 run_tests.sh / run_tests.ps1 convenience test runners
 test_plan.md                 test plan & coverage map
 STATUS.md                    handoff: current state, next steps, repo snapshot
@@ -115,9 +118,10 @@ test.md                      original task notes / checklist
 python -m pytest test_web_agent_tool.py -q        # 145 passed
 python -m pytest test_olx_agent_tool.py -q        # 115 passed
 python -m pytest test_web_agent_tool_batch.py -q  # 48 passed
+python -m pytest test_web_agent_tool_fixes.py -q  # 19 passed
 ```
 
-All 308 tests run **offline** (~3 s) — HTTP, DNS and `time.sleep` are patched.
+All 327 tests run **offline** (~3 s) — HTTP, DNS and `time.sleep` are patched.
 
 > Pass test files explicitly: the repo also keeps a legacy `test_olx_agent_tool (2).py`
 > that bare `pytest` would collect.

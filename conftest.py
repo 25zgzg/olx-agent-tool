@@ -30,21 +30,25 @@ def make_offer(
     title="Tesla P40 24GB",
     price=15000,
     promoted=False,
-    desc="<div>ok</div>",
+    desc="",
     category_id=1554,
     location="Kyiv",
     state="used",
 ):
+    """Real OLX API params-shaped offer (price/state live in `params`)."""
     return {
         "id": oid,
         "title": title,
-        "price": {"value": price, "currency": "UAH", "negotiable": False},
-        "promoted": promoted,
         "url": f"https://www.olx.ua/d/uk/obyavlenie/{oid}",
-        "description": desc,
-        "category": {"id": category_id},
+        "params": [
+            {"key": "price", "value": {"value": price, "currency": "UAH"}},
+            {"key": "state", "value": {"label": state}},
+        ],
         "location": {"city": {"name": location}},
-        "state": state,
+        "category": {"id": category_id},
+        "promotion": {"highlighted": promoted, "top_ad": False, "urgent": False},
+        "last_refresh_time": "2026-12-20T10:00:00+0200",
+        "description": desc,
     }
 
 
@@ -239,8 +243,12 @@ class OLXRouter:
             self._calls.append((url, time.monotonic()))
         timeout = kw.get("timeout")
 
+        # Pass 1: exact query / "/q-<slug>/" path match (existing behavior).
+        # Pass 2 only when pass 1 matched nothing: route subs containing "/" (e.g. "/api/", "olx.ua/")
+        # match as plain URL substrings.
+        two_pass = not any(self._matches(sp, url) for sp in self.routes)
         for spec in self.routes:
-            if self._matches(spec, url):
+            if self._matches(spec, url) or (two_pass and "/" in spec["sub"] and spec["sub"] in url):
                 if spec["delay"]:
                     if timeout is not None and spec["delay"] > timeout:
                         raise TimeoutError("simulated timeout")

@@ -736,6 +736,137 @@ class CacheDB:
 # 5. Generic OLX.ua Adapter (zero hardcoded product lists)
 # ---------------------------------------------------------------------------
 
+_SHORT_ID_RE = re.compile(r"-(ID[A-Za-z0-9]+)\.html", re.IGNORECASE)
+_SLUG_RE = re.compile(r"/([a-z0-9][a-z0-9\-]+?)-ID[A-Za-z0-9]+\.html", re.IGNORECASE)
+_ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.IGNORECASE | re.DOTALL)
+_SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.IGNORECASE | re.DOTALL)
+_ATTR_RE = re.compile(r"""([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+_TRACKING_PARAMS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "search_reason",
+    "ref",
+    "referrer",
+    "fbclid",
+    "gclid",
+    "context",
+    "reason",
+}
+
+
+def extract_short_id(url: str) -> str | None:
+    """Return the OLX short ID from a listing URL (e.g. 'ID11UZjS'), or None."""
+    m = _SHORT_ID_RE.search(url or "")
+    return m.group(1) if m else None
+
+
+def short_id_search_url(short_id: str) -> str:
+    return f"https://www.olx.ua/uk/list/q-{short_id}/"
+
+
+def clean_olx_url(url: str) -> str:
+    """Drop tracking query params (and the fragment) from an OLX URL; kept query bytes stay untouched."""
+    if not url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        kept: list[str] = []
+        for seg in parts.query.split("&"):
+            if not seg:
+                continue
+            key = seg.split("=", 1)[0]
+            if urllib.parse.unquote_plus(key).lower() in _TRACKING_PARAMS:
+                continue
+            kept.append(seg)
+        query = "&".join(kept)
+    except ValueError:
+        return url
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+
+
+def _url_is_promoted(url: str) -> bool:
+    """True when the URL's `search_reason` query value has a `promoted` token (`|`/space separated)."""
+    try:
+        query = urllib.parse.urlsplit(url or "").query
+    except ValueError:
+        return False
+    for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True):
+        if k.lower() != "search_reason":
+            continue
+        # parse_qsl decodes %7C and '+' for us; '+'/`%20` become spaces, so split on '|' and whitespace.
+        tokens = [tok for tok in re.split(r"[|\s]+", urllib.parse.unquote_plus(v).lower()) if tok]
+        if "promoted" in tokens:
+            return True
+    return False
+
+
+def _slug_from_olx_url(url: str) -> str:
+    m = _SLUG_RE.search(url or "")
+    if not m:
+        return ""
+    return m.group(1).replace("-", " ").strip()
+
+
+def _html_attr(attrs: str, name: str) -> str:
+    """Read one attribute value from a tag's attribute string (quoted or unquoted)."""
+    target = name.lower()
+    for m in _ATTR_RE.finditer(attrs or ""):
+        if m.group(1).lower() != target:
+            continue
+        val = next((g for g in m.groups()[1:] if g is not None), "")
+        return html.unescape(val)
+    return ""
+
+
+def extract_offers_from_html_links(html: str, *, base_url: str = "", skip_promoted: bool = False) -> list[dict[str, Any]]:
+    """Pull OLX offer cards from raw `<a>` tags: title, cleaned URL, short ID, promo flag."""
+    offers: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    # Ignore anchors that only exist inside <script> blocks or HTML comments.
+    src_html = _HTML_COMMENT_RE.sub("", _SCRIPT_RE.sub("", html or ""))
+    for m in _ANCHOR_RE.finditer(src_html):
+        attrs, inner = m.group(1), m.group(2)
+        href = _html_attr(attrs, "href").strip()
+        if not href:
+            continue
+        resolved = normalize_url(href, base_url) if base_url else normalize_url(href)
+        if not resolved.lower().startswith(("http://", "https://")):
+            continue
+        if "/obyavlenie/" not in resolved.lower():
+            continue
+        promo = _url_is_promoted(href)
+        if skip_promoted and promo:
+            continue
+        short_id = extract_short_id(resolved) or ""
+        cleaned = clean_olx_url(resolved)
+        key = f"id:{short_id}" if short_id else f"url:{cleaned}"
+        if key in seen:
+            continue
+        seen.add(key)
+        title = _clean_text(re.sub(r"<[^>]+>", " ", inner))
+        if not title:
+            title = _clean_text(_html_attr(attrs, "aria-label"))
+        if not title:
+            title = _clean_text(_html_attr(attrs, "title"))
+        if not title:
+            title = _slug_from_olx_url(resolved)
+        if not title:
+            title = short_id
+        offers.append(
+            {
+                "short_id": short_id,
+                "title": title[:200],
+                "url": cleaned,
+                "promoted": promo,
+            }
+        )
+    return offers
+
+
 def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc: bool = True) -> dict[str, Any]:
     if not isinstance(item, dict) or "id" not in item:
         raise ValueError("Missing 'id'")
@@ -769,6 +900,8 @@ def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc:
     cat = cat if isinstance(cat, dict) else {}
     promo = item.get("promotion")
     promo = promo if isinstance(promo, dict) else {}
+    u = clean_olx_url(str(item.get("url") or "").strip())
+    code = extract_short_id(u) or ""
     out: dict[str, Any] = {
         "id": int(item["id"]),
         "t": str(item.get("title") or "").strip(),
@@ -780,7 +913,9 @@ def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc:
         "promo": bool(promo.get("highlighted") or promo.get("top_ad") or promo.get("urgent")),
         "biz": bool(item.get("business")),
         "d": str(item.get("last_refresh_time") or item.get("created_time") or "")[:10],
-        "u": str(item.get("url") or "").strip(),
+        "u": u,
+        "code": code,
+        "search_url": short_id_search_url(code) if code else "",
     }
     if include_desc:
         raw_desc = str(item.get("description") or "")
@@ -878,7 +1013,7 @@ def _apply_jsonld_detail(out: dict[str, Any], obj: dict[str, Any], url: str, max
         if offers.get("priceCurrency"):
             out["cur"] = str(offers["priceCurrency"]).strip()
         if offers.get("url"):
-            out["u"] = normalize_url(str(offers["url"]), url)
+            out["u"] = clean_olx_url(normalize_url(str(offers["url"]), url))
         area = offers.get("areaServed")
         if isinstance(area, dict) and area.get("name"):
             out["c"] = _clean_text(str(area["name"]))
@@ -893,7 +1028,7 @@ def parse_olx_html_detail(raw_html: str, url: str, max_desc_chars: int = 800) ->
         "p": None,
         "cur": "UAH",
         "c": "",
-        "u": normalize_url(url),
+        "u": clean_olx_url(normalize_url(url)),
         "desc": "",
         "source": "html_jsonld_fallback",
     }
@@ -907,6 +1042,11 @@ def parse_olx_html_detail(raw_html: str, url: str, max_desc_chars: int = 800) ->
             out["t"] = parsed.get("title") or parsed.get("meta", {}).get("og:title", "")
         if not out["desc"]:
             out["desc"] = parsed.get("meta", {}).get("og:description") or parsed.get("meta", {}).get("description") or parsed.get("text", "")[:max_desc_chars]
+    u = clean_olx_url(str(out.get("u") or ""))
+    code = extract_short_id(u) or ""
+    out["u"] = u
+    out["code"] = code
+    out["search_url"] = short_id_search_url(code) if code else ""
     return out
 
 
@@ -915,6 +1055,7 @@ def parse_olx_html_search(
     base_url: str,
     max_desc_chars: int = 0,
     include_desc: bool = True,
+    skip_promoted: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract compact search results from an OLX HTML listing page (JSON-LD ItemList/@graph/Product or link cards)."""
     rows: list[dict[str, Any]] = []
@@ -944,7 +1085,8 @@ def parse_olx_html_search(
                 if not isinstance(offers, dict):
                     offers = {}
                 raw_u = str(item.get("url") or "").strip() or str(offers.get("url") or "").strip()
-                u = normalize_url(raw_u, base_url) if raw_u else ""
+                promo = _url_is_promoted(raw_u)
+                u = clean_olx_url(normalize_url(raw_u, base_url)) if raw_u else ""
                 p_val = None
                 if offers.get("price") is not None:
                     try:
@@ -973,6 +1115,8 @@ def parse_olx_html_search(
                 seen_keys.add(dkey)
                 if u and u != base_norm:
                     seen_urls.add(u)
+                final_u = u or base_norm
+                code = extract_short_id(final_u) or ""
                 row: dict[str, Any] = {
                     "id": oid,
                     "t": title,
@@ -981,10 +1125,12 @@ def parse_olx_html_search(
                     "c": "",
                     "cat_id": None,
                     "cond": "",
-                    "promo": False,
+                    "promo": promo,
                     "biz": False,
                     "d": "",
-                    "u": u or base_norm,
+                    "u": final_u,
+                    "code": code,
+                    "search_url": short_id_search_url(code) if code else "",
                     "source": "html_jsonld_fallback",
                 }
                 if include_desc:
@@ -994,19 +1140,20 @@ def parse_olx_html_search(
         elif otype == "product":
             offers_obj = obj.get("offers")[0] if isinstance(obj.get("offers"), list) and obj["offers"] else obj.get("offers")
             rec_url = str((offers_obj.get("url") if isinstance(offers_obj, dict) else None) or obj.get("url") or "")
+            promo = _url_is_promoted(rec_url)
             rec = {
                 "id": None,
                 "t": "",
                 "p": None,
                 "cur": "UAH",
                 "c": "",
-                "u": normalize_url(rec_url, base_url) if rec_url else base_norm,
+                "u": clean_olx_url(normalize_url(rec_url, base_url)) if rec_url else base_norm,
                 "desc": "",
                 "source": "html_jsonld_fallback",
             }
             _apply_jsonld_detail(rec, obj, base_url, max_desc_chars)
             title = rec.get("t", "")
-            u = rec.get("u", "")
+            u = clean_olx_url(rec.get("u", ""))
             raw_id = rec.get("id")
             oid = raw_id
             if oid is None:
@@ -1020,6 +1167,8 @@ def parse_olx_html_search(
             seen_keys.add(dkey)
             if u and u != base_norm:
                 seen_urls.add(u)
+            final_u = u or base_norm
+            code = extract_short_id(final_u) or ""
             row = {
                 "id": oid,
                 "t": title,
@@ -1028,10 +1177,12 @@ def parse_olx_html_search(
                 "c": rec.get("c", ""),
                 "cat_id": None,
                 "cond": "",
-                "promo": False,
+                "promo": promo,
                 "biz": False,
                 "d": "",
-                "u": u or base_norm,
+                "u": final_u,
+                "code": code,
+                "search_url": short_id_search_url(code) if code else "",
                 "source": "html_jsonld_fallback",
             }
             if include_desc:
@@ -1040,36 +1191,37 @@ def parse_olx_html_search(
 
     # Fallback anchor extraction if JSON-LD didn't yield any rows
     if not rows:
-        parsed = parse_html(raw_html, base_url=base_url, max_chars=0)
-        for ln in parsed.get("links") or []:
-            u = ln.get("url") or ""
-            if "/obyavlenie/" in u:
-                if u and u != base_norm and u in seen_urls:
-                    continue
-                oid = int(hashlib.md5(u.encode("utf-8")).hexdigest()[:8], 16)
-                dkey = _dedup_key(None, u, ln.get("text") or "", None)
-                if dkey in seen_keys:
-                    continue
-                seen_keys.add(dkey)
-                if u and u != base_norm:
-                    seen_urls.add(u)
-                row = {
-                    "id": oid,
-                    "t": ln.get("text") or "",
-                    "p": None,
-                    "cur": "UAH",
-                    "c": "",
-                    "cat_id": None,
-                    "cond": "",
-                    "promo": False,
-                    "biz": False,
-                    "d": "",
-                    "u": u,
-                    "source": "html_links_fallback",
-                }
-                if include_desc:
-                    row["desc"] = ""
-                rows.append(row)
+        for off in extract_offers_from_html_links(raw_html, base_url=base_url, skip_promoted=skip_promoted):
+            u = off["url"]
+            if u and u != base_norm and u in seen_urls:
+                continue
+            oid = int(hashlib.md5(u.encode("utf-8")).hexdigest()[:8], 16)
+            dkey = _dedup_key(None, u, off["title"], None)
+            if dkey in seen_keys:
+                continue
+            seen_keys.add(dkey)
+            if u and u != base_norm:
+                seen_urls.add(u)
+            code = off.get("short_id") or extract_short_id(u) or ""
+            row = {
+                "id": oid,
+                "t": off["title"],
+                "p": None,
+                "cur": "UAH",
+                "c": "",
+                "cat_id": None,
+                "cond": "",
+                "promo": bool(off.get("promoted")),
+                "biz": False,
+                "d": "",
+                "u": u,
+                "code": code,
+                "search_url": short_id_search_url(code) if code else "",
+                "source": "html_links_fallback",
+            }
+            if include_desc:
+                row["desc"] = ""
+            rows.append(row)
     return rows
 
 
@@ -1375,6 +1527,7 @@ def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[s
                 base_url=hresp.final_url,
                 max_desc_chars=parse_desc_chars,
                 include_desc=fetch_desc,
+                skip_promoted=bool(getattr(args, "skip_promoted", False)),
             )[: args.limit]
             for r in rows:
                 r["query"] = query
@@ -1471,15 +1624,21 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
 
     multi = len(uniq_queries) > 1
     if args.format == "tsv":
-        cols = ["id", "price", "cat", "st", "city", "title", "url"]
+        cols = ["id", "price", "cat", "st", "city", "title", "url", "code"]
         if include_desc:
             cols.append("desc")
         if multi:
             cols.insert(0, "query")
         print("\t".join(cols))
         for r in out:
-            p = f"{r['p']}{r['cur']}" if r.get("p") is not None else "n/a"
-            cells = [str(r.get("id", "")), p, str(r.get("cat_id") or ""), r.get("st", ""), _tsv_cell(r.get("c", "")), _tsv_cell(r.get("t", "")), _tsv_cell(r.get("u", ""))]
+            if r.get("p") is not None:
+                p = f"{r['p']}{r['cur']}"
+            elif r.get("source") == "html_links_fallback":
+                # anchor-link fallback carries no price data at all -> empty cell, not "n/a"
+                p = ""
+            else:
+                p = "n/a"
+            cells = [str(r.get("id", "")), p, str(r.get("cat_id") or ""), r.get("st", ""), _tsv_cell(r.get("c", "")), _tsv_cell(r.get("t", "")), _tsv_cell(r.get("u", "")), _tsv_cell(r.get("code", ""))]
             if include_desc:
                 cells.append(_tsv_cell(r.get("desc", "")))
             if multi:
