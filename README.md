@@ -6,7 +6,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea043)
-![Tests](https://img.shields.io/badge/tests-327%20passed-2ea043)
+![Tests](https://img.shields.io/badge/tests-531%20passed-2ea043)
 ![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20DNS-1f6feb)
 ![Status](https://img.shields.io/badge/status-active-brightgreen)
 
@@ -30,7 +30,7 @@ machine-parseable output (TSV / JSON) that costs AI agents as few tokens as poss
 - **Token-cheap output** — TSV by default for listings, compact JSON for structured data, with token estimates.
 - **Resilient scraping** — retries with backoff on 429/5xx, bot-challenge detection, and a 403 fallback to HTML JSON-LD.
 - **Agent-safe** — blocks private/local addresses (SSRF), flags prompt-injection hints, strips scripts/styles/ads.
-- **Offline test suite** — 327 tests with mocked HTTP, DNS and sleep; the network is never touched.
+- **Offline test suite** — 531 tests with mocked HTTP, DNS and sleep; the network is never touched.
 
 ## ⚡ Quick start
 
@@ -109,11 +109,13 @@ HTML output keeps at most `--links-limit` links (default `30`) and `--images-lim
 ```
 web_agent_tool.py            universal web/OLX parser CLI
 olx_agent_tool.py            GPU-focused OLX watcher CLI
-test_web_agent_tool.py       145 tests: HTTP layer, parsing, OLX, CLI
-test_olx_agent_tool.py       115 tests: parser, filters, dedup, CLI
+test_web_agent_tool.py       240 tests: HTTP layer, parsing, OLX, CLI
+test_olx_agent_tool.py       117 tests: parser, filters, dedup, CLI
 test_web_agent_tool_batch.py  48 tests: batch search, parallelism, dedup
 test_web_agent_tool_fixes.py  19 tests: fallback anchor titles, short ID/code, URL cleanup, TSV contract
+test_web_agent_tool_extra.py 107 tests: edge cases + regression tests for the audit bug fixes
 conftest.py                  shared fixtures & offline HTTP/DNS mocks (params-shaped make_offer, URL-fragment OLXRouter routes)
+pytest.ini                   pytest config: whitelists the five suites above
 run_tests.sh / run_tests.ps1 convenience test runners
 test_plan.md                 test plan & coverage map
 STATUS.md                    handoff: current state, next steps, repo snapshot
@@ -123,16 +125,18 @@ test.md                      original task notes / checklist
 ## 🧪 Tests
 
 ```bash
-python -m pytest test_web_agent_tool.py -q        # 145 passed
-python -m pytest test_olx_agent_tool.py -q        # 115 passed
-python -m pytest test_web_agent_tool_batch.py -q  # 48 passed
-python -m pytest test_web_agent_tool_fixes.py -q  # 19 passed
+python -m pytest -q                                 # 531 passed (all five suites)
+python -m pytest test_web_agent_tool.py -q          # 240 passed
+python -m pytest test_olx_agent_tool.py -q          # 117 passed
+python -m pytest test_web_agent_tool_batch.py -q    # 48 passed
+python -m pytest test_web_agent_tool_fixes.py -q    # 19 passed
+python -m pytest test_web_agent_tool_extra.py -q    # 107 passed
 ```
 
-All 327 tests run **offline** (~3 s) — HTTP, DNS and `time.sleep` are patched.
+All 531 tests run **offline** (~5 s) — HTTP, DNS and `time.sleep` are patched.
 
-> Pass test files explicitly: the repo also keeps a legacy `test_olx_agent_tool (2).py`
-> that bare `pytest` would collect.
+> `pytest.ini` whitelists exactly these five files, so bare `pytest` skips the legacy
+> `test_olx_agent_tool (2).py` draft kept in the repo root.
 
 ## 🛡️ Safety notes
 

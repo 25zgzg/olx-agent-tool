@@ -11,6 +11,7 @@ Subcommands:
                Pass a single '-' as URL to read URLs line-by-line from stdin.
   search-olx   Generic OLX.ua JSON API search (no hardcoded product lists or blacklists).
   facets-olx   Return top OLX.ua categories for a query so an agent can disambiguate itself.
+  detail-olx   Fetch one OLX.ua listing by numeric offer ID or URL (with HTML JSON-LD fallback).
   cache-purge  Delete expired entries from the SQLite response cache.
 """
 
@@ -23,11 +24,13 @@ import hashlib
 import html
 import ipaddress
 import json
+import math
 import re
 import socket
 import sqlite3
 import statistics
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -63,9 +66,13 @@ AD_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 BOT_CHALLENGE_RE = re.compile(
-    r"(cf-browser-verification|challenge-platform|just a moment\.\.\.|g-recaptcha|hcaptcha|captcha)",
+    r"(cf-browser-verification|challenge-platform|just a moment\.\.\.|g-recaptcha|hcaptcha)",
     re.IGNORECASE,
 )
+# Bare "captcha" is too weak for 200-page bodies (ordinary pages mention it), so it is only
+# consulted together with error statuses 403/429/503 (and with strong signatures for 403);
+# `cf-mitigated: challenge` blocks on its own, on any status.
+CAPTCHA_HINT_RE = re.compile(r"captcha", re.IGNORECASE)
 INJECTION_HINT_RE = re.compile(
     r"(ignore (?:all )?previous instructions|system prompt|you are now|forget your instructions)",
     re.IGNORECASE,
@@ -122,10 +129,21 @@ def normalize_url(raw_url: str, base_url: str | None = None) -> str:
     return urllib.parse.urlunsplit((scheme, netloc, path, parsed.query, ""))
 
 
+def _safe_normalize_url(raw_url: str, base_url: str | None = None) -> str:
+    """`normalize_url` that returns "" instead of raising ValueError on malformed URLs."""
+    try:
+        return normalize_url(raw_url, base_url)
+    except ValueError:
+        return ""
+
+
 def validate_url(url: str, allow_private: bool = False) -> str:
     if not isinstance(url, str) or not url.strip():
         raise ToolError("INVALID_URL", "URL is empty", EXIT_BLOCKED_INPUT)
-    parsed = urllib.parse.urlsplit(url.strip())
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except ValueError as e:
+        raise ToolError("INVALID_URL", f"Malformed URL {url!r}: {e}", EXIT_BLOCKED_INPUT) from e
     if parsed.scheme.lower() not in ("http", "https"):
         raise ToolError("INVALID_SCHEME", f"Unsupported URL scheme: {parsed.scheme!r}", EXIT_BLOCKED_INPUT)
     host = parsed.hostname
@@ -133,6 +151,10 @@ def validate_url(url: str, allow_private: bool = False) -> str:
         raise ToolError("INVALID_URL", f"Missing hostname in URL: {url!r}", EXIT_BLOCKED_INPUT)
     if parsed.username or parsed.password:
         raise ToolError("INVALID_URL", "Embedded credentials in URL are not allowed", EXIT_BLOCKED_INPUT)
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ToolError("INVALID_URL", f"Invalid port in URL: {url!r}", EXIT_BLOCKED_INPUT) from e
 
     if not allow_private:
         host_l = host.lower().rstrip(".")
@@ -152,7 +174,7 @@ def validate_url(url: str, allow_private: bool = False) -> str:
             ipaddress.ip_address(host_l)
         except ValueError:
             try:
-                infos = socket.getaddrinfo(host_l, parsed.port or (443 if parsed.scheme == "https" else 80))
+                infos = socket.getaddrinfo(host_l, port or (443 if parsed.scheme == "https" else 80))
             except socket.gaierror as e:
                 raise ToolError("DNS_ERROR", f"Cannot resolve host {host}: {e}", EXIT_ERROR) from e
             for info in infos:
@@ -195,6 +217,56 @@ class FetchResponse:
     body: bytes
     elapsed_ms: float
     redirects: int = 0
+    charset: str = ""
+
+
+_META_CHARSET_RE = re.compile(rb"""charset\s*=\s*["']?\s*([A-Za-z0-9_\-:.]+)""", re.IGNORECASE)
+
+
+def _charset_from_headers(headers: Any) -> str:
+    """Best-effort charset from response headers (http.client.HTTPMessage or a plain dict)."""
+    if headers is None:
+        return ""
+    get_cs = getattr(headers, "get_content_charset", None)
+    if callable(get_cs):
+        try:
+            cs = get_cs()
+        except Exception:
+            cs = None
+        if cs:
+            return str(cs).strip()
+    try:
+        raw_ctype = headers.get("Content-Type") or ""
+    except Exception:
+        raw_ctype = ""
+    if not raw_ctype:
+        try:
+            raw_ctype = next((v for k, v in headers.items() if str(k).lower() == "content-type"), "") or ""
+        except Exception:
+            raw_ctype = ""
+    m = re.search(r"charset\s*=\s*[\"']?([A-Za-z0-9_\-:.]+)", str(raw_ctype), re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def _decode_body(body: bytes, declared_charset: str = "") -> str:
+    """Decode a body: declared charset -> <meta charset>/charset= sniff -> utf-8 with replacement."""
+    if not body:
+        return ""
+    enc = (declared_charset or "").strip().strip("\"'")
+    if enc:
+        try:
+            return body.decode(enc, errors="replace")
+        except (LookupError, UnicodeError):
+            pass
+    m = _META_CHARSET_RE.search(body[:4096])
+    if m:
+        sniffed = m.group(1).decode("ascii", errors="ignore")
+        if sniffed:
+            try:
+                return body.decode(sniffed, errors="replace")
+            except (LookupError, UnicodeError):
+                pass
+    return body.decode("utf-8", errors="replace")
 
 
 def fetch_url(
@@ -208,6 +280,12 @@ def fetch_url(
     max_redirects: int = 5,
     allow_private: bool = False,
 ) -> FetchResponse:
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError) as e:
+        raise ToolError("INVALID_INPUT", f"timeout must be a positive number, got: {timeout!r}", EXIT_BLOCKED_INPUT) from e
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ToolError("INVALID_INPUT", f"timeout must be a finite positive number, got: {timeout!r}", EXIT_BLOCKED_INPUT)
     clean_url = validate_url(url, allow_private=allow_private)
     req_headers = dict(DEFAULT_HEADERS)
     if headers:
@@ -216,6 +294,7 @@ def fetch_url(
         req_headers["Content-Type"] = "application/json"
 
     last_err: Exception | None = None
+    retries = max(0, int(retries))
     for attempt in range(retries + 1):
         redir = _SafeRedirectHandler(max_redirects=max_redirects, allow_private=allow_private)
         redir.visited.add(clean_url)
@@ -233,11 +312,14 @@ def fetch_url(
                         status=resp.status,
                     )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                hdr = resp.headers if resp.headers is not None else {}
+                ctype = (hdr.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                charset = _charset_from_headers(hdr)
                 # Check anti-bot challenge in body if HTML
                 if ctype in ("", "text/html", "application/xhtml+xml"):
                     sample = raw[:4096].decode("utf-8", errors="ignore")
-                    if resp.headers.get("cf-mitigated") == "challenge" or BOT_CHALLENGE_RE.search(sample):
+                    cf_challenge = str(hdr.get("cf-mitigated") or "").lower() == "challenge"
+                    if cf_challenge or BOT_CHALLENGE_RE.search(sample):
                         raise ToolError(
                             "BOT_BLOCKED",
                             "Anti-bot/CAPTCHA/Cloudflare challenge detected",
@@ -252,12 +334,14 @@ def fetch_url(
                     body=raw,
                     elapsed_ms=round(elapsed_ms, 2),
                     redirects=redir.hops,
+                    charset=charset,
                 )
         except ToolError:
             raise
         except urllib.error.HTTPError as e:
             last_err = e
             code = int(e.code)
+            hdr = e.headers if e.headers is not None else {}
             sample = ""
             try:
                 sample = e.read(2048).decode("utf-8", errors="ignore")
@@ -266,8 +350,10 @@ def fetch_url(
             if code in (429, 500, 502, 503, 504) and attempt < retries:
                 time.sleep(min(0.4 * (attempt + 1), 3.0))
                 continue
-            if code == 403 and (e.headers.get("cf-mitigated") == "challenge" or BOT_CHALLENGE_RE.search(sample)):
-                raise ToolError("BOT_BLOCKED", f"HTTP 403 bot/Cloudflare block at {clean_url}", EXIT_BOT_BLOCK, status=403) from e
+            cf_challenge = str(hdr.get("cf-mitigated") or "").lower() == "challenge"
+            captcha_hint = code in (403, 429, 503) and bool(CAPTCHA_HINT_RE.search(sample))
+            if cf_challenge or captcha_hint or (code == 403 and BOT_CHALLENGE_RE.search(sample)):
+                raise ToolError("BOT_BLOCKED", f"HTTP {code} bot/Cloudflare block at {clean_url}", EXIT_BOT_BLOCK, status=code) from e
             if code == 403:
                 raise ToolError("HTTP_403", f"Access denied (HTTP 403) at {clean_url}", EXIT_ERROR, status=403) from e
             if code == 429:
@@ -357,7 +443,9 @@ class _CleanHTMLParser(HTMLParser):
             return
 
         skip_here = t in SKIP_TAGS or t in CHROME_TAGS
-        if not skip_here:
+        # Structural tags (html/head/body/main/article) carry page-wide classes; an ad-ish class there
+        # (e.g. `<body class="promo-page">`) must not wipe the whole document.
+        if not skip_here and t not in ("html", "head", "body", "main", "article"):
             cls_id = f"{ad.get('class', '')} {ad.get('id', '')}"
             if cls_id.strip() and AD_HINT_RE.search(cls_id):
                 skip_here = True
@@ -370,7 +458,10 @@ class _CleanHTMLParser(HTMLParser):
             return
 
         if t == "link" and ad.get("rel", "").lower() == "canonical" and ad.get("href"):
-            self.meta["canonical"] = normalize_url(ad["href"], self.base_url)
+            try:
+                self.meta["canonical"] = normalize_url(ad["href"], self.base_url)
+            except ValueError:
+                pass
             return
 
         if t == "title" and not self._is_skipped():
@@ -400,12 +491,20 @@ class _CleanHTMLParser(HTMLParser):
         elif t == "a" and ad.get("href"):
             href = ad["href"].strip()
             if href and not href.lower().startswith(("javascript:", "mailto:", "tel:", "#")):
-                self.in_link = normalize_url(href, self.base_url)
-                self.link_buf.clear()
+                try:
+                    self.in_link = normalize_url(href, self.base_url)
+                except ValueError:
+                    self.in_link = None
+                else:
+                    self.link_buf.clear()
         elif t == "img" and ad.get("src"):
-            src = normalize_url(ad["src"], self.base_url)
-            alt = _clean_text(ad.get("alt", ""))
-            self.images.append({"src": src, "alt": alt})
+            try:
+                src = normalize_url(ad["src"], self.base_url)
+            except ValueError:
+                src = ""
+            if src:
+                alt = _clean_text(ad.get("alt", ""))
+                self.images.append({"src": src, "alt": alt})
         elif t == "table":
             self._current_table = []
         elif t == "tr":
@@ -583,6 +682,17 @@ def parse_html(
     return _apply_list_limits(doc, links_limit=links_limit, images_limit=images_limit, drop_jsonld=drop_jsonld)
 
 
+def _project_json_payload(parsed: Any, fields: list[str] | None) -> Any:
+    """Project a decoded JSON payload (dict -> keep listed keys; list -> keep dict rows projected)."""
+    if not fields:
+        return parsed
+    if isinstance(parsed, dict):
+        return {k: parsed[k] for k in fields if k in parsed}
+    if isinstance(parsed, list):
+        return [{k: row[k] for k in fields if k in row} for row in parsed if isinstance(row, dict)]
+    return parsed
+
+
 def parse_json_doc(raw_text: str, fields: list[str] | None = None) -> dict[str, Any]:
     if not raw_text.strip():
         raise ToolError("EMPTY_JSON", "Response body is empty", EXIT_ERROR)
@@ -590,10 +700,7 @@ def parse_json_doc(raw_text: str, fields: list[str] | None = None) -> dict[str, 
         parsed = json.loads(raw_text)
     except json.JSONDecodeError as e:
         raise ToolError("INVALID_JSON", f"Malformed JSON: {e}", EXIT_ERROR) from e
-    if fields and isinstance(parsed, dict):
-        parsed = {k: parsed[k] for k in fields if k in parsed}
-    elif fields and isinstance(parsed, list):
-        parsed = [{k: row[k] for k in fields if k in row} for row in parsed if isinstance(row, dict)]
+    parsed = _project_json_payload(parsed, fields)
     return {"type": "json", "data": parsed}
 
 
@@ -645,12 +752,12 @@ def project_fields(doc: dict[str, Any], fields: list[str] | None) -> dict[str, A
 class CacheDB:
     def __init__(self, path: Path):
         self.path = path
+        self._lock = threading.RLock()
         self.conn = self._open_or_recover()
 
-    def _open_or_recover(self) -> sqlite3.Connection:
-        conn: sqlite3.Connection | None = None
+    def _connect_and_init(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.path), timeout=10.0, check_same_thread=False)
         try:
-            conn = sqlite3.connect(str(self.path), timeout=10.0)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
@@ -678,84 +785,122 @@ class CacheDB:
                 """
             )
             conn.commit()
-            return conn
         except sqlite3.DatabaseError:
-            if conn is not None:
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
-            for suffix in ("", "-wal", "-shm"):
-                try:
-                    Path(str(self.path) + suffix).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            conn = sqlite3.connect(str(self.path), timeout=10.0)
-            conn.execute(
-                "CREATE TABLE http_cache (key TEXT PRIMARY KEY, url TEXT NOT NULL, payload_json TEXT NOT NULL, fetched_at INTEGER NOT NULL, ttl INTEGER NOT NULL)"
-            )
-            conn.execute(
-                "CREATE TABLE seen_items (id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT, last_price INTEGER, currency TEXT, url TEXT, first_seen_ts INTEGER NOT NULL, last_seen_ts INTEGER NOT NULL)"
-            )
-            conn.commit()
-            return conn
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            raise
+        return conn
+
+    @staticmethod
+    def _looks_like_corruption(e: sqlite3.DatabaseError) -> bool:
+        msg = str(e).lower()
+        if "malformed" in msg or "not a database" in msg:
+            return True
+        # Non-Operational DatabaseError subclasses mean a broken file; OperationalError does not
+        # (locked/busy/cannot open are transient and must never wipe a healthy DB).
+        return not isinstance(e, sqlite3.OperationalError)
+
+    def _open_or_recover(self) -> sqlite3.Connection:
+        for attempt in range(3):
+            try:
+                return self._connect_and_init()
+            except sqlite3.DatabaseError as e:
+                if not self._looks_like_corruption(e):
+                    if attempt < 2:
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
+                break
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                Path(str(self.path) + suffix).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return self._connect_and_init()
 
     def get_cache(self, key: str, now: int | None = None) -> dict[str, Any] | None:
-        ts = int(time.time()) if now is None else now
-        row = self.conn.execute(
-            "SELECT payload_json, fetched_at, ttl FROM http_cache WHERE key = ?",
-            (key,),
-        ).fetchone()
-        if not row:
-            return None
-        payload_json, fetched_at, ttl = row
-        if ttl > 0 and (ts - fetched_at) > ttl:
-            return None
-        return json.loads(payload_json)
+        with self._lock:
+            ts = int(time.time()) if now is None else now
+            row = self.conn.execute(
+                "SELECT payload_json, fetched_at, ttl FROM http_cache WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if not row:
+                return None
+            payload_json, fetched_at, ttl = row
+            if ttl > 0 and (ts - fetched_at) > ttl:
+                return None
+            try:
+                return json.loads(payload_json)
+            except (ValueError, TypeError):
+                # Corrupt row: treat as a cache miss instead of crashing the caller.
+                return None
 
     def set_cache(self, key: str, url: str, payload: dict[str, Any], ttl: int, now: int | None = None) -> None:
-        ts = int(time.time()) if now is None else now
-        self.conn.execute(
-            """
-            INSERT INTO http_cache (key, url, payload_json, fetched_at, ttl)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET
-              payload_json=excluded.payload_json,
-              fetched_at=excluded.fetched_at,
-              ttl=excluded.ttl
-            """,
-            (key, url, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), ts, ttl),
-        )
-        self.conn.commit()
-
-    def purge_expired(self, now: int | None = None) -> int:
-        ts = int(time.time()) if now is None else now
-        cur = self.conn.execute("DELETE FROM http_cache WHERE ttl > 0 AND (? - fetched_at) > ttl", (ts,))
-        self.conn.commit()
-        return cur.rowcount
-
-    def track_item(self, item_id: str, source: str, title: str, price: int | None, currency: str, url: str) -> str:
-        now = int(time.time())
-        row = self.conn.execute("SELECT last_price FROM seen_items WHERE id = ?", (item_id,)).fetchone()
-        if row is None:
+        with self._lock:
+            ts = int(time.time()) if now is None else now
             self.conn.execute(
-                "INSERT INTO seen_items (id, source, title, last_price, currency, url, first_seen_ts, last_seen_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (item_id, source, title, price, currency, url, now, now),
+                """
+                INSERT INTO http_cache (key, url, payload_json, fetched_at, ttl)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                  payload_json=excluded.payload_json,
+                  fetched_at=excluded.fetched_at,
+                  ttl=excluded.ttl
+                """,
+                (key, url, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), ts, ttl),
             )
             self.conn.commit()
-            return "new"
-        prev = row[0]
-        self.conn.execute(
-            "UPDATE seen_items SET last_price=?, last_seen_ts=? WHERE id=?",
-            (price, now, item_id),
-        )
-        self.conn.commit()
-        if price is not None and prev is not None and price < prev:
-            return f"drop({prev}->{price})"
-        return "seen"
+
+    def purge_expired(self, now: int | None = None) -> int:
+        with self._lock:
+            ts = int(time.time()) if now is None else now
+            cur = self.conn.execute("DELETE FROM http_cache WHERE ttl > 0 AND (? - fetched_at) > ttl", (ts,))
+            self.conn.commit()
+            return cur.rowcount
+
+    def track_item(
+        self,
+        item_id: str,
+        source: str,
+        title: str,
+        price: int | None,
+        currency: str,
+        url: str,
+        commit: bool = True,
+    ) -> str:
+        with self._lock:
+            now = int(time.time())
+            row = self.conn.execute("SELECT last_price FROM seen_items WHERE id = ?", (item_id,)).fetchone()
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO seen_items (id, source, title, last_price, currency, url, first_seen_ts, last_seen_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (item_id, source, title, price, currency, url, now, now),
+                )
+                if commit:
+                    self.conn.commit()
+                return "new"
+            prev = row[0]
+            self.conn.execute(
+                # COALESCE: a listing without a price (e.g. HTML-link fallback) must not erase the stored price.
+                "UPDATE seen_items SET last_price=COALESCE(?, last_price), last_seen_ts=? WHERE id=?",
+                (price, now, item_id),
+            )
+            if commit:
+                self.conn.commit()
+            if price is not None and prev is not None and price < prev:
+                return f"drop({prev}->{price})"
+            return "seen"
+
+    def commit(self) -> None:
+        with self._lock:
+            self.conn.commit()
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -766,6 +911,7 @@ _SHORT_ID_RE = re.compile(r"-(ID[A-Za-z0-9]+)\.html", re.IGNORECASE)
 _SLUG_RE = re.compile(r"/([a-z0-9][a-z0-9\-]+?)-ID[A-Za-z0-9]+\.html", re.IGNORECASE)
 _ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.IGNORECASE | re.DOTALL)
 _SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
+_STYLE_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.IGNORECASE | re.DOTALL)
 _ATTR_RE = re.compile(r"""([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
 _OLX_LOCALE_PATH_RE = re.compile(r"^/d/([A-Za-z]{2})/obyavlenie(/.*)?$", re.IGNORECASE)
@@ -875,14 +1021,17 @@ def extract_offers_from_html_links(html: str, *, base_url: str = "", skip_promot
     """Pull OLX offer cards from raw `<a>` tags: title, cleaned URL, short ID, promo flag."""
     offers: list[dict[str, Any]] = []
     seen: set[str] = set()
-    # Ignore anchors that only exist inside <script> blocks or HTML comments.
-    src_html = _HTML_COMMENT_RE.sub("", _SCRIPT_RE.sub("", html or ""))
+    # Ignore anchors that only exist inside <script>/<style> blocks or HTML comments.
+    src_html = _HTML_COMMENT_RE.sub("", _STYLE_RE.sub("", _SCRIPT_RE.sub("", html or "")))
     for m in _ANCHOR_RE.finditer(src_html):
         attrs, inner = m.group(1), m.group(2)
         href = _html_attr(attrs, "href").strip()
         if not href:
             continue
-        resolved = normalize_url(href, base_url) if base_url else normalize_url(href)
+        try:
+            resolved = normalize_url(href, base_url) if base_url else normalize_url(href)
+        except ValueError:
+            continue
         if not resolved.lower().startswith(("http://", "https://")):
             continue
         if "/obyavlenie/" not in resolved.lower():
@@ -892,7 +1041,8 @@ def extract_offers_from_html_links(html: str, *, base_url: str = "", skip_promot
             continue
         short_id = extract_short_id(resolved) or ""
         cleaned = clean_olx_url(normalize_olx_url(resolved))
-        key = f"id:{short_id}" if short_id else f"url:{cleaned}"
+        # OLX short IDs are case-insensitive -> dedup them case-insensitively.
+        key = f"id:{short_id.lower()}" if short_id else f"url:{cleaned}"
         if key in seen:
             continue
         seen.add(key)
@@ -919,6 +1069,13 @@ def extract_offers_from_html_links(html: str, *, base_url: str = "", skip_promot
 def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc: bool = True) -> dict[str, Any]:
     if not isinstance(item, dict) or "id" not in item:
         raise ValueError("Missing 'id'")
+    raw_id = item["id"]
+    if isinstance(raw_id, bool):
+        raise ValueError("Invalid 'id'")
+    try:
+        oid = int(raw_id)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError("Invalid 'id'") from e
     price_val: int | None = None
     currency = "UAH"
     condition = ""
@@ -930,8 +1087,12 @@ def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc:
             continue
         if p.get("key") == "price":
             rv = val.get("value")
-            if isinstance(rv, (int, float)):
-                price_val = int(rv)
+            # bool is an int subclass -> reject it; nan/inf raise in int().
+            if isinstance(rv, (int, float)) and not isinstance(rv, bool):
+                try:
+                    price_val = int(rv)
+                except (ValueError, OverflowError):
+                    price_val = None
             if isinstance(val.get("currency"), str) and val["currency"]:
                 currency = val["currency"]
         elif p.get("key") == "state":
@@ -952,7 +1113,7 @@ def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc:
     u = clean_olx_url(normalize_olx_url(str(item.get("url") or "").strip()))
     code = extract_short_id(u) or ""
     out: dict[str, Any] = {
-        "id": int(item["id"]),
+        "id": oid,
         "t": str(item.get("title") or "").strip(),
         "p": price_val,
         "cur": currency,
@@ -1010,6 +1171,8 @@ OLX_HTML_SEARCH_BASE = "https://www.olx.ua/uk/list"
 
 def _extract_json_ld_objects(raw_html: str) -> list[dict[str, Any]]:
     objs: list[dict[str, Any]] = []
+    # Commented-out <script> blocks are not live markup: strip HTML comments first.
+    raw_html = _HTML_COMMENT_RE.sub("", raw_html or "")
     for m in re.finditer(
         r"""<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>""",
         raw_html,
@@ -1057,12 +1220,14 @@ def _apply_jsonld_detail(out: dict[str, Any], obj: dict[str, Any], url: str, max
         if offers.get("price") is not None:
             try:
                 out["p"] = int(float(str(offers["price"]).replace(" ", "").replace(",", ".")))
-            except ValueError:
+            except (ValueError, OverflowError):
                 pass
         if offers.get("priceCurrency"):
             out["cur"] = str(offers["priceCurrency"]).strip()
         if offers.get("url"):
-            out["u"] = clean_olx_url(normalize_olx_url(normalize_url(str(offers["url"]), url)))
+            safe_u = _safe_normalize_url(str(offers["url"]), url)
+            if safe_u:
+                out["u"] = clean_olx_url(normalize_olx_url(safe_u))
         area = offers.get("areaServed")
         if isinstance(area, dict) and area.get("name"):
             out["c"] = _clean_text(str(area["name"]))
@@ -1085,12 +1250,19 @@ def parse_olx_html_detail(raw_html: str, url: str, max_desc_chars: int = 800) ->
         if _apply_jsonld_detail(out, obj, url, max_desc_chars):
             break
 
+    def _truncate_desc(s: str) -> str:
+        # max_desc_chars <= 0 means "unlimited".
+        if max_desc_chars > 0 and len(s) > max_desc_chars:
+            return s[: max_desc_chars - 1].rstrip() + "…"
+        return s
+
     if not out["t"] or not out["desc"]:
         parsed = parse_html(raw_html, base_url=url, max_chars=max_desc_chars)
         if not out["t"]:
             out["t"] = parsed.get("title") or parsed.get("meta", {}).get("og:title", "")
         if not out["desc"]:
-            out["desc"] = parsed.get("meta", {}).get("og:description") or parsed.get("meta", {}).get("description") or parsed.get("text", "")[:max_desc_chars]
+            meta_desc = parsed.get("meta", {}).get("og:description") or parsed.get("meta", {}).get("description") or ""
+            out["desc"] = _truncate_desc(meta_desc if meta_desc else parsed.get("text", ""))
     u = clean_olx_url(normalize_olx_url(str(out.get("u") or "")))
     code = extract_short_id(u) or ""
     out["u"] = u
@@ -1135,12 +1307,14 @@ def parse_olx_html_search(
                     offers = {}
                 raw_u = str(item.get("url") or "").strip() or str(offers.get("url") or "").strip()
                 promo = _url_is_promoted(raw_u)
-                u = clean_olx_url(normalize_olx_url(normalize_url(raw_u, base_url))) if raw_u else ""
+                if skip_promoted and promo:
+                    continue
+                u = clean_olx_url(normalize_olx_url(_safe_normalize_url(raw_u, base_url))) if raw_u else ""
                 p_val = None
                 if offers.get("price") is not None:
                     try:
                         p_val = int(float(str(offers["price"]).replace(" ", "").replace(",", ".")))
-                    except ValueError:
+                    except (ValueError, OverflowError):
                         pass
                 sku = item.get("sku")
                 title = _clean_text(str(item.get("name") or ""))
@@ -1190,13 +1364,15 @@ def parse_olx_html_search(
             offers_obj = obj.get("offers")[0] if isinstance(obj.get("offers"), list) and obj["offers"] else obj.get("offers")
             rec_url = str((offers_obj.get("url") if isinstance(offers_obj, dict) else None) or obj.get("url") or "")
             promo = _url_is_promoted(rec_url)
+            if skip_promoted and promo:
+                continue
             rec = {
                 "id": None,
                 "t": "",
                 "p": None,
                 "cur": "UAH",
                 "c": "",
-                "u": clean_olx_url(normalize_olx_url(normalize_url(rec_url, base_url))) if rec_url else base_norm,
+                "u": clean_olx_url(normalize_olx_url(_safe_normalize_url(rec_url, base_url))) if rec_url else base_norm,
                 "desc": "",
                 "source": "html_jsonld_fallback",
             }
@@ -1278,6 +1454,7 @@ def cmd_detail_olx(args: argparse.Namespace) -> int:
     target = args.target.strip()
     is_url = target.lower().startswith(("http://", "https://"))
     api_err: ToolError | None = None
+    timeout = getattr(args, "timeout", 15.0)
 
     if not is_url:
         if not (target.isascii() and target.isdigit()):
@@ -1287,11 +1464,14 @@ def cmd_detail_olx(args: argparse.Namespace) -> int:
                 EXIT_BLOCKED_INPUT,
             )
         try:
-            resp = fetch_url(f"{OLX_API_BASE}/{target}/", allow_private=args.allow_private)
+            resp = fetch_url(f"{OLX_API_BASE}/{target}/", allow_private=args.allow_private, timeout=timeout)
             parsed = parse_json_doc(resp.body.decode("utf-8", errors="replace"))
             data = parsed.get("data") or {}
             item = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
-            row = _parse_olx_item(item, max_desc_chars=args.max_chars)
+            try:
+                row = _parse_olx_item(item, max_desc_chars=args.max_chars)
+            except ValueError as e:
+                raise ToolError("API_INVALID_RESPONSE", f"Malformed OLX API payload: {e}", EXIT_ERROR) from e
             row["source"] = "api"
             print(json.dumps(row, ensure_ascii=False, indent=2 if args.format == "json-pretty" else None, separators=None if args.format == "json-pretty" else (",", ":")))
             return EXIT_OK
@@ -1308,8 +1488,8 @@ def cmd_detail_olx(args: argparse.Namespace) -> int:
                 ) from e
             target = args.fallback_url
 
-    resp = fetch_url(target, allow_private=args.allow_private)
-    row = parse_olx_html_detail(resp.body.decode("utf-8", errors="replace"), url=resp.final_url, max_desc_chars=args.max_chars)
+    resp = fetch_url(target, allow_private=args.allow_private, timeout=timeout)
+    row = parse_olx_html_detail(_decode_body(resp.body, getattr(resp, "charset", "")), url=resp.final_url, max_desc_chars=args.max_chars)
     if api_err:
         row["api_fallback_reason"] = api_err.code
     if args.format == "json-pretty":
@@ -1329,17 +1509,26 @@ def _apply_fetch_output_limits(
     images_limit: int = 0,
     drop_jsonld: bool = False,
     fields: list[str] | None = None,
+    max_chars: int = 0,
 ) -> dict[str, Any]:
-    """Copy a fetch result, trim its HTML `data` (list limits / drop-jsonld), re-project `fields`, recompute out metrics.
+    """Copy a fetch result, trim its HTML `data` (list limits / drop-jsonld / text cap), re-project `fields`, recompute out metrics.
 
-    The input result (e.g. a freshly built result or a cached doc) is never mutated.
+    These limits are per-call output concerns: the input result (e.g. a freshly built result or a cached doc)
+    is never mutated, so the cached doc stays complete for later calls with other options.
     """
     data = result.get("data")
     if not isinstance(data, dict):
         return dict(result)
     trimmed = _apply_list_limits(data, links_limit=links_limit, images_limit=images_limit, drop_jsonld=drop_jsonld)
+    if trimmed.get("type") == "html" and max_chars > 0 and isinstance(trimmed.get("text"), str) and len(trimmed["text"]) > max_chars:
+        trimmed = dict(trimmed)
+        trimmed["text"] = trimmed["text"][: max_chars - 1].rstrip() + "…"
     if fields:
-        trimmed = project_fields(trimmed, fields)
+        if data.get("type") == "json":
+            trimmed = dict(trimmed)
+            trimmed["data"] = _project_json_payload(trimmed.get("data"), fields)
+        else:
+            trimmed = project_fields(trimmed, fields)
     out = dict(result)
     out["data"] = trimmed
     metrics = result.get("metrics")
@@ -1378,11 +1567,12 @@ def process_one_url(
                 images_limit=images_limit,
                 drop_jsonld=drop_jsonld,
                 fields=fields,
+                max_chars=max_chars,
             )
 
     t0 = time.perf_counter()
     resp = fetch_url(
-        url=url,
+        url,
         method=method,
         data=body_bytes,
         timeout=timeout,
@@ -1390,20 +1580,19 @@ def process_one_url(
         max_bytes=max_bytes,
         allow_private=allow_private,
     )
-    text = resp.body.decode("utf-8", errors="replace")
+    text = _decode_body(resp.body, getattr(resp, "charset", ""))
     ctype = resp.content_type
     t_parse = time.perf_counter()
 
     if ctype == "application/json" or text.lstrip().startswith(("{", "[")):
-        doc = parse_json_doc(text, fields=fields)
+        doc = parse_json_doc(text)
     elif ctype in ("application/xml", "text/xml") or text.lstrip().startswith("<?xml"):
         doc = parse_xml_doc(text)
     else:
-        # Parse the UNTRIMMED doc: list limits are an output concern, and the cache must keep the full doc
-        # so later calls with other limits / without --drop-jsonld are not silently truncated.
-        doc = parse_html(text, base_url=resp.final_url, max_chars=max_chars)
-        if fields:
-            doc = project_fields(doc, fields)
+        # Parse the FULL doc: list limits, the text cap and field projection are per-call output
+        # concerns (applied in _apply_fetch_output_limits), and the cache must keep the full doc
+        # so later calls with other limits / without --fields are not silently truncated.
+        doc = parse_html(text, base_url=resp.final_url)
 
     parse_ms = round((time.perf_counter() - t_parse) * 1000.0, 2)
     out_serialized = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
@@ -1434,6 +1623,8 @@ def process_one_url(
         links_limit=links_limit,
         images_limit=images_limit,
         drop_jsonld=drop_jsonld,
+        fields=fields,
+        max_chars=max_chars,
     )
 
 
@@ -1501,12 +1692,17 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                     i, u = futs[fut]
                     try:
                         res = fut.result()
-                        results.append(res)
                         outcomes[i] = (res, None)
                     except ToolError as e:
                         err_item = {"url": u, **e.to_dict()}
-                        errors.append(err_item)
                         outcomes[i] = (None, err_item)
+            # as_completed yields in completion order: rebuild both lists in the caller's URL order.
+            for i in range(len(urls)):
+                res_i, err_i = outcomes.get(i, (None, None))
+                if res_i is not None:
+                    results.append(res_i)
+                elif err_i is not None:
+                    errors.append(err_i)
 
         payload: Any = results[0] if len(urls) == 1 and results else {"results": results, "errors": errors}
         if args.format == "tsv" and len(urls) == 1 and results:
@@ -1537,7 +1733,12 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 
 
 def cmd_facets_olx(args: argparse.Namespace) -> int:
-    raw = fetch_olx_raw(args.query, limit=args.limit, allow_private=args.allow_private)
+    raw = fetch_olx_raw(
+        args.query,
+        limit=args.limit,
+        allow_private=args.allow_private,
+        timeout=getattr(args, "timeout", 15.0),
+    )
     counts = Counter()
     sample_titles: dict[int, str] = {}
     for it in raw:
@@ -1604,7 +1805,14 @@ def compute_price_stats(offers: list[dict[str, Any]], currency: str = "UAH") -> 
         for o in offers
         if o.get("p") is not None and (o.get("cur") or currency) == currency
     )
-    cats = dict(Counter(o["cat_id"] for o in offers if o.get("cat_id") is not None).most_common(5))
+    # Only hashable scalar category IDs are counted (a malformed list/dict cat_id must not crash Counter).
+    cats = dict(
+        Counter(
+            o.get("cat_id")
+            for o in offers
+            if isinstance(o.get("cat_id"), (str, int, float)) and not isinstance(o.get("cat_id"), bool)
+        ).most_common(5)
+    )
     if not prices:
         return {"count": len(offers), "priced": 0, "cur": currency, "cats": cats}
     qs = statistics.quantiles(prices, n=4) if len(prices) >= 4 else [prices[0], statistics.median(prices), prices[-1]]
@@ -1663,12 +1871,12 @@ def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[s
                 html_url += "?" + urllib.parse.urlencode(qparams)
             hresp = fetch_url(html_url, allow_private=args.allow_private, timeout=args.timeout)
             rows = parse_olx_html_search(
-                hresp.body.decode("utf-8", errors="replace"),
+                _decode_body(hresp.body, getattr(hresp, "charset", "")),
                 base_url=hresp.final_url,
                 max_desc_chars=parse_desc_chars,
                 include_desc=fetch_desc,
                 skip_promoted=bool(getattr(args, "skip_promoted", False)),
-            )[: args.limit]
+            )[: min(max(args.limit, 1), 50)]
             for r in rows:
                 r["query"] = query
             return rows
@@ -1682,8 +1890,11 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
 
     # Deduplicate identical queries while keeping order
     uniq_queries = _dedup_keep_order(queries)
-    exc_re = re.compile(args.exclude, re.IGNORECASE) if args.exclude else None
-    must_re = re.compile(args.must_match, re.IGNORECASE) if args.must_match else None
+    try:
+        exc_re = re.compile(args.exclude, re.IGNORECASE) if args.exclude else None
+        must_re = re.compile(args.must_match, re.IGNORECASE) if args.must_match else None
+    except re.error as e:
+        raise ToolError("INVALID_INPUT", f"Invalid regex: {e}", EXIT_BLOCKED_INPUT) from e
 
     batch_rows: dict[str, list[dict[str, Any]]] = {}
     errors: list[dict[str, Any]] = []
@@ -1728,11 +1939,22 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
                 if must_re and not must_re.search(hay):
                     continue
                 if cache_db:
-                    st = cache_db.track_item(f"olx:{rid}", "olx.ua", row.get("t", ""), row.get("p"), row.get("cur", "UAH"), row.get("u", ""))
+                    st = cache_db.track_item(
+                        f"olx:{rid}",
+                        "olx.ua",
+                        row.get("t", ""),
+                        row.get("p"),
+                        row.get("cur", "UAH"),
+                        row.get("u", ""),
+                        commit=False,
+                    )
                     row["st"] = st
                     if args.only_new and st == "seen":
                         continue
                 out.append(row)
+        if cache_db:
+            # One commit for the whole batch instead of a SQLite commit per row.
+            cache_db.commit()
     finally:
         if cache_db:
             cache_db.close()
@@ -1886,6 +2108,7 @@ def build_parser() -> argparse.ArgumentParser:
     fo = sub.add_parser("facets-olx", help="Summarize OLX.ua category IDs for a query.")
     fo.add_argument("query")
     fo.add_argument("--limit", type=int, default=30)
+    fo.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout seconds.")
     fo.add_argument("--format", choices=["tsv", "json"], default="tsv")
     fo.add_argument("--allow-private", action="store_true", help=argparse.SUPPRESS)
     fo.set_defaults(func=cmd_facets_olx)
@@ -1921,6 +2144,7 @@ def build_parser() -> argparse.ArgumentParser:
     do.add_argument("target", help="Numeric offer ID or full OLX listing URL.")
     do.add_argument("--fallback-url", default=None, help="HTML listing URL to use if API returns 403.")
     do.add_argument("--max-chars", type=int, default=800)
+    do.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout seconds.")
     do.add_argument("--format", choices=["json", "json-pretty"], default="json")
     do.add_argument("--allow-private", action="store_true", help=argparse.SUPPRESS)
     do.set_defaults(func=cmd_detail_olx)

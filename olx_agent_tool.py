@@ -62,7 +62,7 @@ DEFAULT_BLACKLIST_RE = re.compile(
     r"(?:"
     r"\b(?:k80|m10|m40|m60|grid\s*k[12])\b|"
     r"\b(?:mining|cmp|hx|p106|p104|p102)\b|"
-    r"\b[1-8]\s*(?:gb|гб)\b|"
+    r"\b(?<![\d.,])[1-8]\s*(?:gb|гб)\b(?!\s*/\s*(?:s|с|сек)\b)|"
     r"\b(?:4060\s*ti|5060\s*ti|3060)\s*8\b|"
     r"коробк|кулер|охлажд|охолодж|водянок|водоблок|backplate|райзер|кабель|"
     r"перехідник|переходник|на\s*запчаст|несправн|не\s*робоч|нерабоч|"
@@ -160,13 +160,7 @@ def http_get_json(url: str, timeout: int = 15, retries: int = 2) -> dict[str, An
         req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8")
-                if not body.strip():
-                    raise ValueError("Empty response body from OLX API")
-                data = json.loads(body)
-                if not isinstance(data, dict):
-                    raise ValueError("Expected JSON object from OLX API")
-                return data
+                raw_body = resp.read()
         except urllib.error.HTTPError as e:
             last_err = e
             if e.code in (429, 500, 502, 503, 504) and attempt < retries:
@@ -178,18 +172,36 @@ def http_get_json(url: str, timeout: int = 15, retries: int = 2) -> dict[str, An
                     "try lower rate, residential IP, or a browser fallback."
                 ) from e
             raise RuntimeError(f"HTTP {e.code} from OLX API: {url}") from e
-        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             last_err = e
             if attempt < retries:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise RuntimeError(f"Request failed ({url}): {e}") from e
+        # Malformed/empty/undecodable JSON is not transient: fail immediately without retries.
+        try:
+            body = raw_body.decode("utf-8")
+            if not body.strip():
+                raise ValueError("Empty response body from OLX API")
+            data = json.loads(body)
+            if not isinstance(data, dict):
+                raise ValueError("Expected JSON object from OLX API")
+        except (ValueError, UnicodeDecodeError) as e:
+            raise RuntimeError(f"Request failed ({url}): {e}") from e
+        return data
     raise RuntimeError(f"Request failed after retries ({url}): {last_err}")
 
 
 def parse_offer(item: dict[str, Any], max_desc_chars: int = 0) -> Offer:
     if not isinstance(item, dict) or "id" not in item:
         raise ValueError("Offer missing required 'id' field")
+    raw_id = item["id"]
+    if isinstance(raw_id, bool):
+        raise ValueError("Invalid 'id' field")
+    try:
+        offer_id = int(raw_id)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError("Invalid 'id' field") from e
     price_val: int | None = None
     currency = "UAH"
     condition = ""
@@ -203,8 +215,11 @@ def parse_offer(item: dict[str, Any], max_desc_chars: int = 0) -> Offer:
             continue
         if key == "price":
             raw_v = val.get("value")
-            if isinstance(raw_v, (int, float)):
-                price_val = int(raw_v)
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+                try:
+                    price_val = int(raw_v)
+                except (OverflowError, ValueError):
+                    price_val = None
             cur = val.get("currency")
             if isinstance(cur, str) and cur:
                 currency = cur
@@ -221,7 +236,7 @@ def parse_offer(item: dict[str, Any], max_desc_chars: int = 0) -> Offer:
     desc = strip_html(str(item.get("description") or ""), max_desc_chars) if max_desc_chars > 0 else ""
 
     return Offer(
-        id=int(item["id"]),
+        id=offer_id,
         title=str(item.get("title") or "").strip(),
         price=price_val,
         currency=currency,
@@ -318,7 +333,7 @@ def apply_dedup(conn: sqlite3.Connection, offers: list[Offer], only_new: bool) -
                 if not only_new:
                     out.append(offer)
             conn.execute(
-                "UPDATE seen_offers SET last_price = ?, last_seen_ts = ? WHERE id = ?",
+                "UPDATE seen_offers SET last_price = COALESCE(?, last_price), last_seen_ts = ? WHERE id = ?",
                 (offer.price, now, offer.id),
             )
     conn.commit()
@@ -380,8 +395,11 @@ def cmd_search(args: argparse.Namespace) -> int:
         sort_by=args.sort,
         max_desc_chars=desc_chars,
     )
-    exclude_re = re.compile(args.exclude, re.IGNORECASE) if args.exclude else None
-    must_re = re.compile(args.must_match, re.IGNORECASE) if args.must_match else None
+    try:
+        exclude_re = re.compile(args.exclude, re.IGNORECASE) if args.exclude else None
+        must_re = re.compile(args.must_match, re.IGNORECASE) if args.must_match else None
+    except re.error as e:
+        raise RuntimeError(f"Invalid regex: {e}") from e
     offers = filter_offers(offers, exclude_re, must_re, args.skip_promoted, args.max_price)
 
     if args.db:
@@ -399,7 +417,10 @@ def cmd_detail(args: argparse.Namespace) -> int:
     url = f"{API_BASE}/{args.offer_id}/"
     payload = http_get_json(url)
     item = payload.get("data") or payload
-    offer = parse_offer(item, max_desc_chars=args.max_chars)
+    try:
+        offer = parse_offer(item, max_desc_chars=args.max_chars)
+    except ValueError as e:
+        raise RuntimeError(f"Malformed offer payload: {e}") from e
     out = offer.to_compact_dict(include_desc=True)
     if args.format == "json-pretty":
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -414,11 +435,13 @@ def cmd_gpu_watch(args: argparse.Namespace) -> int:
     seen_batch: set[int] = set()
     errors: list[str] = []
 
-    for idx, entry in enumerate(GPU_WATCHLIST):
+    processed = 0
+    for entry in GPU_WATCHLIST:
         if args.tier != "all" and entry["tier"] != args.tier:
             continue
-        if idx > 0 and args.delay > 0:
+        if processed > 0 and args.delay > 0:
             time.sleep(args.delay)
+        processed += 1
         try:
             offers = fetch_offers(
                 query=entry["query"],

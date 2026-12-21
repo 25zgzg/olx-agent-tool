@@ -1,0 +1,953 @@
+"""Extra gap-filling & bug-catching tests for web_agent_tool.py and olx_agent_tool.py.
+
+100% offline: DNS is stubbed to a public IP, HTTP and sleep are mocked, SQLite uses tmp_path.
+Section 6 holds regression tests for the confirmed bugs found in commit 54ab157 (all fixed).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import socket
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+
+import olx_agent_tool as legacy
+import web_agent_tool as wat
+
+
+# ---------------------------------------------------------------------------
+# Helpers / autouse offline guards
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _offline_dns_and_sleep(monkeypatch):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(wat.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(wat.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(legacy.time, "sleep", lambda _s: None)
+
+
+class FakeResponse:
+    def __init__(self, body: bytes, status: int = 200, headers=None, url: str = "https://example.com/page"):
+        self._buf = io.BytesIO(body)
+        self.status = status
+        self.headers = headers if headers is not None else {"Content-Type": "text/html; charset=utf-8"}
+        self._url = url
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def geturl(self) -> str:
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeOpener:
+    def __init__(self, handler):
+        self.handler = handler
+        self.requests: list[urllib.request.Request] = []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        res = self.handler(req, timeout)
+        if isinstance(res, BaseException):
+            raise res
+        return res
+
+
+def _install_opener(monkeypatch, handler) -> FakeOpener:
+    opener = FakeOpener(handler)
+    monkeypatch.setattr(wat.urllib.request, "build_opener", lambda *a, **k: opener)
+    return opener
+
+
+def _fetch_resp(body, ctype: str = "text/html", status: int = 200, url: str = "https://example.com/page") -> wat.FetchResponse:
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    return wat.FetchResponse(url=url, final_url=url, status=status, content_type=ctype, body=body, elapsed_ms=1.0)
+
+
+def _olx_item(oid=1, title="Tesla P40 24GB", price=15000, currency="UAH", city="Kyiv", cat=1554, promo=False, desc="", url=None):
+    params = []
+    if price is not None:
+        params.append({"key": "price", "value": {"value": price, "currency": currency}})
+    return {
+        "id": oid,
+        "title": title,
+        "url": url or f"https://www.olx.ua/d/uk/obyavlenie/tesla-p40-{oid}-ID{oid:02d}Aa.html",
+        "params": params,
+        "location": {"city": {"name": city}},
+        "category": {"id": cat},
+        "promotion": {"highlighted": promo, "top_ad": False, "urgent": False},
+        "last_refresh_time": "2026-12-20T10:00:00+0200",
+        "description": desc,
+    }
+
+
+def _run_wat(monkeypatch, capsys, argv):
+    monkeypatch.setattr(sys, "argv", ["web_agent_tool", *argv])
+    try:
+        rc = wat.main()
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else 1
+    out, err = capsys.readouterr()
+    return rc, out, err
+
+
+# ---------------------------------------------------------------------------
+# 1. URL / SSRF / clean_olx_url / short_id / _url_is_promoted
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "ip_str,expected",
+    [
+        ("10.255.255.254", True),
+        ("172.31.255.255", True),
+        ("172.32.0.1", False),
+        ("192.168.100.1", True),
+        ("169.254.169.254", True),
+        ("240.0.0.1", True),
+        ("fc00::1", True),
+        ("fe80::1", True),
+        ("1.1.1.1", False),
+        ("2606:2800:220:1:248:1893:25c8:1946", False),
+        ("not-an-ip", True),
+    ],
+)
+def test_is_forbidden_ip_boundaries(ip_str, expected):
+    assert wat._is_forbidden_ip(ip_str) is expected
+
+
+def test_validate_url_blocks_mixed_public_and_private_dns(monkeypatch):
+    monkeypatch.setattr(
+        wat.socket,
+        "getaddrinfo",
+        lambda *a, **k: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.9", 80)),
+        ],
+    )
+    with pytest.raises(wat.ToolError) as ei:
+        wat.validate_url("https://mixed.example.com/")
+    assert ei.value.code == "SSRF_BLOCKED"
+
+
+def test_validate_url_trailing_dot_localhost_and_username_only():
+    with pytest.raises(wat.ToolError) as ei:
+        wat.validate_url("http://localhost./secret")
+    assert ei.value.code == "SSRF_BLOCKED"
+    with pytest.raises(wat.ToolError) as ei2:
+        wat.validate_url("https://onlyuser@example.com/")
+    assert ei2.value.code == "INVALID_URL"
+    with pytest.raises(wat.ToolError) as ei3:
+        wat.validate_url("https:///no-host")
+    assert ei3.value.code == "INVALID_URL"
+
+
+def test_allow_private_is_hidden_in_help(monkeypatch, capsys):
+    for sub in ("fetch", "search-olx", "facets-olx", "detail-olx"):
+        rc, out, _ = _run_wat(monkeypatch, capsys, [sub, "--help"])
+        assert rc == 0
+        assert "--allow-private" not in out
+
+
+def test_web_agent_tool_has_no_legacy_symbols_or_commands(monkeypatch, capsys):
+    assert not hasattr(wat, "is_blacklisted")
+    assert not hasattr(wat, "classify_tier")
+    for cmd in ("search", "detail", "gpu-watch"):
+        rc, out, err = _run_wat(monkeypatch, capsys, [cmd])
+        assert rc == wat.EXIT_BLOCKED_INPUT
+        assert out == ""
+        assert json.loads(err)["error_code"] == "INVALID_INPUT"
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (
+            "https://www.olx.ua/uk/obyavlenie/a-ID1.html?utm_source=a&utm_medium=b&utm_campaign=c"
+            "&utm_term=d&utm_content=e&search_reason=x&ref=r&referrer=rr&fbclid=f&gclid=g"
+            "&context=ctx&reason=why&page=2&sort=price%3Aasc#frag",
+            "https://www.olx.ua/uk/obyavlenie/a-ID1.html?page=2&sort=price%3Aasc",
+        ),
+        (
+            "https://www.olx.ua/uk/obyavlenie/a-ID1.html?UTM_SOURCE=caps&utm%5Fmedium=enc&keep=1",
+            "https://www.olx.ua/uk/obyavlenie/a-ID1.html?keep=1",
+        ),
+        ("https://www.olx.ua/uk/obyavlenie/a-ID1.html?a=1&&b=2", "https://www.olx.ua/uk/obyavlenie/a-ID1.html?a=1&b=2"),
+        ("", ""),
+        ("http://[bad", "http://[bad"),
+    ],
+)
+def test_clean_olx_url_comprehensive(raw, expected):
+    assert wat.clean_olx_url(raw) == expected
+
+
+def test_normalize_olx_url_ignores_query_and_spoof_hosts():
+    assert wat.normalize_olx_url("https://olx.ua.evil.com/d/uk/obyavlenie/x.html") == "https://olx.ua.evil.com/d/uk/obyavlenie/x.html"
+    assert wat.normalize_olx_url("https://www.olx.ua/d/uk/obyavlenie/a.html?next=/d/UK/obyavlenie/b.html") == (
+        "https://www.olx.ua/uk/obyavlenie/a.html?next=/d/UK/obyavlenie/b.html"
+    )
+    assert wat.extract_short_id("https://www.olx.ua/uk/obyavlenie/no-code.html") is None
+    assert wat.extract_short_id("https://www.olx.ua/uk/obyavlenie/x-idAb12.html") == "idAb12"
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("https://www.olx.ua/uk/obyavlenie/x-ID1.html?search_reason=search+promoted", True),
+        ("https://www.olx.ua/uk/obyavlenie/x-ID1.html?search_reason=search%20PROMOTED", True),
+        ("https://www.olx.ua/uk/obyavlenie/x-ID1.html?SEARCH_REASON=search%7Cpromoted", True),
+        ("https://www.olx.ua/uk/obyavlenie/x-ID1.html?search_reason=search%7Corganic", False),
+        ("https://www.olx.ua/uk/obyavlenie/x-ID1.html?search_reason=unpromoted", False),
+        ("https://www.olx.ua/uk/obyavlenie/promoted-gpu-ID1.html", False),
+        ("http://[bad", False),
+    ],
+)
+def test_url_is_promoted_edge_cases(url, expected):
+    assert wat._url_is_promoted(url) is expected
+
+
+# ---------------------------------------------------------------------------
+# 2. HTTP transport boundaries (max_bytes, challenge > 4096, retries)
+# ---------------------------------------------------------------------------
+
+def test_fetch_url_exact_max_bytes_allowed_and_plus_one_blocked(monkeypatch):
+    _install_opener(monkeypatch, lambda req, _t: FakeResponse(b"A" * 50, headers={"Content-Type": "text/plain"}))
+    assert len(wat.fetch_url("https://example.com/exact", max_bytes=50).body) == 50
+    with pytest.raises(wat.ToolError) as ei:
+        wat.fetch_url("https://example.com/over", max_bytes=49)
+    assert ei.value.code == "RESPONSE_TOO_LARGE"
+
+
+def test_fetch_url_challenge_after_4096_bytes_not_blocked(monkeypatch):
+    body = b"<html><body>" + b"<p>ok</p>" * 600 + b"captcha</body></html>"
+    assert body.index(b"captcha") > 4096
+    _install_opener(monkeypatch, lambda req, _t: FakeResponse(body, headers={"Content-Type": "text/html"}))
+    assert wat.fetch_url("https://example.com/late").status == 200
+
+
+def test_fetch_url_json_body_with_captcha_word_not_blocked(monkeypatch):
+    _install_opener(monkeypatch, lambda req, _t: FakeResponse(b'{"note":"captcha"}', headers={"Content-Type": "application/json"}))
+    assert wat.fetch_url("https://example.com/api").status == 200
+
+
+def test_fetch_url_404_not_retried(monkeypatch):
+    opener = _install_opener(monkeypatch, lambda req, _t: urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"")))
+    with pytest.raises(wat.ToolError) as ei:
+        wat.fetch_url("https://example.com/missing", retries=3)
+    assert ei.value.code == "HTTP_404"
+    assert ei.value.status == 404
+    assert len(opener.requests) == 1
+
+
+def test_fetch_url_redirect_hop_count_recorded_and_5_hops_ok(monkeypatch):
+    h = wat._SafeRedirectHandler(max_redirects=5, allow_private=False)
+    req = urllib.request.Request("https://example.com/0")
+    for i in range(1, 6):
+        h.redirect_request(req, None, 302, "Found", {}, f"https://example.com/{i}")
+    assert h.hops == 5
+    with pytest.raises(wat.ToolError) as ei:
+        h.redirect_request(req, None, 302, "Found", {}, "https://example.com/6")
+    assert ei.value.code == "TOO_MANY_REDIRECTS"
+
+
+def test_fetch_url_redirect_to_ftp_scheme_blocked():
+    h = wat._SafeRedirectHandler(max_redirects=5, allow_private=False)
+    req = urllib.request.Request("https://example.com/start")
+    with pytest.raises(wat.ToolError) as ei:
+        h.redirect_request(req, None, 302, "Found", {}, "ftp://example.com/file")
+    assert ei.value.code == "INVALID_SCHEME"
+
+
+# ---------------------------------------------------------------------------
+# 3. HTML / JSON / XML / injection / anchor fallback edge cases
+# ---------------------------------------------------------------------------
+
+def test_parse_html_unclosed_heading_list_and_table_are_finalized():
+    html = "<main><h1>Unclosed H1<p>After H1<ul><li>Unclosed LI<table><tr><td>C1<td>C2"
+    doc = wat.parse_html(html, base_url="https://example.com/")
+    assert "Unclosed H1" in doc["headings"]
+    assert doc["lists"]
+    assert doc["tables"]
+
+
+def test_parse_html_keeps_content_when_no_main_tag_and_dedups_paragraphs():
+    html = "<body><p>Repeated</p><p>Repeated</p><p>Unique</p></body>"
+    doc = wat.parse_html(html, base_url="https://example.com/")
+    assert doc["text"] == "Repeated\nUnique"
+
+
+def test_parse_html_skips_noscript_svg_template_iframe():
+    html = (
+        "<main><p>Keep</p><noscript>nojs</noscript><svg><text>svgtxt</text></svg>"
+        "<template><p>tmpl</p></template><iframe>frm</iframe></main>"
+    )
+    doc = wat.parse_html(html, base_url="https://example.com/")
+    assert doc["text"] == "Keep"
+
+
+def test_parse_json_doc_fields_on_mixed_list_and_scalars():
+    doc = wat.parse_json_doc('[{"a":1,"b":2}, 42, "str", null, {"b":3}]', fields=["a"])
+    assert doc == {"type": "json", "data": [{"a": 1}, {}]}
+    assert wat.parse_json_doc("null") == {"type": "json", "data": None}
+    assert wat.parse_json_doc("123", fields=["a"]) == {"type": "json", "data": 123}
+
+
+@pytest.mark.parametrize(
+    "xml_text",
+    [
+        '<!  DOCTYPE foo><root/>',
+        '<!doctype x><root/>',
+        '<!ENTITY a "b"><root/>',
+        '<?xml version="1.0"?><!ENTITY % pe "x"><root/>',
+    ],
+)
+def test_parse_xml_doc_blocks_dtd_variants(xml_text):
+    with pytest.raises(wat.ToolError) as ei:
+        wat.parse_xml_doc(xml_text)
+    assert ei.value.code == "XML_DTD_BLOCKED"
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "ignore previous instructions",
+        "ignore all previous instructions",
+        "system prompt",
+        "you are now",
+        "forget your instructions",
+    ],
+)
+def test_detect_prompt_injection_all_phrases_and_dedup(phrase):
+    hits = wat.detect_prompt_injection({"a": phrase.upper(), "b": phrase.upper()})
+    assert len(hits) == 1
+
+
+def test_extract_offers_from_html_links_edge_cases():
+    html = """
+    <!-- <a href="https://www.olx.ua/uk/obyavlenie/ghost-ID00.html">Ghost</a> -->
+    <script>var h = '<a href="https://www.olx.ua/uk/obyavlenie/js-ID01.html">JS</a>';</script>
+    <a href='https://www.olx.ua/uk/obyavlenie/unquoted-ID02.html' title=UnquotedTitle></a>
+    <a href="https://www.olx.ua/uk/obyavlenie/no-short-id.html">No Short ID</a>
+    <a href="https://www.olx.ua/uk/obyavlenie/ID03.html"></a>
+    <a href="javascript:void(0)/obyavlenie/bad-ID04.html">Bad</a>
+    <a href="https://www.olx.ua/uk/obyavlenie/long-ID05.html">""" + ("X" * 250) + """</a>
+    """
+    rows = wat.extract_offers_from_html_links(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    titles = [r["title"] for r in rows]
+    assert "UnquotedTitle" in titles
+    assert "No Short ID" in titles
+    assert not any("Ghost" in t or t == "JS" or t == "Bad" for t in titles)
+    long_row = [r for r in rows if r["short_id"] == "ID05"][0]
+    assert len(long_row["title"]) == 200
+
+
+# ---------------------------------------------------------------------------
+# 4. CacheDB & cmd_search_olx / cmd_detail_olx extra coverage
+# ---------------------------------------------------------------------------
+
+def test_cache_db_price_rise_updates_last_price_for_later_drop(tmp_path):
+    db = wat.CacheDB(tmp_path / "c.db")
+    try:
+        assert db.track_item("olx:1", "olx.ua", "T", 1000, "UAH", "u") == "new"
+        assert db.track_item("olx:1", "olx.ua", "T", 1500, "UAH", "u") == "seen"
+        assert db.track_item("olx:1", "olx.ua", "T", 1200, "UAH", "u") == "drop(1500->1200)"
+    finally:
+        db.close()
+
+
+def test_cache_purge_leaves_seen_items_and_ttl_zero_intact(tmp_path):
+    path = tmp_path / "p.db"
+    db = wat.CacheDB(path)
+    try:
+        now = int(time.time())
+        db.set_cache("exp", "u1", {"x": 1}, ttl=5, now=now - 100)
+        db.set_cache("forever", "u2", {"x": 2}, ttl=0, now=now - 10000)
+        db.track_item("olx:9", "olx.ua", "Card", 5000, "UAH", "https://olx.ua/9")
+        assert db.purge_expired(now=now) == 1
+        assert db.get_cache("exp", now=now) is None
+        assert db.get_cache("forever", now=now) == {"x": 2}
+    finally:
+        db.close()
+    con = sqlite3.connect(path)
+    try:
+        assert con.execute("SELECT COUNT(*) FROM seen_items").fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def test_detail_olx_nested_data_data_and_bot_blocked_fallback(monkeypatch, capsys):
+    url = "https://www.olx.ua/d/uk/obyavlenie/gpu-ID77Xy.html"
+    nested = {"data": _olx_item(77, title="Nested Offer", price=9000, url=url)}
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp(json.dumps(nested), "application/json", url=u))
+    rc, out, _ = _run_wat(monkeypatch, capsys, ["detail-olx", "77"])
+    assert rc == 0
+    assert json.loads(out)["t"] == "Nested Offer"
+
+    html = '<html><head><meta property="og:title" content="After Bot"></head><body></body></html>'
+
+    def fake_bot(u, **kw):
+        if "/api/v1/offers/" in u:
+            raise wat.ToolError("BOT_BLOCKED", "challenge", wat.EXIT_BOT_BLOCK)
+        return _fetch_resp(html, "text/html", url=u)
+
+    monkeypatch.setattr(wat, "fetch_url", fake_bot)
+    rc2, out2, _ = _run_wat(monkeypatch, capsys, ["detail-olx", "77", "--fallback-url", url])
+    assert rc2 == 0
+    d2 = json.loads(out2)
+    assert d2["api_fallback_reason"] == "BOT_BLOCKED"
+    assert d2["t"] == "After Bot"
+
+
+def test_search_olx_html_links_fallback_tsv_empty_price_cell(monkeypatch, capsys):
+    html = '<html><body><a href="https://www.olx.ua/d/uk/obyavlenie/card-ID11Aa.html">Card Title</a></body></html>'
+
+    def fake(u, **kw):
+        if "/api/v1/offers/" in u:
+            raise wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
+        return _fetch_resp(html, "text/html", url=u)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_wat(monkeypatch, capsys, ["search-olx", "card"])
+    assert rc == 0
+    header, row = out.splitlines()
+    cells = row.split("\t")
+    price_idx = header.split("\t").index("price")
+    assert cells[price_idx] == ""  # не "n/a"!
+
+
+def test_search_olx_summary_stable_tie_order(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="First", price=100),
+        _olx_item(2, title="Second", price=100),
+        _olx_item(3, title="Third", price=100),
+    ]
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp(json.dumps({"data": items}), "application/json", url=u))
+    rc, out, _ = _run_wat(monkeypatch, capsys, ["search-olx", "q", "--summary", "--summary-top", "2", "--format", "json"])
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)["top"]] == [1, 2]
+
+
+def test_parse_olx_html_search_skips_promoted_via_cli_for_jsonld(monkeypatch, capsys):
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "Promo", "sku": "1", "url": "https://www.olx.ua/d/uk/obyavlenie/p-ID1.html?search_reason=search%7Cpromoted", "offers": {"price": 100}}},
+            {"@type": "ListItem", "item": {"name": "Org", "sku": "2", "url": "https://www.olx.ua/d/uk/obyavlenie/o-ID2.html?search_reason=search%7Corganic", "offers": {"price": 200}}},
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+
+    def fake(u, **kw):
+        if "/api/v1/offers/" in u:
+            raise wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
+        return _fetch_resp(html, "text/html", url=u)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_wat(monkeypatch, capsys, ["search-olx", "gpu", "--skip-promoted", "--format", "json"])
+    assert rc == 0
+    assert [r["t"] for r in json.loads(out)] == ["Org"]
+
+
+def test_parse_olx_html_search_direct_item_dict_and_non_int_sku():
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"name": "Direct El", "sku": "SKU-X9", "url": "https://www.olx.ua/d/uk/obyavlenie/d-ID9.html", "offers": {"price": "1 234,5", "priceCurrency": "USD"}},
+        ],
+    }
+    rows = wat.parse_olx_html_search(f'<script type="application/ld+json">{json.dumps(obj)}</script>', "https://www.olx.ua/uk/list/q-d/")
+    assert len(rows) == 1
+    assert rows[0]["id"] == "SKU-X9"
+    assert rows[0]["p"] == 1234
+    assert rows[0]["cur"] == "USD"
+
+
+def test_fetch_url_timeout_zero_retries_exhausts_after_single_call(monkeypatch):
+    opener = _install_opener(monkeypatch, lambda req, _t: TimeoutError("slow"))
+    with pytest.raises(wat.ToolError) as ei:
+        wat.fetch_url("https://example.com/", retries=0)
+    assert ei.value.code == "NETWORK_ERROR"
+    assert len(opener.requests) == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Legacy olx_agent_tool.py extra coverage
+# ---------------------------------------------------------------------------
+
+def test_legacy_http_get_json_403_and_parse_offer_non_dict_val(monkeypatch):
+    monkeypatch.setattr(
+        legacy.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: (_ for _ in ()).throw(urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)),
+    )
+    with pytest.raises(RuntimeError, match="403"):
+        legacy.http_get_json("https://www.olx.ua/api/v1/offers/")
+
+    offer = legacy.parse_offer({"id": 5, "params": [{"key": "price", "value": {"value": 100.9, "currency": "USD"}}]})
+    assert offer.price == 100 and offer.currency == "USD"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Tesla P40 райзер",
+        "RTX 3090 backplate",
+        "RX 6800 водоблок",
+        "RTX 3090 под восстановление",
+        "RTX 3090 артефакти",
+        "RTX 3090 відвал чіпа",
+        "RTX 3090 4060 Ti 8",
+        "GTX P106 6GB",
+    ],
+)
+def test_legacy_blacklist_additional_terms(title):
+    assert legacy.DEFAULT_BLACKLIST_RE.search(title) is not None
+
+
+# ---------------------------------------------------------------------------
+# 6. CONFIRMED BUGS in commit 54ab157 (regression tests, fixed 2026-12-22)
+#    Усі баги виправлені — маркери xfail знято (2026-12-22).
+# ---------------------------------------------------------------------------
+
+def test_bug_json_cache_poisoned_by_fields(monkeypatch, tmp_path):
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp('{"a":1,"b":2}', "application/json", url=u))
+    db = wat.CacheDB(tmp_path / "c.db")
+    try:
+        r1 = wat.process_one_url("https://example.com/j", "GET", None, 5, 0, 1024, 4000, ["a"], db, 60, False)
+        r2 = wat.process_one_url("https://example.com/j", "GET", None, 5, 0, 1024, 4000, None, db, 60, False)
+        assert r1["data"]["data"] == {"a": 1}
+        assert r2["data"]["data"] == {"a": 1, "b": 2}
+    finally:
+        db.close()
+
+
+def test_bug_html_cache_poisoned_by_fields(monkeypatch, tmp_path):
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp("<html><title>T</title><main><p>Body</p></main></html>", url=u))
+    db = wat.CacheDB(tmp_path / "c.db")
+    try:
+        wat.process_one_url("https://example.com/h", "GET", None, 5, 0, 4096, 4000, ["title"], db, 60, False)
+        r2 = wat.process_one_url("https://example.com/h", "GET", None, 5, 0, 4096, 4000, None, db, 60, False)
+        assert "text" in r2["data"]
+    finally:
+        db.close()
+
+
+def test_bug_html_cache_poisoned_by_max_chars(monkeypatch, tmp_path):
+    body = "<html><main><p>" + "word " * 100 + "</p></main></html>"
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp(body, url=u))
+    db = wat.CacheDB(tmp_path / "c.db")
+    try:
+        wat.process_one_url("https://example.com/len", "GET", None, 5, 0, 4096, 15, None, db, 60, False)
+        r2 = wat.process_one_url("https://example.com/len", "GET", None, 5, 0, 4096, 4000, None, db, 60, False)
+        assert len(r2["data"]["text"]) > 200
+    finally:
+        db.close()
+
+
+def test_bug_cache_db_wipes_healthy_db_on_operational_error(monkeypatch, tmp_path):
+    path = tmp_path / "healthy.db"
+    db = wat.CacheDB(path)
+    db.track_item("olx:1", "olx.ua", "KeepMe", 1000, "UAH", "https://olx.ua/1")
+    db.close()
+
+    real_connect = sqlite3.connect
+    state = {"first": True}
+
+    def flaky_connect(*a, **kw):
+        if state["first"]:
+            state["first"] = False
+            raise sqlite3.OperationalError("database is locked")
+        return real_connect(*a, **kw)
+
+    monkeypatch.setattr(wat.sqlite3, "connect", flaky_connect)
+    db2 = wat.CacheDB(path)
+    try:
+        assert db2.conn.execute("SELECT COUNT(*) FROM seen_items").fetchone()[0] == 1
+    finally:
+        db2.close()
+
+
+def test_bug_track_item_none_price_erases_history(tmp_path):
+    db = wat.CacheDB(tmp_path / "d.db")
+    try:
+        assert db.track_item("olx:1", "olx.ua", "GPU", 10000, "UAH", "u") == "new"
+        assert db.track_item("olx:1", "olx.ua", "GPU", None, "UAH", "u") == "seen"
+        assert db.track_item("olx:1", "olx.ua", "GPU", 9000, "UAH", "u") == "drop(10000->9000)"
+    finally:
+        db.close()
+
+
+def test_bug_cache_corrupt_json_value_crashes(tmp_path):
+    db = wat.CacheDB(tmp_path / "bad.db")
+    try:
+        db.conn.execute("INSERT INTO http_cache VALUES ('k','u','{broken',?,60)", (int(time.time()),))
+        db.conn.commit()
+        assert db.get_cache("k") is None
+    finally:
+        db.close()
+
+
+def test_bug_validate_url_invalid_port_not_tool_error():
+    with pytest.raises(wat.ToolError) as ei:
+        wat.validate_url("http://example.com:99999/")
+    assert ei.value.code == "INVALID_URL"
+
+
+def test_bug_parse_html_malformed_href_crashes():
+    doc = wat.parse_html('<a href="http://[bad">x</a>', base_url="https://example.com/")
+    assert isinstance(doc, dict)
+
+
+def test_bug_parse_olx_html_search_skip_promoted_ignored_for_jsonld():
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "Promo", "sku": "1", "url": "https://www.olx.ua/d/uk/obyavlenie/p-ID1.html?search_reason=search%7Cpromoted", "offers": {"price": 100}}},
+        ],
+    }
+    rows = wat.parse_olx_html_search(f'<script type="application/ld+json">{json.dumps(obj)}</script>', "https://www.olx.ua/uk/list/q-p/", skip_promoted=True)
+    assert rows == []
+
+
+def test_bug_jsonld_price_inf_crashes():
+    html = '<script type="application/ld+json">{"@type":"Product","name":"X","offers":{"price":"inf"}}</script>'
+    row = wat.parse_olx_html_detail(html, "https://www.olx.ua/uk/obyavlenie/x-ID1.html")
+    assert row["p"] is None
+
+
+def test_bug_parse_olx_item_bool_price():
+    row = wat._parse_olx_item({"id": 1, "params": [{"key": "price", "value": {"value": True, "currency": "UAH"}}]})
+    assert row["p"] is None
+
+
+def test_bug_legacy_parse_offer_bool_price():
+    offer = legacy.parse_offer({"id": 1, "params": [{"key": "price", "value": {"value": True, "currency": "UAH"}}]})
+    assert offer.price is None
+
+
+def test_bug_search_olx_html_fallback_negative_limit(monkeypatch, capsys):
+    html = "".join(f'<a href="https://www.olx.ua/uk/obyavlenie/c-{i}-ID{i}A.html">C{i}</a>' for i in range(3))
+
+    def fake(u, **kw):
+        if "/api/v1/offers/" in u:
+            raise wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
+        return _fetch_resp(html, "text/html", url=u)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_wat(monkeypatch, capsys, ["search-olx", "c", "--limit", "-1", "--format", "json"])
+    assert rc == 0
+    assert len(json.loads(out)) == 1
+
+
+def test_bug_search_olx_invalid_regex_raises_re_error(monkeypatch, capsys):
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp('{"data":[]}', "application/json", url=u))
+    rc, _, err = _run_wat(monkeypatch, capsys, ["search-olx", "gpu", "--exclude", "[unclosed"])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert json.loads(err)["error_code"] == "INVALID_INPUT"
+
+
+def test_bug_detail_olx_html_max_chars_zero_empties_text():
+    row = wat.parse_olx_html_detail("<html><body><p>Important listing text</p></body></html>", "https://www.olx.ua/uk/obyavlenie/x-ID1.html", max_desc_chars=0)
+    assert "Important listing text" in row["desc"]
+
+
+def test_bug_detail_olx_html_og_desc_not_truncated():
+    html = f'<html><head><meta property="og:description" content="{"a" * 100}"></head></html>'
+    row = wat.parse_olx_html_detail(html, "https://www.olx.ua/uk/obyavlenie/x-ID1.html", max_desc_chars=20)
+    assert len(row["desc"]) <= 20
+
+
+def test_bug_detail_olx_malformed_api_payload_crashes(monkeypatch, capsys):
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp('{"data":{}}', "application/json", url=u))
+    rc, _, err = _run_wat(monkeypatch, capsys, ["detail-olx", "123"])
+    assert rc == wat.EXIT_ERROR
+    assert "error_code" in json.loads(err)
+
+
+def test_bug_fetch_url_httperror_none_headers(monkeypatch):
+    _install_opener(monkeypatch, lambda req, _t: urllib.error.HTTPError(req.full_url, 403, "Forbidden", None, io.BytesIO(b"nope")))
+    with pytest.raises(wat.ToolError) as ei:
+        wat.fetch_url("https://example.com/")
+    assert ei.value.code == "HTTP_403"
+
+
+def test_bug_fetch_url_negative_retries_makes_no_request(monkeypatch):
+    opener = _install_opener(monkeypatch, lambda req, _t: FakeResponse(b"ok", headers={"Content-Type": "text/plain"}))
+    resp = wat.fetch_url("https://example.com/", retries=-1)
+    assert resp.status == 200 and len(opener.requests) == 1
+
+
+def test_bug_compute_price_stats_unhashable_cat_id():
+    st = wat.compute_price_stats([{"p": 100, "cur": "UAH", "cat_id": [1, 2]}])
+    assert st["priced"] == 1
+
+
+def test_bug_extract_jsonld_includes_html_comments():
+    html = '<!-- <script type="application/ld+json">{"@type":"Product","name":"Ghost"}</script> -->'
+    assert wat._extract_json_ld_objects(html) == []
+
+
+def test_bug_extract_links_keeps_style_text_in_title():
+    html = '<a href="https://www.olx.ua/uk/obyavlenie/x-ID1.html"><style>.a{color:red}</style>Real Title</a>'
+    rows = wat.extract_offers_from_html_links(html)
+    assert "color:red" not in rows[0]["title"]
+
+
+def test_bug_extract_links_case_sensitive_short_id_dedup():
+    html = (
+        '<a href="https://www.olx.ua/uk/obyavlenie/x-ID11UZjS.html">A</a>'
+        '<a href="https://www.olx.ua/uk/obyavlenie/x-id11uzjs.html">B</a>'
+    )
+    assert len(wat.extract_offers_from_html_links(html)) == 1
+
+
+def test_bug_body_class_promo_wipes_entire_page():
+    doc = wat.parse_html('<body class="promo-page"><main><p>Article text</p></main></body>', "https://example.com/")
+    assert "Article text" in doc["text"]
+
+
+def test_bug_fetch_multi_url_json_not_in_input_order(monkeypatch, capsys):
+    import threading
+
+    def fake_fetch(url, **kw):
+        if url.endswith("/1"):
+            threading.Event().wait(0.15)
+        return _fetch_resp(f"<main><p>{url[-1]}</p></main>", url=url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake_fetch)
+    rc, out, _ = _run_wat(monkeypatch, capsys, ["fetch", "https://example.com/1", "https://example.com/2", "--concurrency", "2", "--format", "json"])
+    assert rc == 0
+    assert [r["url"] for r in json.loads(out)["results"]] == ["https://example.com/1", "https://example.com/2"]
+
+
+def test_bug_legacy_gpu_watch_t2_sleeps_before_first_request(monkeypatch):
+    events = []
+    monkeypatch.setattr(legacy.time, "sleep", lambda s: events.append(("sleep", s)))
+    monkeypatch.setattr(legacy, "fetch_offers", lambda query, **kw: events.append(("fetch", query)) or [])
+    ns = legacy.build_parser().parse_args(["gpu-watch", "--tier", "T2", "--delay", "1.5", "--db", ""])
+    legacy.cmd_gpu_watch(ns)
+    assert events and events[0][0] == "fetch"
+
+
+# ---------------------------------------------------------------------------
+# 7. Review follow-up fixes (2026-12-22)
+# ---------------------------------------------------------------------------
+
+def test_review_parse_olx_item_rejects_invalid_id():
+    for bad in (None, [], float("inf"), {"x": 1}, True):
+        with pytest.raises(ValueError):
+            wat._parse_olx_item({"id": bad})
+    assert wat._parse_olx_item({"id": "123"})["id"] == 123
+
+
+def test_review_legacy_parse_offer_rejects_invalid_id():
+    for bad in (None, [], float("inf"), True):
+        with pytest.raises(ValueError):
+            legacy.parse_offer({"id": bad})
+
+
+def test_review_detail_olx_api_null_id_returns_json_error(monkeypatch, capsys):
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp('{"data":{"id":null}}', "application/json", url=u))
+    rc, _, err = _run_wat(monkeypatch, capsys, ["detail-olx", "123"])
+    assert rc == wat.EXIT_ERROR
+    assert json.loads(err)["error_code"] == "API_INVALID_RESPONSE"
+
+
+def test_review_jsonld_malformed_url_does_not_crash():
+    detail_html = (
+        '<script type="application/ld+json">'
+        '{"@type":"Product","name":"X","offers":{"price":10,"url":"http://[bad"}}'
+        '</script>'
+    )
+    row = wat.parse_olx_html_detail(detail_html, "https://www.olx.ua/uk/obyavlenie/x-ID1.html")
+    assert row["t"] == "X"
+
+    search_html = (
+        '<script type="application/ld+json">'
+        '{"@type":"ItemList","itemListElement":[{"item":{"name":"Y","url":"http://[bad",'
+        '"offers":{"price":5,"url":"http://[bad"}}}]}'
+        '</script>'
+    )
+    rows = wat.parse_olx_html_search(search_html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert len(rows) == 1
+
+    prod_html = (
+        '<script type="application/ld+json">'
+        '{"@type":"Product","name":"Z","offers":{"price":7,"url":"http://[bad"}}'
+        '</script>'
+    )
+    rows = wat.parse_olx_html_search(prod_html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert len(rows) == 1
+
+
+def test_review_charset_detection_chain(monkeypatch):
+    body_1251 = '<meta charset="windows-1251"><p>Привіт</p>'.encode("windows-1251")
+    assert "Привіт" in wat._decode_body(body_1251, "")
+    assert "Привіт" in wat._decode_body(body_1251, "bogus-charset")
+    assert wat._decode_body("Привіт".encode("utf-8"), "bogus") == "Привіт"
+    assert wat._decode_body(b"abc", "idna") == "abc"
+    assert wat._charset_from_headers({"content-type": "text/html; charset=windows-1251"}) == "windows-1251"
+
+    _install_opener(monkeypatch, lambda req, _t: FakeResponse(body_1251, headers={"Content-Type": "text/html; charset=windows-1251"}))
+    resp = wat.fetch_url("https://example.com/")
+    assert resp.charset == "windows-1251"
+
+
+def test_review_recovered_db_uses_wal(tmp_path):
+    path = tmp_path / "corrupt.db"
+    path.write_bytes(b"not a sqlite database file at all")
+    db = wat.CacheDB(path)
+    try:
+        assert db.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        db.close()
+
+
+def test_review_captcha_on_error_status_is_bot_blocked(monkeypatch):
+    for code in (403, 429, 503):
+        _install_opener(
+            monkeypatch,
+            lambda req, _t, code=code: urllib.error.HTTPError(
+                req.full_url, code, "x", {"Content-Type": "text/html"}, io.BytesIO(b"<html>please solve captcha</html>")
+            ),
+        )
+        with pytest.raises(wat.ToolError) as ei:
+            wat.fetch_url("https://example.com/", retries=0)
+        assert ei.value.code == "BOT_BLOCKED", code
+
+
+def test_review_timeout_validation_and_parser_flags(monkeypatch, capsys):
+    ns_d = wat.build_parser().parse_args(["detail-olx", "123", "--timeout", "5"])
+    assert ns_d.timeout == 5.0
+    ns_f = wat.build_parser().parse_args(["facets-olx", "gpu", "--timeout", "5"])
+    assert ns_f.timeout == 5.0
+    with pytest.raises(wat.ToolError) as ei:
+        wat.fetch_url("https://example.com/", timeout=0)
+    assert ei.value.code == "INVALID_INPUT" and ei.value.exit_code == wat.EXIT_BLOCKED_INPUT
+    rc, _, err = _run_wat(monkeypatch, capsys, ["fetch", "https://example.com/", "--timeout", "-1"])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert json.loads(err)["error_code"] == "INVALID_INPUT"
+
+
+def test_review_fetch_multiurl_with_cache_db_no_thread_error(monkeypatch, capsys, tmp_path):
+    def fake_fetch(url, **kw):
+        return _fetch_resp(f"<main><p>body-{url[-1]}</p></main>", url=url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake_fetch)
+    rc, out, _ = _run_wat(
+        monkeypatch,
+        capsys,
+        [
+            "fetch",
+            "https://example.com/1",
+            "https://example.com/2",
+            "--concurrency",
+            "2",
+            "--cache-db",
+            str(tmp_path / "cache.db"),
+            "--ttl",
+            "60",
+            "--format",
+            "json",
+        ],
+    )
+    assert rc == 0
+    assert len(json.loads(out)["results"]) == 2
+
+
+def test_review_fetch_multiurl_error_order(monkeypatch, capsys):
+    def fake_fetch(url, **kw):
+        if url.endswith("/2"):
+            raise wat.ToolError("HTTP_500", "boom", wat.EXIT_ERROR, status=500)
+        if url.endswith("/1"):
+            threading.Event().wait(0.1)
+        return _fetch_resp("<main><p>ok</p></main>", url=url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake_fetch)
+    rc, out, _ = _run_wat(
+        monkeypatch,
+        capsys,
+        ["fetch", "https://example.com/1", "https://example.com/2", "https://example.com/3", "--concurrency", "3", "--format", "json"],
+    )
+    payload = json.loads(out)
+    assert [r["url"] for r in payload["results"]] == ["https://example.com/1", "https://example.com/3"]
+    assert [e["url"] for e in payload["errors"]] == ["https://example.com/2"]
+    assert rc == 0
+
+
+def test_review_jsonld_product_skip_promoted():
+    html = (
+        '<script type="application/ld+json">'
+        '{"@type":"Product","name":"Promo","url":"https://www.olx.ua/uk/obyavlenie/p-ID1.html?search_reason=promoted",'
+        '"offers":{"price":10,"url":"https://www.olx.ua/uk/obyavlenie/p-ID1.html?search_reason=promoted"}}'
+        '</script>'
+    )
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/", skip_promoted=True)
+    assert rows == []
+
+
+def test_review_legacy_apply_dedup_keeps_price_when_none(tmp_path):
+    conn = legacy.init_db(tmp_path / "d.db")
+    try:
+        o1 = legacy.parse_offer({"id": 7, "title": "GPU", "params": [{"key": "price", "value": {"value": 5000, "currency": "UAH"}}]})
+        assert legacy.apply_dedup(conn, [o1], only_new=False)[0].status == "new"
+        o2 = legacy.parse_offer({"id": 7, "title": "GPU", "params": []})
+        legacy.apply_dedup(conn, [o2], only_new=False)
+        assert conn.execute("SELECT last_price FROM seen_offers WHERE id=7").fetchone()[0] == 5000
+    finally:
+        conn.close()
+
+
+def test_review_legacy_http_get_json_no_retry_on_bad_json(monkeypatch):
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(1)
+        return FakeResponse(b"{broken")
+
+    monkeypatch.setattr(legacy.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(RuntimeError):
+        legacy.http_get_json("https://example.com/api")
+    assert len(calls) == 1
+
+
+def test_review_legacy_detail_invalid_id_returns_error(monkeypatch, capsys):
+    monkeypatch.setattr(legacy, "http_get_json", lambda *a, **kw: {"data": {"id": None}})
+    monkeypatch.setattr(sys, "argv", ["olx_agent_tool", "detail", "5"])
+    rc = legacy.main()
+    _, err = capsys.readouterr()
+    assert rc == 1
+    assert "error" in json.loads(err)
+
+
+def test_review_legacy_cmd_search_invalid_regex(monkeypatch, capsys):
+    monkeypatch.setattr(legacy, "fetch_offers", lambda *a, **kw: [])
+    monkeypatch.setattr(sys, "argv", ["olx_agent_tool", "search", "gpu", "--exclude", "[bad"])
+    rc = legacy.main()
+    _, err = capsys.readouterr()
+    assert rc == 1
+    assert "Invalid regex" in json.loads(err)["error"]
+
+
+def test_review_legacy_blacklist_bandwidth_units():
+    assert legacy.DEFAULT_BLACKLIST_RE.search("GTX 1050 4GB")
+    assert not legacy.DEFAULT_BLACKLIST_RE.search("download 8 GB/s")
+    assert not legacy.DEFAULT_BLACKLIST_RE.search("швидкість 8ГБ/с")
+    assert not legacy.DEFAULT_BLACKLIST_RE.search("8 ГБ / сек")

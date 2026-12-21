@@ -8,9 +8,6 @@ from unittest.mock import patch
 
 import pytest
 
-MODULE_NAME = "olx_agent_tool"   # ADAPT: якщо файл називається інакше
-
-
 @pytest.fixture(scope="session")
 def tool():
     """Імпортує модуль один раз на сесію."""
