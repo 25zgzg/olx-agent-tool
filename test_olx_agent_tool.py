@@ -1,425 +1,971 @@
-"""Contract tests for olx_agent_tool.py.
+"""Pytest suite for olx_agent_tool.py.
 
-Run from the project directory:
-    python -m pip install pytest coverage
-    python -m pytest -q --cov=olx_agent_tool --cov-branch --cov-report=term-missing
-
-Expected public interface in olx_agent_tool.py:
-    clean_html(html) -> str
-    parse_offer(raw_offer) -> dict
-    matches_filters(offer, query=None, min_price=None, max_price=None,
-                    category=None, regex=None, skip_promoted=False) -> bool
-    is_gpu_candidate(offer) -> bool
-    format_tsv(offers) -> str
-    fetch_json(url, params=None, timeout=10, retries=2) -> object
-    OfferCache(db_path).filter_new(offers) -> list[dict]
-    main(argv=None) -> int | None
-
-The tests deliberately use mocked HTTP responses and temporary SQLite files;
-they never make requests to OLX and never touch the real user database.
+Every HTTP call is mocked and every SQLite database lives in ``tmp_path``, so the
+suite is fully offline and deterministic.
 """
 
 from __future__ import annotations
 
-import io
 import json
-import re
+import sys
 import urllib.error
-from unittest.mock import Mock
+import urllib.parse
 
 import pytest
 
-import olx_agent_tool as app
+import olx_agent_tool
+from olx_agent_tool import (
+    API_BASE,
+    DEFAULT_BLACKLIST_RE,
+    Offer,
+    apply_dedup,
+    emit_offers,
+    fetch_offers,
+    filter_offers,
+    http_get_json,
+    init_db,
+    parse_offer,
+    strip_html,
+)
 
 
-@pytest.fixture
-def offer() -> dict:
-    return {
-        "id": "10001",
-        "title": "NVIDIA Tesla P40 24GB",
-        "price": 12500,
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def api_item(
+    offer_id: str | int = "10001",
+    title: str = "NVIDIA Tesla P40 24GB",
+    price: int | float | None = 12500,
+    currency: str = "UAH",
+    city: str = "Київ",
+    url: str = "https://www.olx.ua/d/uk/obyavlenie/x-ID10001.html",
+    state: str = "Вживане",
+    business: bool = False,
+    promotion: dict | None = None,
+    created: str = "2026-12-20T10:00:00+0200",
+    description: str | None = None,
+) -> dict:
+    item: dict = {
+        "id": offer_id,
+        "title": title,
+        "url": url,
+        "location": {"city": {"name": city}},
+        "params": [
+            {"key": "price", "value": {"value": price, "currency": currency}},
+            {"key": "state", "value": {"label": state}},
+        ],
+        "business": business,
+        "last_refresh_time": created,
+    }
+    if promotion is not None:
+        item["promotion"] = promotion
+    if description is not None:
+        item["description"] = description
+    return item
+
+
+def make_offer(**overrides) -> Offer:
+    data = {
+        "id": 1,
+        "title": "RTX 3090 24GB",
+        "price": 40000,
         "currency": "UAH",
-        "url": "https://www.olx.ua/d/uk/obyavlenie/10001",
-        "location": "Львів",
-        "category": "Відеокарти",
-        "description": "Справна відеокарта, 24 GB.",
-        "is_promoted": False,
+        "city": "Київ",
+        "url": "https://www.olx.ua/d/uk/obyavlenie/x-ID1.html",
+        "condition": "Вживане",
+        "business": False,
+        "promoted": False,
+        "created": "2026-12-20",
     }
+    data.update(overrides)
+    return Offer(**data)
 
 
-@pytest.fixture
-def raw_offer() -> dict:
-    """Representative, deliberately small API payload."""
-    return {
-        "id": 10001,
-        "title": "NVIDIA Tesla P40 24GB",
-        "url": "https://www.olx.ua/d/uk/obyavlenie/10001",
-        "price": {"value": 12500, "currency": "UAH"},
-        "location": {"city": {"name": "Львів"}},
-        "category": {"name": "Відеокарти"},
-        "description": "Справна відеокарта, 24 GB.",
-        "promotion": {"highlighted": False},
-    }
+class FakeResponse:
+    def __init__(self, body: str) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body.encode("utf-8")
+
+    def __enter__(self) -> "FakeResponse":
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
 
 
-def _response(payload: object, status: int = 200) -> Mock:
-    response = Mock()
-    response.status = status
-    response.read.return_value = json.dumps(payload).encode("utf-8")
-    response.__enter__ = lambda self: self
-    response.__exit__ = lambda *args: None
-    return response
+def patch_urlopen(monkeypatch, results):
+    """Patch urlopen; ``results`` items are FakeResponse or Exception instances."""
+    calls: list = []
+    queue = list(results)
+    last = results[-1]
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req)
+        item = queue.pop(0) if queue else last
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(olx_agent_tool.urllib.request, "urlopen", fake_urlopen)
+    return calls
 
 
-# ---------------------------------------------------------------------------
-# HTML cleanup and offer parsing
-# ---------------------------------------------------------------------------
+def patch_sleep(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(olx_agent_tool.time, "sleep", lambda seconds: calls.append(seconds))
+    return calls
 
 
-def test_clean_html_removes_tags_and_decodes_entities():
-    result = app.clean_html("<p>Tesla&nbsp;P40 &amp; 24GB</p>")
-    assert result == "Tesla P40 & 24GB"
-    assert "<p>" not in result
+def http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://www.olx.ua/api/v1/offers/", code, "err", None, None)
 
 
-def test_clean_html_removes_script_and_style_contents():
-    html = "<div>Visible</div><script>alert('x')</script><style>.x{}</style>"
-    result = app.clean_html(html)
-    assert "Visible" in result
-    assert "alert" not in result
-    assert ".x" not in result
+def run_main(monkeypatch, argv: list[str]) -> int:
+    monkeypatch.setattr(sys, "argv", ["olx_agent_tool", *argv])
+    return olx_agent_tool.main()
 
 
-def test_clean_html_normalizes_whitespace_and_empty_input():
-    assert app.clean_html("  <p>A</p>\n  <p>B</p>  ") == "A B"
-    assert app.clean_html("") == ""
-    assert app.clean_html(None) == ""
+def query_params(url: str) -> dict:
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
 
 
-def test_parse_offer_extracts_normalized_fields(raw_offer):
-    parsed = app.parse_offer(raw_offer)
-    assert str(parsed["id"]) == "10001"
-    assert parsed["title"] == "NVIDIA Tesla P40 24GB"
-    assert parsed["price"] == 12500
-    assert parsed["currency"] == "UAH"
-    assert parsed["url"].endswith("10001")
-    assert parsed["location"] == "Львів"
-    assert parsed["category"] == "Відеокарти"
-    assert parsed["is_promoted"] is False
+# --------------------------------------------------------------------------- #
+# strip_html
+# --------------------------------------------------------------------------- #
+def test_strip_html_removes_tags():
+    assert strip_html("<p>Hello <b>world</b></p>") == "Hello world"
+
+
+def test_strip_html_decodes_entities():
+    assert strip_html("Hello&nbsp;World &amp; more") == "Hello World & more"
+
+
+def test_strip_html_drops_script_and_style_with_contents():
+    raw = "<p>Keep</p><script>var x = 1;</script><style>.a{color:red}</style><p>Text</p>"
+    out = strip_html(raw)
+    assert out == "Keep Text"
+    assert "var x" not in out
+    assert ".a{" not in out
+
+
+def test_strip_html_converts_br_to_space():
+    assert strip_html("Line1<br>Line2") == "Line1 Line2"
+    assert strip_html("Line1<br/>Line2") == "Line1 Line2"
+    assert strip_html("Line1<br />Line2") == "Line1 Line2"
+
+
+def test_strip_html_collapses_whitespace():
+    assert strip_html("  a \n\t b   c  ") == "a b c"
+
+
+def test_strip_html_handles_empty_and_none():
+    assert strip_html("") == ""
+    assert strip_html(None) == ""
+
+
+def test_strip_html_truncates_with_ellipsis():
+    out = strip_html("<p>" + "a" * 50 + "</p>", max_chars=10)
+    assert out == "aaaaaaaaa…"
+    assert len(out) == 10
+
+
+def test_strip_html_keeps_long_text_when_max_chars_zero():
+    text = "word " * 100
+    out = strip_html(text, max_chars=0)
+    assert out == " ".join(["word"] * 100)
+
+
+# --------------------------------------------------------------------------- #
+# parse_offer
+# --------------------------------------------------------------------------- #
+def test_parse_offer_extracts_normal_offer():
+    offer = parse_offer(api_item())
+    assert offer.id == 10001
+    assert offer.title == "NVIDIA Tesla P40 24GB"
+    assert offer.price == 12500
+    assert offer.currency == "UAH"
+    assert offer.city == "Київ"
+    assert offer.url == "https://www.olx.ua/d/uk/obyavlenie/x-ID10001.html"
+    assert offer.condition == "Вживане"
+    assert offer.business is False
+    assert offer.promoted is False
+    assert offer.created == "2026-12-20"
+    assert offer.description == ""
+    assert offer.status == "new"
+
+
+def test_parse_offer_reads_description_only_when_requested():
+    item = api_item(description="<p>Body text</p>")
+    assert parse_offer(item).description == ""
+    assert parse_offer(item, max_desc_chars=50).description == "Body text"
+
+
+def test_parse_offer_truncates_description():
+    item = api_item(description="x" * 100)
+    desc = parse_offer(item, max_desc_chars=10).description
+    assert len(desc) == 10
+    assert desc.endswith("…")
 
 
 def test_parse_offer_handles_missing_optional_fields():
-    parsed = app.parse_offer({"id": 7, "title": "Без ціни"})
-    assert str(parsed["id"]) == "7"
-    assert parsed["title"] == "Без ціни"
-    assert parsed.get("price") in (None, 0)
-    assert parsed.get("url", "") == ""
+    offer = parse_offer({"id": "7"})
+    assert offer.id == 7
+    assert offer.title == ""
+    assert offer.price is None
+    assert offer.currency == "UAH"
+    assert offer.city == ""
+    assert offer.url == ""
+    assert offer.condition == ""
+    assert offer.created == ""
+    assert offer.promoted is False
 
 
-def test_parse_offer_rejects_payload_without_id_or_title():
-    with pytest.raises((ValueError, KeyError)):
-        app.parse_offer({"price": 100})
+def test_parse_offer_rejects_missing_id():
+    with pytest.raises(ValueError):
+        parse_offer({"title": "no id"})
 
 
-# ---------------------------------------------------------------------------
-# Search filters
-# ---------------------------------------------------------------------------
+def test_parse_offer_rejects_non_dict():
+    with pytest.raises(ValueError):
+        parse_offer(["not", "a", "dict"])
 
 
-def test_matches_filters_query_is_case_insensitive(offer):
-    assert app.matches_filters(offer, query="tesla p40")
-    assert app.matches_filters(offer, query="NVIDIA")
-    assert not app.matches_filters(offer, query="Radeon MI50")
+def test_parse_offer_allows_missing_title():
+    assert parse_offer({"id": 5}).title == ""
 
 
-def test_matches_filters_price_boundaries_are_inclusive(offer):
-    assert app.matches_filters(offer, min_price=12500)
-    assert app.matches_filters(offer, max_price=12500)
-    assert app.matches_filters(offer, min_price=12000, max_price=13000)
-    assert not app.matches_filters(offer, min_price=12501)
-    assert not app.matches_filters(offer, max_price=12499)
+def test_parse_offer_preserves_unicode_and_emoji():
+    offer = parse_offer(api_item(title="Відеокарта 🔥 GeForce RTX", city="Львів"))
+    assert offer.title == "Відеокарта 🔥 GeForce RTX"
+    assert offer.city == "Львів"
 
 
-def test_matches_filters_category(offer):
-    assert app.matches_filters(offer, category="Відеокарти")
-    assert not app.matches_filters(offer, category="Ноутбуки")
+def test_parse_offer_detects_promotion_flags():
+    assert parse_offer(api_item(promotion={"top_ad": True})).promoted is True
+    assert parse_offer(api_item(promotion={"highlighted": True})).promoted is True
+    assert parse_offer(api_item(promotion={"urgent": True})).promoted is True
+    assert parse_offer(api_item(promotion={"highlighted": False})).promoted is False
 
 
-def test_matches_filters_regex_matches_title_or_description(offer):
-    assert app.matches_filters(offer, regex=r"P40\s+24GB")
-    assert app.matches_filters(offer, regex=r"справна")
-    assert not app.matches_filters(offer, regex=r"RTX\s*3090")
+def test_parse_offer_falls_back_to_region_and_created_time():
+    item = api_item()
+    item["location"] = {"region": {"name": "Одеська область"}}
+    item.pop("last_refresh_time")
+    item["created_time"] = "2026-11-01T09:00:00+0200"
+    offer = parse_offer(item)
+    assert offer.city == "Одеська область"
+    assert offer.created == "2026-11-01"
 
 
-def test_matches_filters_can_skip_promoted(offer):
-    offer["is_promoted"] = True
-    assert app.matches_filters(offer, skip_promoted=False)
-    assert not app.matches_filters(offer, skip_promoted=True)
+# --------------------------------------------------------------------------- #
+# fetch_offers
+# --------------------------------------------------------------------------- #
+def test_fetch_offers_builds_query_params(monkeypatch):
+    captured = {}
 
+    def fake_json(url, **kwargs):
+        captured["url"] = url
+        return {"data": [api_item()]}
 
-def test_matches_filters_rejects_invalid_regex(offer):
-    with pytest.raises(re.error):
-        app.matches_filters(offer, regex="[")
-
-
-def test_matches_filters_handles_missing_price_and_text_fields():
-    minimal = {"id": "1", "title": "GPU"}
-    assert app.matches_filters(minimal, query="gpu")
-    assert not app.matches_filters(minimal, min_price=1)
-    assert app.matches_filters(minimal, max_price=0)
-
-
-# ---------------------------------------------------------------------------
-# GPU watch allowlist / denylist
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "title",
-    [
-        "AMD Vega Frontier Edition 16GB HBM2",
-        "Radeon Pro WX 9100 16GB",
-        "AMD Instinct MI25 16GB",
-        "NVIDIA Tesla P40 24GB",
-        "NVIDIA Tesla P100 16GB HBM2",
-        "AMD Instinct MI50 32GB",
-        "GeForce RTX 3060 12GB",
-        "Radeon RX 6800 XT 16GB",
-        "GeForce RTX 4060 Ti 16GB",
-        "GeForce RTX 3090 24GB",
-    ],
-)
-def test_gpu_watch_accepts_supported_models(title):
-    assert app.is_gpu_candidate({"title": title, "description": title})
-
-
-@pytest.mark.parametrize(
-    "title",
-    [
-        "Tesla K80 24GB",
-        "NVIDIA Tesla M10",
-        "NVIDIA Tesla M40",
-        "NVIDIA Tesla M60",
-        "NVIDIA GRID K1",
-        "NVIDIA GRID K2",
-        "RTX 3060 8GB mining",
-        "RTX 4060 Ti 8GB",
-        "RTX 5060 Ti 8GB",
-        "CMP  minería card",
-        "RTX 3090 broken, not working",
-        "GPU cooler only, no graphics card",
-    ],
-)
-def test_gpu_watch_rejects_blacklisted_or_unsuitable_listings(title):
-    assert not app.is_gpu_candidate({"title": title, "description": title})
-
-
-def test_gpu_watch_does_not_accept_unrelated_product():
-    assert not app.is_gpu_candidate(
-        {"title": "Gaming PC with RTX 2060 Super 8GB", "description": "Complete computer"}
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    offers = fetch_offers(
+        "rtx 3090",
+        limit=7,
+        offset=14,
+        category_id=123,
+        min_price=1000,
+        max_price=2000,
+        currency="USD",
+        sort_by="filter_float_price:asc",
     )
 
+    assert captured["url"].startswith(f"{API_BASE}/?")
+    params = query_params(captured["url"])
+    assert params["query"] == ["rtx 3090"]
+    assert params["limit"] == ["7"]
+    assert params["offset"] == ["14"]
+    assert params["category_id"] == ["123"]
+    assert params["filter_float_price:from"] == ["1000"]
+    assert params["filter_float_price:to"] == ["2000"]
+    assert params["currency"] == ["USD"]
+    assert params["sort_by"] == ["filter_float_price:asc"]
+    assert len(offers) == 1
+    assert isinstance(offers[0], Offer)
 
-# ---------------------------------------------------------------------------
-# Compact output
-# ---------------------------------------------------------------------------
+
+def test_fetch_offers_omits_optional_params(monkeypatch):
+    captured = {}
+
+    def fake_json(url, **kwargs):
+        captured["url"] = url
+        return {"data": []}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    fetch_offers("tesla p40")
+    params = query_params(captured["url"])
+    assert "category_id" not in params
+    assert "filter_float_price:from" not in params
+    assert "filter_float_price:to" not in params
+    assert params["currency"] == ["UAH"]
+    assert params["sort_by"] == ["created_at:desc"]
 
 
-def test_format_tsv_has_header_and_one_row_per_offer(offer):
-    result = app.format_tsv([offer])
-    lines = result.rstrip("\n").splitlines()
+def test_fetch_offers_clamps_limit(monkeypatch):
+    urls = []
+
+    def fake_json(url, **kwargs):
+        urls.append(url)
+        return {"data": []}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    fetch_offers("x", limit=500)
+    fetch_offers("x", limit=0)
+    assert query_params(urls[0])["limit"] == ["50"]
+    assert query_params(urls[1])["limit"] == ["1"]
+
+
+def test_fetch_offers_skips_malformed_and_warns(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        return {"data": [api_item(offer_id="1"), {"title": "no id"}, api_item(offer_id="2")]}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    offers = fetch_offers("gpu")
+    assert [o.id for o in offers] == [1, 2]
+    assert "[warn] skipped malformed offer" in capsys.readouterr().err
+
+
+def test_fetch_offers_passes_description_limit(monkeypatch):
+    def fake_json(url, **kwargs):
+        return {"data": [api_item(description="y" * 80)]}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    offers = fetch_offers("gpu", max_desc_chars=12)
+    assert len(offers[0].description) == 12
+
+
+# --------------------------------------------------------------------------- #
+# http_get_json
+# --------------------------------------------------------------------------- #
+def test_http_get_json_returns_dict(monkeypatch):
+    patch_urlopen(monkeypatch, [FakeResponse('{"data": [{"id": 1}]}')])
+    assert http_get_json("https://example.invalid/api") == {"data": [{"id": 1}]}
+
+
+def test_http_get_json_rejects_non_object_json(monkeypatch):
+    patch_sleep(monkeypatch)
+    patch_urlopen(monkeypatch, [FakeResponse("[1, 2, 3]")])
+    with pytest.raises(RuntimeError) as exc:
+        http_get_json("https://example.invalid/api")
+    assert "Expected JSON object" in str(exc.value)
+
+
+def test_http_get_json_rejects_empty_body(monkeypatch):
+    patch_sleep(monkeypatch)
+    patch_urlopen(monkeypatch, [FakeResponse("   ")])
+    with pytest.raises(RuntimeError) as exc:
+        http_get_json("https://example.invalid/api")
+    assert "Empty response body" in str(exc.value)
+
+
+@pytest.mark.parametrize("code", [429, 500, 502, 503, 504])
+def test_http_get_json_retries_transient_errors(monkeypatch, code):
+    sleeps = patch_sleep(monkeypatch)
+    calls = patch_urlopen(monkeypatch, [http_error(code), FakeResponse('{"data": []}')])
+    assert http_get_json("https://example.invalid/api") == {"data": []}
+    assert len(calls) == 2
+    assert sleeps == [1.5]
+
+
+def test_http_get_json_does_not_retry_403(monkeypatch):
+    sleeps = patch_sleep(monkeypatch)
+    calls = patch_urlopen(monkeypatch, [http_error(403)])
+    with pytest.raises(RuntimeError) as exc:
+        http_get_json("https://example.invalid/api")
+    assert "403" in str(exc.value)
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_http_get_json_does_not_retry_404(monkeypatch):
+    patch_sleep(monkeypatch)
+    calls = patch_urlopen(monkeypatch, [http_error(404)])
+    with pytest.raises(RuntimeError) as exc:
+        http_get_json("https://example.invalid/api")
+    assert "HTTP 404" in str(exc.value)
+    assert len(calls) == 1
+
+
+def test_http_get_json_fails_after_retry_limit(monkeypatch):
+    patch_sleep(monkeypatch)
+    calls = patch_urlopen(monkeypatch, [http_error(500)])
+    with pytest.raises(RuntimeError):
+        http_get_json("https://example.invalid/api")
+    assert len(calls) == 3
+
+
+def test_http_get_json_retries_url_errors(monkeypatch):
+    sleeps = patch_sleep(monkeypatch)
+    patch_urlopen(
+        monkeypatch,
+        [urllib.error.URLError("boom"), FakeResponse('{"ok": true}')],
+    )
+    assert http_get_json("https://example.invalid/api") == {"ok": True}
+    assert sleeps == [1.5]
+
+
+def test_http_get_json_raises_after_url_error_limit(monkeypatch):
+    patch_sleep(monkeypatch)
+    patch_urlopen(monkeypatch, [TimeoutError("slow")])
+    with pytest.raises(RuntimeError) as exc:
+        http_get_json("https://example.invalid/api")
+    assert "Request failed" in str(exc.value)
+
+
+# --------------------------------------------------------------------------- #
+# filter_offers
+# --------------------------------------------------------------------------- #
+def test_filter_offers_max_price_is_inclusive():
+    offers = [make_offer(id=1, price=20000), make_offer(id=2, price=20001)]
+    kept = filter_offers(offers, None, None, skip_promoted=False, max_price=20000)
+    assert [o.id for o in kept] == [1]
+
+
+def test_filter_offers_skip_promoted():
+    offers = [make_offer(id=1), make_offer(id=2, promoted=True)]
+    assert [o.id for o in filter_offers(offers, None, None, skip_promoted=True)] == [1]
+    assert [o.id for o in filter_offers(offers, None, None, skip_promoted=False)] == [1, 2]
+
+
+def test_filter_offers_exclude_regex_hits_title_and_description():
+    offers = [
+        make_offer(id=1, title="RTX 3090 коробка"),
+        make_offer(id=2, title="RTX 3090", description="стан: несправна"),
+        make_offer(id=3, title="RTX 3090"),
+    ]
+    kept = filter_offers(
+        offers,
+        exclude_re=olx_agent_tool.DEFAULT_BLACKLIST_RE,
+        must_match_re=None,
+        skip_promoted=False,
+    )
+    assert [o.id for o in kept] == [3]
+
+
+def test_filter_offers_must_match_regex():
+    offers = [make_offer(id=1, title="RTX 3090 24GB"), make_offer(id=2, title="RX 6800")]
+    kept = filter_offers(
+        offers,
+        exclude_re=None,
+        must_match_re=olx_agent_tool.re.compile("3090"),
+        skip_promoted=False,
+    )
+    assert [o.id for o in kept] == [1]
+
+
+def test_filter_offers_dedups_by_id_in_batch():
+    offers = [make_offer(id=1), make_offer(id=1, price=999), make_offer(id=2)]
+    kept = filter_offers(offers, None, None, skip_promoted=False)
+    assert [o.id for o in kept] == [1, 2]
+    assert kept[0].price == 40000
+
+
+def test_filter_offers_allows_missing_price():
+    offers = [make_offer(id=1, price=None), make_offer(id=2, price=50000)]
+    kept = filter_offers(offers, None, None, skip_promoted=False, max_price=20000)
+    assert [o.id for o in kept] == [1]
+
+
+def test_filter_offers_combines_all_filters():
+    offers = [
+        make_offer(id=1, title="RTX 3090 24GB", price=40000),
+        make_offer(id=2, title="RTX 3090 24GB", price=45000, promoted=True),
+        make_offer(id=3, title="RTX 3090 кулер", price=30000),
+        make_offer(id=4, title="RX 6800 16GB", price=18000),
+    ]
+    kept = filter_offers(
+        offers,
+        exclude_re=DEFAULT_BLACKLIST_RE,
+        must_match_re=olx_agent_tool.re.compile("3090", olx_agent_tool.re.IGNORECASE),
+        skip_promoted=True,
+        max_price=42000,
+    )
+    assert [o.id for o in kept] == [1]
+
+
+# --------------------------------------------------------------------------- #
+# DEFAULT_BLACKLIST_RE
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "title",
+    [
+        "NVIDIA Tesla K80 12GB",
+        "NVIDIA Tesla M10 32GB",
+        "NVIDIA Tesla M40 24GB",
+        "NVIDIA Tesla M60 16GB",
+        "NVIDIA GRID K1 16GB",
+        "NVIDIA GRID K2 8GB",
+        "Sapphire RX 580 mining edition",
+        "NVIDIA CMP 30HX 6GB",
+        "Radeon RX 6600 8GB",
+        "RTX 2060 Super 8 Гб",
+        "RTX 3060 8GB",
+        "Кулер для відеокарти RTX 3090",
+        "Tesla P40 на запчастини",
+        "RTX 3090 несправна",
+        "Коробка від RTX 3090",
+    ],
+)
+def test_blacklist_rejects_unsuitable_listings(title):
+    assert DEFAULT_BLACKLIST_RE.search(title) is not None
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "AMD Radeon Vega Frontier Edition 16GB",
+        "Radeon Pro WX 9100 16GB",
+        "AMD Radeon Instinct MI25 16GB",
+        "NVIDIA Tesla P40 24GB",
+        "NVIDIA Tesla P100 16GB",
+        "AMD Instinct MI50 32GB",
+        "RTX 3060 12GB",
+        "AMD Radeon RX 6800 16GB",
+        "AMD Radeon RX 6900 XT 16GB",
+        "RTX 4060 Ti 16GB",
+        "RTX 5060 Ti 16GB",
+        "RTX 3090 24GB",
+    ],
+)
+def test_blacklist_accepts_target_cards(title):
+    assert DEFAULT_BLACKLIST_RE.search(title) is None
+
+
+# --------------------------------------------------------------------------- #
+# SQLite dedup
+# --------------------------------------------------------------------------- #
+def test_apply_dedup_first_run_marks_new(tmp_path):
+    conn = init_db(tmp_path / "cache.db")
+    try:
+        offers = [make_offer(id=1, price=11000)]
+        out = apply_dedup(conn, offers, only_new=False)
+        assert [o.status for o in out] == ["new"]
+    finally:
+        conn.close()
+
+
+def test_apply_dedup_second_run_only_new_is_empty(tmp_path):
+    db = tmp_path / "cache.db"
+    conn = init_db(db)
+    try:
+        apply_dedup(conn, [make_offer(id=1, price=11000)], only_new=False)
+        out = apply_dedup(conn, [make_offer(id=1, price=11000)], only_new=True)
+        assert out == []
+    finally:
+        conn.close()
+
+
+def test_apply_dedup_second_run_marks_seen(tmp_path):
+    db = tmp_path / "cache.db"
+    conn = init_db(db)
+    try:
+        apply_dedup(conn, [make_offer(id=1, price=11000)], only_new=False)
+        out = apply_dedup(conn, [make_offer(id=1, price=11000)], only_new=False)
+        assert [o.status for o in out] == ["seen"]
+    finally:
+        conn.close()
+
+
+def test_apply_dedup_detects_price_drop(tmp_path):
+    db = tmp_path / "cache.db"
+    conn = init_db(db)
+    try:
+        apply_dedup(conn, [make_offer(id=1, price=11000)], only_new=False)
+        out = apply_dedup(conn, [make_offer(id=1, price=9800)], only_new=False)
+        assert [o.status for o in out] == ["drop(11000->9800)"]
+    finally:
+        conn.close()
+
+
+def test_apply_dedup_price_increase_is_not_a_drop(tmp_path):
+    db = tmp_path / "cache.db"
+    conn = init_db(db)
+    try:
+        apply_dedup(conn, [make_offer(id=1, price=11000)], only_new=False)
+        out = apply_dedup(conn, [make_offer(id=1, price=12000)], only_new=False)
+        assert [o.status for o in out] == ["seen"]
+    finally:
+        conn.close()
+
+
+def test_apply_dedup_persists_across_reopen(tmp_path):
+    db = tmp_path / "cache.db"
+    conn = init_db(db)
+    apply_dedup(conn, [make_offer(id=1, price=11000)], only_new=False)
+    conn.close()
+
+    conn = init_db(db)
+    try:
+        out = apply_dedup(conn, [make_offer(id=1, price=11000)], only_new=True)
+        assert out == []
+        row = conn.execute("SELECT title, last_price FROM seen_offers WHERE id = 1").fetchone()
+        assert row == ("RTX 3090 24GB", 11000)
+    finally:
+        conn.close()
+
+
+def test_apply_dedup_multiple_ids(tmp_path):
+    db = tmp_path / "cache.db"
+    conn = init_db(db)
+    try:
+        apply_dedup(
+            conn,
+            [make_offer(id=1, price=11000), make_offer(id=2, price=20000)],
+            only_new=False,
+        )
+        out = apply_dedup(
+            conn,
+            [
+                make_offer(id=1, price=11000),
+                make_offer(id=2, price=18000),
+                make_offer(id=3, price=5000),
+            ],
+            only_new=False,
+        )
+        assert [(o.id, o.status) for o in out] == [
+            (1, "seen"),
+            (2, "drop(20000->18000)"),
+            (3, "new"),
+        ]
+    finally:
+        conn.close()
+
+
+def test_apply_dedup_without_price_never_drops(tmp_path):
+    db = tmp_path / "cache.db"
+    conn = init_db(db)
+    try:
+        apply_dedup(conn, [make_offer(id=1, price=None)], only_new=False)
+        out = apply_dedup(conn, [make_offer(id=1, price=None)], only_new=False)
+        assert [o.status for o in out] == ["seen"]
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# Offer serialization / emit_offers
+# --------------------------------------------------------------------------- #
+def test_to_compact_dict_minimal_keys():
+    row = make_offer(id=9, price=12500, title="Tesla P40", city="Київ").to_compact_dict()
+    assert row["id"] == 9
+    assert row["t"] == "Tesla P40"
+    assert row["p"] == "12500 UAH"
+    assert row["c"] == "Київ"
+    assert row["st"] == "new"
+    assert row["u"].startswith("https://")
+    assert "desc" not in row
+
+
+def test_to_compact_dict_optional_keys():
+    row = make_offer(tier="T1", condition="Вживане", business=True, description="body").to_compact_dict(
+        include_desc=True
+    )
+    assert row["tier"] == "T1"
+    assert row["cond"] == "Вживане"
+    assert row["biz"] == 1
+    assert row["d"] == "2026-12-20"
+    assert row["desc"] == "body"
+
+
+def test_to_compact_dict_missing_price():
+    assert make_offer(price=None).to_compact_dict()["p"] == "n/a"
+
+
+def test_to_tsv_line_basic():
+    line = make_offer(id=5, price=12500).to_tsv_line()
+    assert line.split("\t") == [
+        "5",
+        "12500UAH",
+        "new,Вживане",
+        "Київ",
+        "RTX 3090 24GB",
+        "https://www.olx.ua/d/uk/obyavlenie/x-ID1.html",
+    ]
+
+
+def test_to_tsv_line_flags_order_and_seen_status():
+    line = make_offer(tier="T2", status="drop(20000->18000)", condition="Нове", business=True)
+    assert line.to_tsv_line().split("\t")[2] == "T2,drop(20000->18000),Нове,biz"
+    assert make_offer(status="seen").to_tsv_line().split("\t")[2] == "Вживане"
+
+
+def test_to_tsv_line_sanitizes_tabs_newlines():
+    offer = make_offer(title="Line1\nLine2\tTabbed\rCR", city="Київ\n")
+    fields = offer.to_tsv_line().split("\t")
+    assert len(fields) == 6
+    assert fields[3] == "Київ"
+    assert fields[4] == "Line1 Line2 Tabbed CR"
+    assert "\n" not in offer.to_tsv_line()
+    assert "\r" not in offer.to_tsv_line()
+
+
+def test_to_tsv_line_missing_price():
+    assert make_offer(price=None).to_tsv_line().split("\t")[1] == "n/a"
+
+
+def test_to_tsv_line_include_desc():
+    offer = make_offer(description="short desc")
+    assert offer.to_tsv_line(include_desc=True).split("\t")[-1] == "short desc"
+    assert len(offer.to_tsv_line().split("\t")) == 6
+
+
+def test_emit_offers_tsv_header_and_rows(capsys):
+    emit_offers([make_offer(id=1), make_offer(id=2)], "tsv", include_desc=False)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "id\tprice\tflags\tcity\ttitle\turl"
+    assert len(lines) == 3
+    assert lines[1].startswith("1\t")
+
+
+def test_emit_offers_tsv_empty_list_has_only_header(capsys):
+    emit_offers([], "tsv", include_desc=False)
+    assert capsys.readouterr().out.splitlines() == ["id\tprice\tflags\tcity\ttitle\turl"]
+
+
+def test_emit_offers_tsv_include_desc_column(capsys):
+    emit_offers([make_offer(description="body")], "tsv", include_desc=True)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].endswith("\tdesc")
+    assert lines[1].endswith("\tbody")
+
+
+def test_emit_offers_json_is_compact(capsys):
+    emit_offers([make_offer(id=1)], "json", include_desc=False)
+    out = capsys.readouterr().out.strip()
+    assert json.loads(out)[0]["id"] == 1
+    assert ", " not in out and ": " not in out
+
+
+def test_emit_offers_json_pretty(capsys):
+    emit_offers([make_offer(id=1)], "json-pretty", include_desc=False)
+    out = capsys.readouterr().out
+    assert len(out.strip().splitlines()) > 1
+    assert json.loads(out)[0]["id"] == 1
+
+
+def test_tsv_output_never_leaks_raw_script_html():
+    offer = parse_offer(api_item(description="<p>clean text</p><script>evil()</script>"), max_desc_chars=100)
+    line = offer.to_tsv_line(include_desc=True)
+    assert "<script" not in line
+    assert "evil()" not in line
+    assert "clean text" in line
+
+
+# --------------------------------------------------------------------------- #
+# CLI: search
+# --------------------------------------------------------------------------- #
+def test_cli_search_tsv(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        return {"data": [api_item(offer_id="1", price=10000), api_item(offer_id="2", price=12000)]}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert run_main(monkeypatch, ["search", "rtx 3090"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "id\tprice\tflags\tcity\ttitle\turl"
+    assert len(lines) == 3
+    assert lines[1].split("\t")[0] == "1"
+
+
+def test_cli_search_applies_filters(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        return {
+            "data": [
+                api_item(offer_id="1", price=10000),
+                api_item(offer_id="2", price=30000),
+                api_item(offer_id="3", price=10000, title="RTX 3090 коробка"),
+                api_item(offer_id="4", price=10000, promotion={"top_ad": True}),
+            ]
+        }
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert (
+        run_main(
+            monkeypatch,
+            ["search", "rtx", "--max-price", "20000", "--exclude", "коробк", "--skip-promoted"],
+        )
+        == 0
+    )
+    lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 2
-    assert "id" in lines[0].lower()
-    assert "title" in lines[0].lower()
-    assert "10001" in lines[1]
-    assert "Tesla P40" in lines[1]
+    assert lines[1].split("\t")[0] == "1"
 
 
-def test_format_tsv_sanitizes_tabs_and_newlines(offer):
-    offer["title"] = "Tesla\tP40\n24GB"
-    result = app.format_tsv([offer])
-    # A single offer must remain a single physical TSV row.
-    assert len(result.rstrip("\n").splitlines()) == 2
+def test_cli_search_must_match(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        return {"data": [api_item(offer_id="1", title="RTX 3090 24GB")]}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert run_main(monkeypatch, ["search", "gpu", "--must-match", "4090"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["id\tprice\tflags\tcity\ttitle\turl"]
 
 
-def test_format_tsv_empty_list_is_valid():
-    result = app.format_tsv([])
-    assert isinstance(result, str)
-    assert result.strip()  # at minimum, the column header is present
+def test_cli_search_json_format(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        return {"data": [api_item(offer_id="1")]}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert run_main(monkeypatch, ["search", "gpu", "--format", "json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert isinstance(rows, list)
+    assert rows[0]["id"] == 1
+    assert rows[0]["p"] == "12500 UAH"
 
 
-def test_format_tsv_does_not_emit_raw_html(offer):
-    offer["description"] = "<b>New</b><script>bad()</script>"
-    result = app.format_tsv([offer])
-    assert "<b>" not in result
-    assert "<script>" not in result
+def test_cli_search_include_desc(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        return {"data": [api_item(offer_id="1", description="<b>nice card</b>")]}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert run_main(monkeypatch, ["search", "gpu", "--include-desc"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].endswith("\tdesc")
+    assert lines[1].endswith("\tnice card")
 
 
-# ---------------------------------------------------------------------------
-# HTTP / API layer (all network activity is mocked)
-# ---------------------------------------------------------------------------
+def test_cli_search_dedup_only_new_second_run_is_header_only(monkeypatch, capsys, tmp_path):
+    def fake_json(url, **kwargs):
+        return {"data": [api_item(offer_id="1")]}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    db = str(tmp_path / "cache.db")
+
+    assert run_main(monkeypatch, ["search", "gpu", "--db", db, "--only-new"]) == 0
+    first = capsys.readouterr().out.splitlines()
+    assert len(first) == 2
+
+    assert run_main(monkeypatch, ["search", "gpu", "--db", db, "--only-new"]) == 0
+    second = capsys.readouterr().out.splitlines()
+    assert second == ["id\tprice\tflags\tcity\ttitle\turl"]
 
 
-def test_fetch_json_returns_decoded_json(monkeypatch):
-    monkeypatch.setattr(app.urllib.request, "urlopen", lambda *a, **k: _response({"data": []}))
-    assert app.fetch_json("https://www.olx.ua/api/v1/offers/") == {"data": []}
+def test_cli_search_network_error(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        raise RuntimeError("HTTP 403 from OLX API")
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert run_main(monkeypatch, ["search", "gpu"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert json.loads(captured.err) == {"error": "HTTP 403 from OLX API"}
 
 
-def test_fetch_json_passes_timeout(monkeypatch):
-    seen = {}
+# --------------------------------------------------------------------------- #
+# CLI: detail
+# --------------------------------------------------------------------------- #
+def test_cli_detail_strips_html_and_respects_max_chars(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        assert url == f"{API_BASE}/123/"
+        return {
+            "data": api_item(
+                offer_id="123",
+                title="Tesla P40",
+                description="<p>Hello world this is a long description</p><script>evil()</script>",
+            )
+        }
 
-    def fake_urlopen(request, timeout=None):
-        seen["timeout"] = timeout
-        return _response({"ok": True})
-
-    monkeypatch.setattr(app.urllib.request, "urlopen", fake_urlopen)
-    app.fetch_json("https://www.olx.ua/api/v1/offers/", timeout=17)
-    assert seen["timeout"] == 17
-
-
-def test_fetch_json_retries_429_then_succeeds(monkeypatch):
-    calls = {"count": 0}
-
-    def fake_urlopen(*args, **kwargs):
-        calls["count"] += 1
-        if calls["count"] == 1:
-            raise urllib.error.HTTPError("https://www.olx.ua", 429, "Too Many Requests", {}, io.BytesIO())
-        return _response({"ok": True})
-
-    sleeps = []
-    monkeypatch.setattr(app.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(app.time, "sleep", lambda seconds: sleeps.append(seconds))
-    assert app.fetch_json("https://www.olx.ua/api/v1/offers/", retries=1) == {"ok": True}
-    assert calls["count"] == 2
-    assert len(sleeps) == 1
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert run_main(monkeypatch, ["detail", "123", "--max-chars", "15"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["id"] == 123
+    assert row["t"] == "Tesla P40"
+    assert row["desc"].endswith("…")
+    assert len(row["desc"]) == 15
+    assert "evil" not in row["desc"]
+    assert "<script" not in row["desc"]
 
 
-def test_fetch_json_does_not_retry_403(monkeypatch):
-    calls = {"count": 0}
+def test_cli_detail_json_pretty(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        return {"data": api_item(offer_id="5")}
 
-    def fake_urlopen(*args, **kwargs):
-        calls["count"] += 1
-        raise urllib.error.HTTPError("https://www.olx.ua", 403, "Forbidden", {}, io.BytesIO())
-
-    monkeypatch.setattr(app.urllib.request, "urlopen", fake_urlopen)
-    with pytest.raises((urllib.error.HTTPError, RuntimeError, PermissionError)):
-        app.fetch_json("https://www.olx.ua/api/v1/offers/", retries=3)
-    assert calls["count"] == 1
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert run_main(monkeypatch, ["detail", "5", "--format", "json-pretty"]) == 0
+    out = capsys.readouterr().out
+    assert len(out.strip().splitlines()) > 1
+    assert json.loads(out)["id"] == 5
 
 
-def test_fetch_json_fails_after_retry_limit(monkeypatch):
-    calls = {"count": 0}
-
-    def fake_urlopen(*args, **kwargs):
-        calls["count"] += 1
-        raise urllib.error.HTTPError("https://www.olx.ua", 429, "Too Many Requests", {}, io.BytesIO())
-
-    monkeypatch.setattr(app.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(app.time, "sleep", lambda *_: None)
-    with pytest.raises((urllib.error.HTTPError, RuntimeError)):
-        app.fetch_json("https://www.olx.ua/api/v1/offers/", retries=2)
-    assert calls["count"] == 3
-
-
-def test_fetch_json_reports_invalid_json(monkeypatch):
-    response = _response({})
-    response.read.return_value = b"not-json"
-    monkeypatch.setattr(app.urllib.request, "urlopen", lambda *a, **k: response)
-    with pytest.raises((ValueError, json.JSONDecodeError)):
-        app.fetch_json("https://www.olx.ua/api/v1/offers/")
+# --------------------------------------------------------------------------- #
+# CLI: gpu-watch
+# --------------------------------------------------------------------------- #
+GPU_BY_QUERY = {
+    "Vega Frontier Edition": [
+        api_item(offer_id="11", title="AMD Radeon Vega Frontier Edition 16GB", price=11000),
+        api_item(offer_id="12", title="NVIDIA Tesla K80 12GB", price=5000),
+        api_item(offer_id="13", title="Radeon RX 6600 8GB", price=4000),
+    ],
+    "Tesla P40": [
+        api_item(offer_id="14", title="NVIDIA Tesla P40 24GB", price=15000),
+        api_item(offer_id="15", title="Tesla P40 несправна", price=3000),
+    ],
+}
 
 
-# ---------------------------------------------------------------------------
-# SQLite cache / deduplication
-# ---------------------------------------------------------------------------
+def test_cli_gpu_watch_filters_and_labels_tier(monkeypatch, capsys, tmp_path):
+    def fake_json(url, **kwargs):
+        query = query_params(url)["query"][0]
+        return {"data": GPU_BY_QUERY.get(query, [])}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    db = str(tmp_path / "gpu.db")
+    assert run_main(monkeypatch, ["gpu-watch", "--tier", "T1", "--delay", "0", "--db", db]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "id\tprice\tflags\tcity\ttitle\turl"
+    ids = [line.split("\t")[0] for line in lines[1:]]
+    assert ids == ["11", "14"]
+    for line in lines[1:]:
+        assert line.split("\t")[2].startswith("T1")
 
 
-def test_cache_returns_new_listing_once(tmp_path, offer):
-    cache = app.OfferCache(tmp_path / "olx-test.db")
-    first = cache.filter_new([offer.copy()])
-    second = cache.filter_new([offer.copy()])
-    assert len(first) == 1
-    assert len(second) == 0
+def test_cli_gpu_watch_keeps_p40_and_drops_k80(monkeypatch, capsys, tmp_path):
+    def fake_json(url, **kwargs):
+        query = query_params(url)["query"][0]
+        return {"data": GPU_BY_QUERY.get(query, [])}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    db = str(tmp_path / "gpu.db")
+    assert run_main(monkeypatch, ["gpu-watch", "--tier", "T1", "--delay", "0", "--db", db]) == 0
+    out = capsys.readouterr().out
+    assert "Tesla P40 24GB" in out
+    assert "K80" not in out
+    assert "RX 6600 8GB" not in out
+    assert "несправна" not in out
 
 
-def test_cache_detects_price_drop(tmp_path, offer):
-    cache = app.OfferCache(tmp_path / "olx-test.db")
-    cache.filter_new([offer.copy()])
-    cheaper = offer.copy()
-    cheaper["price"] = 9800
-    changed = cache.filter_new([cheaper])
-    assert len(changed) == 1
-    assert changed[0]["price"] == 9800
-    assert changed[0].get("change") in ("drop", "price_drop", "updated")
+def test_cli_gpu_watch_network_errors_exit_code_2(monkeypatch, capsys, tmp_path):
+    def fake_json(url, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    db = str(tmp_path / "gpu.db")
+    assert run_main(monkeypatch, ["gpu-watch", "--tier", "T1", "--delay", "0", "--db", db]) == 2
+    captured = capsys.readouterr()
+    assert "queries failed" in captured.err
+    assert captured.out.splitlines() == ["id\tprice\tflags\tcity\ttitle\turl"]
 
 
-def test_cache_ignores_same_price_update(tmp_path, offer):
-    cache = app.OfferCache(tmp_path / "olx-test.db")
-    cache.filter_new([offer.copy()])
-    updated = offer.copy()
-    updated["title"] = "Updated title, same price"
-    assert cache.filter_new([updated]) == []
-
-
-def test_cache_handles_empty_input(tmp_path):
-    cache = app.OfferCache(tmp_path / "olx-test.db")
-    assert cache.filter_new([]) == []
-
-
-def test_cache_persists_between_instances(tmp_path, offer):
-    db_path = tmp_path / "olx-test.db"
-    app.OfferCache(db_path).filter_new([offer.copy()])
-    assert app.OfferCache(db_path).filter_new([offer.copy()]) == []
-
-
-def test_cache_handles_multiple_distinct_ids(tmp_path, offer):
-    cache = app.OfferCache(tmp_path / "olx-test.db")
-    second = offer.copy()
-    second["id"] = "10002"
-    second["title"] = "AMD MI50 32GB"
-    results = cache.filter_new([offer.copy(), second])
-    assert {str(item["id"]) for item in results} == {"10001", "10002"}
-
-
-# ---------------------------------------------------------------------------
-# CLI argument handling
-# ---------------------------------------------------------------------------
-
-
-def test_main_rejects_unknown_command():
+# --------------------------------------------------------------------------- #
+# CLI: argparse contract
+# --------------------------------------------------------------------------- #
+def test_cli_rejects_unknown_subcommand(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["olx_agent_tool", "bogus"])
     with pytest.raises(SystemExit):
-        app.main(["not-a-command"])
+        olx_agent_tool.main()
 
 
-def test_main_requires_offer_id_for_detail():
+def test_cli_detail_requires_offer_id(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["olx_agent_tool", "detail"])
     with pytest.raises(SystemExit):
-        app.main(["detail"])
-
-
-def test_main_accepts_search_command(monkeypatch, capsys):
-    captured = {}
-
-    def fake_search(query, **kwargs):
-        captured["query"] = query
-        captured["kwargs"] = kwargs
-        return []
-
-    monkeypatch.setattr(app, "search_offers", fake_search)
-    app.main(["search", "Tesla P40", "--max-price", "18000"])
-    assert captured["query"] == "Tesla P40"
-    assert captured["kwargs"].get("max_price") == 18000
-    capsys.readouterr()
-
-
-def test_main_accepts_gpu_watch_command(monkeypatch, capsys, tmp_path):
-    captured = {}
-
-    def fake_watch(**kwargs):
-        captured.update(kwargs)
-        return []
-
-    monkeypatch.setattr(app, "gpu_watch", fake_watch)
-    app.main(["gpu-watch", "--only-new", "--db", str(tmp_path / "watch.db")])
-    assert captured.get("only_new") is True
-    assert str(captured.get("db")) == str(tmp_path / "watch.db")
-    capsys.readouterr()
+        olx_agent_tool.main()

@@ -57,18 +57,22 @@ GPU_WATCHLIST: list[dict[str, Any]] = [
     {"tier": "T2", "query": "RTX 3090", "max_price": 42000},
 ]
 
-# Reject dead architectures, mining variants, broken cards, and accessories.
+# Reject dead architectures, mining variants, <=8GB cards, broken cards, and accessories.
 DEFAULT_BLACKLIST_RE = re.compile(
-    r"\b("
-    r"k80|m10|m40|m60|grid\s*k[12]|"
-    r"mining|cmp|hx\b|p106|p104|p102|"
-    r"4060\s*ti\s*8|5060\s*ti\s*8|3060\s*8\s*(?:gb|гб)|"
+    r"(?:"
+    r"\b(?:k80|m10|m40|m60|grid\s*k[12])\b|"
+    r"\b(?:mining|cmp|hx|p106|p104|p102)\b|"
+    r"\b[1-8]\s*(?:gb|гб)\b|"
+    r"\b(?:4060\s*ti|5060\s*ti|3060)\s*8\b|"
     r"коробк|кулер|охлажд|охолодж|водянок|водоблок|backplate|райзер|кабель|"
     r"перехідник|переходник|на\s*запчаст|несправн|не\s*робоч|нерабоч|"
     r"артефакт|відвал|отвал|прогар|під\s*відновл|под\s*восстановл"
     r")",
     re.IGNORECASE,
 )
+
+SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+TAG_RE = re.compile(r"<[^>]+>")
 
 
 @dataclasses.dataclass
@@ -85,7 +89,7 @@ class Offer:
     created: str
     description: str = ""
     tier: str = ""
-    status: str = "new"  # new | drop | seen
+    status: str = "new"  # new | drop(...) | seen
 
     def to_compact_dict(self, include_desc: bool = False) -> dict[str, Any]:
         row: dict[str, Any] = {
@@ -108,6 +112,10 @@ class Offer:
             row["desc"] = self.description
         return row
 
+    @staticmethod
+    def _clean_tsv(val: str) -> str:
+        return val.replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+
     def to_tsv_line(self, include_desc: bool = False) -> str:
         price_str = f"{self.price}{self.currency}" if self.price is not None else "n/a"
         flags = []
@@ -124,20 +132,21 @@ class Offer:
             str(self.id),
             price_str,
             flag_str,
-            self.city,
-            self.title.replace("\t", " "),
-            self.url,
+            self._clean_tsv(self.city),
+            self._clean_tsv(self.title),
+            self._clean_tsv(self.url),
         ]
         if include_desc and self.description:
-            parts.append(self.description.replace("\t", " "))
+            parts.append(self._clean_tsv(self.description))
         return "\t".join(parts)
 
 
 def strip_html(raw: str, max_chars: int = 240) -> str:
     if not raw:
         return ""
-    text = re.sub(r"<br\s*/?>", " ", raw, flags=re.IGNORECASE)
-    text = re.sub(r"<[^>]+>", "", text)
+    text = SCRIPT_STYLE_RE.sub(" ", raw)
+    text = re.sub(r"<br\s*/?>", " ", text, flags=re.IGNORECASE)
+    text = TAG_RE.sub("", text)
     text = html.unescape(text)
     text = re.sub(r"\s+", " ", text).strip()
     if max_chars > 0 and len(text) > max_chars:
@@ -151,11 +160,17 @@ def http_get_json(url: str, timeout: int = 15, retries: int = 2) -> dict[str, An
         req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                body = resp.read().decode("utf-8")
+                if not body.strip():
+                    raise ValueError("Empty response body from OLX API")
+                data = json.loads(body)
+                if not isinstance(data, dict):
+                    raise ValueError("Expected JSON object from OLX API")
+                return data
         except urllib.error.HTTPError as e:
             last_err = e
-            if e.code == 429 and attempt < retries:
-                time.sleep(2.0 * (attempt + 1))
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
                 continue
             if e.code == 403:
                 raise RuntimeError(
@@ -163,7 +178,7 @@ def http_get_json(url: str, timeout: int = 15, retries: int = 2) -> dict[str, An
                     "try lower rate, residential IP, or a browser fallback."
                 ) from e
             raise RuntimeError(f"HTTP {e.code} from OLX API: {url}") from e
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as e:
             last_err = e
             if attempt < retries:
                 time.sleep(1.5 * (attempt + 1))
@@ -173,13 +188,19 @@ def http_get_json(url: str, timeout: int = 15, retries: int = 2) -> dict[str, An
 
 
 def parse_offer(item: dict[str, Any], max_desc_chars: int = 0) -> Offer:
+    if not isinstance(item, dict) or "id" not in item:
+        raise ValueError("Offer missing required 'id' field")
     price_val: int | None = None
     currency = "UAH"
     condition = ""
 
     for param in item.get("params") or []:
+        if not isinstance(param, dict):
+            continue
         key = param.get("key")
         val = param.get("value") or {}
+        if not isinstance(val, dict):
+            continue
         if key == "price":
             raw_v = val.get("value")
             if isinstance(raw_v, (int, float)):
@@ -194,10 +215,10 @@ def parse_offer(item: dict[str, Any], max_desc_chars: int = 0) -> Offer:
 
     loc = item.get("location") or {}
     city = (loc.get("city") or {}).get("name") or (loc.get("region") or {}).get("name") or ""
-    created = (item.get("last_refresh_time") or item.get("created_time") or "")[:10]
+    created = str(item.get("last_refresh_time") or item.get("created_time") or "")[:10]
     promo = item.get("promotion") or {}
     promoted = bool(promo.get("highlighted") or promo.get("top_ad") or promo.get("urgent"))
-    desc = strip_html(item.get("description") or "", max_desc_chars) if max_desc_chars > 0 else ""
+    desc = strip_html(str(item.get("description") or ""), max_desc_chars) if max_desc_chars > 0 else ""
 
     return Offer(
         id=int(item["id"]),
@@ -242,7 +263,13 @@ def fetch_offers(
     url = f"{API_BASE}/?{urllib.parse.urlencode(params)}"
     payload = http_get_json(url)
     items = payload.get("data") or []
-    return [parse_offer(item, max_desc_chars=max_desc_chars) for item in items]
+    offers: list[Offer] = []
+    for item in items:
+        try:
+            offers.append(parse_offer(item, max_desc_chars=max_desc_chars))
+        except (KeyError, TypeError, ValueError) as e:
+            print(f"[warn] skipped malformed offer: {e}", file=sys.stderr)
+    return offers
 
 
 def init_db(db_path: Path) -> sqlite3.Connection:
