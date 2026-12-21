@@ -742,6 +742,7 @@ _ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.IGNORECASE | re.DOTALL)
 _SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.IGNORECASE | re.DOTALL)
 _ATTR_RE = re.compile(r"""([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+_OLX_LOCALE_PATH_RE = re.compile(r"^/d/([A-Za-z]{2})/obyavlenie(/.*)?$")
 _TRACKING_PARAMS = {
     "utm_source",
     "utm_medium",
@@ -766,6 +767,28 @@ def extract_short_id(url: str) -> str | None:
 
 def short_id_search_url(short_id: str) -> str:
     return f"https://www.olx.ua/uk/list/q-{short_id}/"
+
+
+def normalize_olx_url(url: str) -> str:
+    """Rewrite OLX listing URLs `/d/<locale>/obyavlenie/...` -> `/<locale>/obyavlenie/...` (olx.ua hosts only).
+
+    The `/d/` prefix makes direct links (no Referer) sometimes hit a client-side 404. Query and
+    fragment are left untouched here; tracking cleanup stays in `clean_olx_url`.
+    """
+    if not url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    host = (parts.hostname or "").lower()
+    if host != "olx.ua" and not host.endswith(".olx.ua"):
+        return url
+    m = _OLX_LOCALE_PATH_RE.match(parts.path)
+    if not m:
+        return url
+    path = f"/{m.group(1)}/obyavlenie{m.group(2) or ''}"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
 def clean_olx_url(url: str) -> str:
@@ -842,7 +865,7 @@ def extract_offers_from_html_links(html: str, *, base_url: str = "", skip_promot
         if skip_promoted and promo:
             continue
         short_id = extract_short_id(resolved) or ""
-        cleaned = clean_olx_url(resolved)
+        cleaned = clean_olx_url(normalize_olx_url(resolved))
         key = f"id:{short_id}" if short_id else f"url:{cleaned}"
         if key in seen:
             continue
@@ -900,7 +923,7 @@ def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc:
     cat = cat if isinstance(cat, dict) else {}
     promo = item.get("promotion")
     promo = promo if isinstance(promo, dict) else {}
-    u = clean_olx_url(str(item.get("url") or "").strip())
+    u = clean_olx_url(normalize_olx_url(str(item.get("url") or "").strip()))
     code = extract_short_id(u) or ""
     out: dict[str, Any] = {
         "id": int(item["id"]),
@@ -1013,7 +1036,7 @@ def _apply_jsonld_detail(out: dict[str, Any], obj: dict[str, Any], url: str, max
         if offers.get("priceCurrency"):
             out["cur"] = str(offers["priceCurrency"]).strip()
         if offers.get("url"):
-            out["u"] = clean_olx_url(normalize_url(str(offers["url"]), url))
+            out["u"] = clean_olx_url(normalize_olx_url(normalize_url(str(offers["url"]), url)))
         area = offers.get("areaServed")
         if isinstance(area, dict) and area.get("name"):
             out["c"] = _clean_text(str(area["name"]))
@@ -1028,7 +1051,7 @@ def parse_olx_html_detail(raw_html: str, url: str, max_desc_chars: int = 800) ->
         "p": None,
         "cur": "UAH",
         "c": "",
-        "u": clean_olx_url(normalize_url(url)),
+        "u": clean_olx_url(normalize_olx_url(normalize_url(url))),
         "desc": "",
         "source": "html_jsonld_fallback",
     }
@@ -1042,7 +1065,7 @@ def parse_olx_html_detail(raw_html: str, url: str, max_desc_chars: int = 800) ->
             out["t"] = parsed.get("title") or parsed.get("meta", {}).get("og:title", "")
         if not out["desc"]:
             out["desc"] = parsed.get("meta", {}).get("og:description") or parsed.get("meta", {}).get("description") or parsed.get("text", "")[:max_desc_chars]
-    u = clean_olx_url(str(out.get("u") or ""))
+    u = clean_olx_url(normalize_olx_url(str(out.get("u") or "")))
     code = extract_short_id(u) or ""
     out["u"] = u
     out["code"] = code
@@ -1086,7 +1109,7 @@ def parse_olx_html_search(
                     offers = {}
                 raw_u = str(item.get("url") or "").strip() or str(offers.get("url") or "").strip()
                 promo = _url_is_promoted(raw_u)
-                u = clean_olx_url(normalize_url(raw_u, base_url)) if raw_u else ""
+                u = clean_olx_url(normalize_olx_url(normalize_url(raw_u, base_url))) if raw_u else ""
                 p_val = None
                 if offers.get("price") is not None:
                     try:
@@ -1147,13 +1170,13 @@ def parse_olx_html_search(
                 "p": None,
                 "cur": "UAH",
                 "c": "",
-                "u": clean_olx_url(normalize_url(rec_url, base_url)) if rec_url else base_norm,
+                "u": clean_olx_url(normalize_olx_url(normalize_url(rec_url, base_url))) if rec_url else base_norm,
                 "desc": "",
                 "source": "html_jsonld_fallback",
             }
             _apply_jsonld_detail(rec, obj, base_url, max_desc_chars)
             title = rec.get("t", "")
-            u = clean_olx_url(rec.get("u", ""))
+            u = clean_olx_url(normalize_olx_url(rec.get("u", "")))
             raw_id = rec.get("id")
             oid = raw_id
             if oid is None:

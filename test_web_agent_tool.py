@@ -674,7 +674,7 @@ def test_parse_olx_item_maps_api_fields():
         "promo": True,
         "biz": False,
         "d": "2026-12-19",
-        "u": "https://www.olx.ua/d/uk/obyavlenie/x-ABC.html",
+        "u": "https://www.olx.ua/uk/obyavlenie/x-ABC.html",
         "code": "",
         "search_url": "",
         "desc": "",
@@ -753,7 +753,7 @@ def test_parse_olx_html_detail_from_jsonld():
     assert row["cur"] == "UAH"
     assert row["c"] == "Kyiv"
     assert row["desc"] == "Clean desc"
-    assert row["u"] == url
+    assert row["u"] == "https://www.olx.ua/uk/obyavlenie/x-IDTZDaN.html"
     assert row["source"] == "html_jsonld_fallback"
 
 
@@ -842,11 +842,11 @@ def test_parse_olx_html_search_itemlist():
     assert first["id"] == 101
     assert first["t"] == "First Offer"
     assert first["p"] == 15000
-    assert first["u"] == "https://www.olx.ua/d/uk/obyavlenie/a-AAA.html"
+    assert first["u"] == "https://www.olx.ua/uk/obyavlenie/a-AAA.html"
     assert first["source"] == "html_jsonld_fallback"
     assert first["desc"] == ""
     assert second["t"] == "Second Offer"
-    assert second["u"] == "https://www.olx.ua/d/uk/obyavlenie/b-BBB.html"
+    assert second["u"] == "https://www.olx.ua/uk/obyavlenie/b-BBB.html"
     assert second["p"] == 2000
     assert isinstance(second["id"], int)
     assert third["t"] == "No URL entry"
@@ -883,7 +883,7 @@ def test_parse_olx_html_search_product_node():
     assert rows[0]["id"] == 321
     assert rows[0]["t"] == "Solo Card"
     assert rows[0]["p"] == 7500
-    assert rows[0]["u"] == "https://www.olx.ua/d/uk/obyavlenie/solo-SOLO.html"
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/solo-SOLO.html"
     assert rows[0]["source"] == "html_jsonld_fallback"
     assert rows[0]["desc"] == ""
 
@@ -901,7 +901,7 @@ def test_parse_olx_html_search_links_fallback():
     assert [r["t"] for r in rows] == ["Card One", "Card Two"]
     assert all(r["source"] == "html_links_fallback" for r in rows)
     assert all(isinstance(r["id"], int) for r in rows)
-    assert rows[0]["u"] == "https://www.olx.ua/d/uk/obyavlenie/card-one-ABC111.html"
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/card-one-ABC111.html"
 
 
 # ---------------------------------------------------------------------------
@@ -1149,7 +1149,7 @@ def test_search_olx_single_query_tsv(monkeypatch, capsys):
     assert rc == 0
     lines = out.strip().splitlines()
     assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tcode\tdesc"
-    assert lines[1] == "101\t15000UAH\t1554\t\tKyiv\tTesla P40\thttps://www.olx.ua/d/uk/obyavlenie/item-101.html\t\t"
+    assert lines[1] == "101\t15000UAH\t1554\t\tKyiv\tTesla P40\thttps://www.olx.ua/uk/obyavlenie/item-101.html\t\t"
     assert lines[2].startswith("102\tn/a\t")
     assert err == ""
     assert "query=Tesla+P40" in calls[0]["url"]
@@ -1311,7 +1311,7 @@ def test_search_olx_bot_blocked_falls_back_to_links_fallback(monkeypatch, capsys
     assert len(rows) == 1
     assert rows[0]["source"] == "html_links_fallback"
     assert rows[0]["t"] == "Only Card"
-    assert rows[0]["u"] == "https://www.olx.ua/d/uk/obyavlenie/only-card-ABC.html"
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/only-card-ABC.html"
 
 
 def test_search_olx_fallback_respects_limit(monkeypatch, capsys):
@@ -1635,7 +1635,7 @@ def test_extract_json_ld_flattens_top_level_list():
     rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
     assert len(rows) == 1
     assert rows[0]["id"] == 77
-    assert rows[0]["u"] == "https://www.olx.ua/d/uk/obyavlenie/l-1.html"
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/l-1.html"
 
 
 def test_parse_olx_html_search_keeps_items_with_missing_or_base_urls():
@@ -1657,7 +1657,7 @@ def test_parse_olx_html_search_keeps_items_with_missing_or_base_urls():
     assert rows[0]["u"] == base
     assert rows[1]["u"] == base
     assert rows[2]["u"] == base
-    assert rows[3]["u"] == "https://www.olx.ua/d/uk/obyavlenie/four.html"
+    assert rows[3]["u"] == "https://www.olx.ua/uk/obyavlenie/four.html"
     assert [r["p"] for r in rows] == [100, 200, 300, 400]
 
 
@@ -1673,8 +1673,8 @@ def test_parse_olx_html_search_dedup_distinct_urls_same_title_price():
     html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
     rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
     assert [r["u"] for r in rows] == [
-        "https://www.olx.ua/d/uk/obyavlenie/g-1.html",
-        "https://www.olx.ua/d/uk/obyavlenie/g-2.html",
+        "https://www.olx.ua/uk/obyavlenie/g-1.html",
+        "https://www.olx.ua/uk/obyavlenie/g-2.html",
     ]
     assert len({r["id"] for r in rows}) == 2
 
@@ -1717,12 +1717,12 @@ def test_parse_olx_html_detail_prefers_offers_url():
     }
     html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
     row = wat.parse_olx_html_detail(html, page_url)
-    assert row["u"] == "https://www.olx.ua/d/uk/obyavlenie/offer-1.html"
+    assert row["u"] == "https://www.olx.ua/uk/obyavlenie/offer-1.html"
 
     obj["offers"]["url"] = "https://www.olx.ua/d/uk/obyavlenie/offer-absolute.html"
     html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
     row = wat.parse_olx_html_detail(html, page_url)
-    assert row["u"] == "https://www.olx.ua/d/uk/obyavlenie/offer-absolute.html"
+    assert row["u"] == "https://www.olx.ua/uk/obyavlenie/offer-absolute.html"
 
 
 # ---------------------------------------------------------------------------
@@ -1956,7 +1956,7 @@ def test_parse_olx_html_search_itemlist_uses_offers_url_when_item_url_missing():
     html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
     rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
     assert len(rows) == 1
-    assert rows[0]["u"] == "https://www.olx.ua/d/uk/obyavlenie/offers-url-1.html"
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/offers-url-1.html"
     assert rows[0]["p"] == 123
 
 
@@ -1980,14 +1980,14 @@ def test_parse_olx_html_search_dedups_same_url_across_itemlist_and_product():
     rows = wat.parse_olx_html_search(scripts(itemlist, product), base_url=base)
     assert len(rows) == 1
     assert rows[0]["t"] == "No Sku"
-    assert rows[0]["u"] == url
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/same-url-777.html"
     assert rows[0]["id"] != 900
 
     rows = wat.parse_olx_html_search(scripts(product, itemlist), base_url=base)
     assert len(rows) == 1
     assert rows[0]["t"] == "With Sku"
     assert rows[0]["id"] == 900
-    assert rows[0]["u"] == url
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/same-url-777.html"
 
 
 def test_search_olx_no_desc_with_filters_matches_description(monkeypatch, capsys):
@@ -2035,3 +2035,168 @@ def test_stats_only_multi_query_tsv_prints_single_total_line(monkeypatch, capsys
     assert len(lines) == 1
     assert lines[0] == "count=2 priced=2 cur=UAH min=1000 max=3000 avg=2000 median=2000 p25-p75=1000-3000 cats={10: 1, 20: 1}"
     assert "by_query" not in out
+
+
+# ---------------------------------------------------------------------------
+# OLX URL normalization (/d/uk/obyavlenie/... -> /uk/obyavlenie/...)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (
+            "https://www.olx.ua/d/uk/obyavlenie/tesla-p40-24gb-ID11UZjS.html",
+            "https://www.olx.ua/uk/obyavlenie/tesla-p40-24gb-ID11UZjS.html",
+        ),
+        (
+            "https://www.olx.ua/d/ru/obyavlenie/card.html?page=2#frag",
+            "https://www.olx.ua/ru/obyavlenie/card.html?page=2#frag",
+        ),
+        (
+            "https://m.olx.ua/d/uk/obyavlenie/card-IDaa11.html",
+            "https://m.olx.ua/uk/obyavlenie/card-IDaa11.html",
+        ),
+        (
+            "https://www.olx.ua/uk/obyavlenie/card-IDaa11.html",
+            "https://www.olx.ua/uk/obyavlenie/card-IDaa11.html",
+        ),
+        (
+            "https://example.com/d/uk/obyavlenie/card.html",
+            "https://example.com/d/uk/obyavlenie/card.html",
+        ),
+        (
+            "https://evilolx.ua/d/uk/obyavlenie/card.html",
+            "https://evilolx.ua/d/uk/obyavlenie/card.html",
+        ),
+        (
+            "https://www.olx.ua/d/uk/list/q-x/",
+            "https://www.olx.ua/d/uk/list/q-x/",
+        ),
+        (
+            "https://www.olx.ua/d/ukraine/obyavlenie/card.html",
+            "https://www.olx.ua/d/ukraine/obyavlenie/card.html",
+        ),
+        ("", ""),
+        ("http://[bad", "http://[bad"),
+    ],
+)
+def test_normalize_olx_url_unit(raw, expected):
+    assert wat.normalize_olx_url(raw) == expected
+
+
+def test_normalize_olx_url_is_idempotent():
+    once = wat.normalize_olx_url("https://www.olx.ua/d/uk/obyavlenie/tesla-p40-ID11UZjS.html")
+    assert once == "https://www.olx.ua/uk/obyavlenie/tesla-p40-ID11UZjS.html"
+    assert wat.normalize_olx_url(once) == once
+
+
+def test_normalize_olx_url_clean_and_short_id_still_work():
+    raw = "https://www.olx.ua/d/uk/obyavlenie/tesla-p40-ID11UZjS.html?utm_source=x&page=2#frag"
+    u = wat.clean_olx_url(wat.normalize_olx_url(raw))
+    assert u == "https://www.olx.ua/uk/obyavlenie/tesla-p40-ID11UZjS.html?page=2"
+    assert wat.extract_short_id(u) == "ID11UZjS"
+
+
+def test_normalize_olx_url_api_row_keeps_code_and_search_url():
+    item = _olx_item(
+        1,
+        title="Tesla P40",
+        url="https://www.olx.ua/d/uk/obyavlenie/tesla-p40-24gb-ID11UZjS.html?utm_source=x",
+    )
+    row = wat._parse_olx_item(item)
+    assert row["u"] == "https://www.olx.ua/uk/obyavlenie/tesla-p40-24gb-ID11UZjS.html"
+    assert row["code"] == "ID11UZjS"
+    assert row["search_url"] == "https://www.olx.ua/uk/list/q-ID11UZjS/"
+
+
+def test_normalize_olx_url_anchor_fallback_row():
+    html = '<html><body><a href="/d/uk/obyavlenie/tesla-p40-ID9AbCd.html">Tesla P40</a></body></html>'
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert len(rows) == 1
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/tesla-p40-ID9AbCd.html"
+    assert rows[0]["code"] == "ID9AbCd"
+    assert rows[0]["search_url"] == "https://www.olx.ua/uk/list/q-ID9AbCd/"
+
+
+def test_normalize_olx_url_itemlist_row():
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {
+                "@type": "ListItem",
+                "item": {
+                    "name": "Tesla P40",
+                    "sku": "101",
+                    "url": "https://www.olx.ua/d/uk/obyavlenie/tesla-p40-IDaa11.html?utm_source=x",
+                    "offers": {"price": "15000", "priceCurrency": "UAH"},
+                },
+            }
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/tesla-p40-IDaa11.html"
+    assert rows[0]["code"] == "IDaa11"
+
+
+def test_normalize_olx_url_product_row():
+    obj = {
+        "@type": "Product",
+        "name": "Tesla P40",
+        "sku": "321",
+        "offers": {"price": "7500", "priceCurrency": "UAH", "url": "/d/uk/obyavlenie/tesla-p40-IDpp22.html"},
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/tesla-p40-IDpp22.html"
+    assert rows[0]["code"] == "IDpp22"
+
+
+def test_normalize_olx_url_detail_html_row():
+    obj = {
+        "@type": "Product",
+        "name": "Card",
+        "sku": "42",
+        "offers": {
+            "price": "10000",
+            "priceCurrency": "UAH",
+            "url": "https://www.olx.ua/d/uk/obyavlenie/card-IDQq33.html?utm_source=x",
+        },
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    row = wat.parse_olx_html_detail(html, "https://www.olx.ua/d/uk/obyavlenie/page.html")
+    assert row["u"] == "https://www.olx.ua/uk/obyavlenie/card-IDQq33.html"
+    assert row["code"] == "IDQq33"
+    assert row["search_url"] == "https://www.olx.ua/uk/list/q-IDQq33/"
+
+
+def test_normalize_olx_url_detail_cli_by_url(monkeypatch, capsys):
+    url = "https://www.olx.ua/d/uk/obyavlenie/card-IDTZDaN.html"
+    html = (
+        '<html><head><meta property="og:title" content="Plain">'
+        '<meta property="og:description" content="Txt"></head><body>x</body></html>'
+    )
+    fake, calls = _fake_fetch_url([(url, _fetch_resp(html, "text/html", url=url))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["detail-olx", url])
+    assert rc == 0
+    row = json.loads(out)
+    assert row["u"] == "https://www.olx.ua/uk/obyavlenie/card-IDTZDaN.html"
+    assert row["code"] == "IDTZDaN"
+    assert row["search_url"] == "https://www.olx.ua/uk/list/q-IDTZDaN/"
+    assert [c["url"] for c in calls] == [url]
+
+
+def test_normalize_olx_url_search_tsv_cells(monkeypatch, capsys):
+    item = _olx_item(
+        1,
+        title="Tesla P40",
+        url="https://www.olx.ua/d/uk/obyavlenie/tesla-p40-ID11UZjS.html",
+    )
+    fake, _ = _fake_fetch_url(_api_routes(default_items=[item]))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu"])
+    assert rc == 0
+    cells = out.splitlines()[1].split("\t")
+    assert cells[6] == "https://www.olx.ua/uk/obyavlenie/tesla-p40-ID11UZjS.html"
+    assert cells[7] == "ID11UZjS"
