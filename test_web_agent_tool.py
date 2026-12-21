@@ -1517,6 +1517,44 @@ def test_detail_olx_respects_max_chars(monkeypatch, capsys):
     assert desc.endswith("…")
 
 
+@pytest.mark.parametrize("target", ["abc", "", "12a", "-5", "https:/olx.ua/x"])
+def test_detail_olx_rejects_non_numeric_non_url_target(monkeypatch, capsys, target):
+    fake, calls = _fake_fetch_url(_api_routes(default_items=[_olx_item(1)]))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["detail-olx", target])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    payload = json.loads(err)
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert payload["message"]
+    assert calls == []
+
+
+def test_detail_olx_invalid_target_ignores_fallback_url(monkeypatch, capsys):
+    fake, calls = _fake_fetch_url(_api_routes(default_items=[_olx_item(1)]))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys,
+        ["detail-olx", "abc", "--fallback-url", "https://www.olx.ua/uk/obyavlenie/x-ID1.html"],
+    )
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    assert json.loads(err)["error_code"] == "INVALID_INPUT"
+    assert calls == []
+
+
+def test_detail_olx_numeric_target_with_spaces_still_works(monkeypatch, capsys):
+    offer = _olx_item(827387073, title="Tesla P40", price=10000)
+    fake, calls = _fake_fetch_url([
+        (f"{wat.OLX_API_BASE}/827387073/", _fetch_resp(json.dumps({"data": offer}), "application/json")),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["detail-olx", " 827387073 "])
+    assert rc == 0
+    assert json.loads(out)["id"] == 827387073
+    assert calls[0]["url"] == f"{wat.OLX_API_BASE}/827387073/"
+
+
 # ---------------------------------------------------------------------------
 # CLI: facets-olx, cache-purge, parser errors
 # ---------------------------------------------------------------------------

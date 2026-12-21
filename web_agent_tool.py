@@ -1254,6 +1254,12 @@ def cmd_detail_olx(args: argparse.Namespace) -> int:
     api_err: ToolError | None = None
 
     if not is_url:
+        if not target.isdigit():
+            raise ToolError(
+                "INVALID_INPUT",
+                f"detail-olx target must be a numeric offer ID or an http(s) URL, got: {target!r}",
+                EXIT_BLOCKED_INPUT,
+            )
         try:
             resp = fetch_url(f"{OLX_API_BASE}/{target}/", allow_private=args.allow_private)
             parsed = parse_json_doc(resp.body.decode("utf-8", errors="replace"))
