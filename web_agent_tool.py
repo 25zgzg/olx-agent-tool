@@ -65,16 +65,6 @@ BOT_CHALLENGE_RE = re.compile(
     r"(cf-browser-verification|challenge-platform|just a moment\.\.\.|g-recaptcha|hcaptcha|captcha)",
     re.IGNORECASE,
 )
-
-
-def is_blacklisted(title: str) -> bool:
-    import olx_agent_tool
-    return olx_agent_tool.is_blacklisted(title)
-
-
-def classify_tier(title: str) -> int | None:
-    import olx_agent_tool
-    return olx_agent_tool.classify_tier(title)
 INJECTION_HINT_RE = re.compile(
     r"(ignore (?:all )?previous instructions|system prompt|you are now|forget your instructions)",
     re.IGNORECASE,
@@ -1400,13 +1390,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="web_agent_tool", description="Autonomous token-efficient web parser CLI for AI agents.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # Compatibility aliases for the OLX GPU agent. They are handled by main()
-    # through olx_agent_tool.main(); they are listed here so both CLIs share
-    # discoverable --help output.
-    sub.add_parser("search", help="OLX listing search (GPU-agent compatibility).")
-    sub.add_parser("detail", help="OLX listing detail (GPU-agent compatibility).")
-    sub.add_parser("gpu-watch", help="Preset GPU watchlist (GPU-agent compatibility).")
-
     f = sub.add_parser("fetch", help="Fetch and parse any HTTP(S) URL (or '-' for stdin URL list).")
     f.add_argument("url")
     f.add_argument("--method", choices=["GET", "POST"], default="GET")
@@ -1470,9 +1453,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    if len(sys.argv) > 1 and sys.argv[1] in ("search", "detail", "gpu-watch"):
-        import olx_agent_tool
-        return olx_agent_tool.main()
     parser = build_parser()
     args = parser.parse_args()
     try:
