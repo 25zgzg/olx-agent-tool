@@ -472,24 +472,31 @@ def test_format_json_single_query(tool):
 
 
 def test_no_desc_in_batch_output(tool):
-    """Описи не повинні витікати у batch TSV (економія токенів)."""
+    """Описи входять за замовчуванням; --no-desc їх прибирає (економія токенів)."""
     marker = "УНІКАЛЬНИЙ-ОПИС-МАРКЕР-BATCH-XYZ"
     router = (OLXRouter()
               .add("a", [make_offer(1, "T1", 100, desc=f"<div>{marker}</div>")])
               .add("b", [make_offer(2, "T2", 200, desc=f"<div>{marker}</div>")]))
     rc, out, _ = _search(tool, "a", "b", http=router)
     assert rc == 0
+    header, rows = _tsv_rows(out)
+    assert header[-1] == "desc"
+    assert rows and all(marker.lower() in r["desc"].lower() for r in rows)
+
+    rc, out, _ = _search(tool, "a", "b", "--no-desc", http=router)
+    assert rc == 0
     assert marker.lower() not in out.lower(), "опис витекло у batch TSV"
+    assert "desc" not in _tsv_rows(out)[0]
 
 
 def test_compact_output_size(tool):
-    """20 офферів × 3 запити (дедуплікується до 20) — не більше 3000 символів."""
+    """20 офферів × 3 запити (дедуплікується до 20) з --no-desc — не більше 3000 символів."""
     router = OLXRouter()
     for qi in range(3):
         offers = [make_offer(i + 1, f"Tesla P40 #{i+1}", 15000 + i * 100)
                   for i in range(20)]
         router.add(f"q{qi}", offers)
-    rc, out, _ = _search(tool, "q0", "q1", "q2", http=router)
+    rc, out, _ = _search(tool, "q0", "q1", "q2", "--no-desc", http=router)
     assert rc == 0
     assert len(out) < 3000, f"TSV задовгий: {len(out)} символів"
 

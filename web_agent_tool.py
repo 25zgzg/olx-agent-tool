@@ -26,6 +26,7 @@ import json
 import re
 import socket
 import sqlite3
+import statistics
 import sys
 import time
 import urllib.error
@@ -735,7 +736,7 @@ class CacheDB:
 # 5. Generic OLX.ua Adapter (zero hardcoded product lists)
 # ---------------------------------------------------------------------------
 
-def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0) -> dict[str, Any]:
+def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc: bool = True) -> dict[str, Any]:
     if not isinstance(item, dict) or "id" not in item:
         raise ValueError("Missing 'id'")
     price_val: int | None = None
@@ -781,9 +782,9 @@ def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0) -> dict[str, 
         "d": str(item.get("last_refresh_time") or item.get("created_time") or "")[:10],
         "u": str(item.get("url") or "").strip(),
     }
-    if max_desc_chars > 0:
+    if include_desc:
         raw_desc = str(item.get("description") or "")
-        out["desc"] = parse_html(raw_desc, base_url=out["u"] or "https://www.olx.ua/", max_chars=max_desc_chars)["text"]
+        out["desc"] = parse_html(raw_desc, base_url=out["u"] or "https://www.olx.ua/", max_chars=max_desc_chars)["text"] if raw_desc else ""
     return out
 
 
@@ -837,13 +838,16 @@ def _extract_json_ld_objects(raw_html: str) -> list[dict[str, Any]]:
             data = json.loads(blob)
         except json.JSONDecodeError:
             continue
-        if isinstance(data, dict):
-            if isinstance(data.get("@graph"), list):
-                objs.extend(x for x in data["@graph"] if isinstance(x, dict))
-            else:
-                objs.append(data)
-        elif isinstance(data, list):
-            objs.extend(x for x in data if isinstance(x, dict))
+        def _collect(node: Any) -> None:
+            if isinstance(node, list):
+                for x in node:
+                    _collect(x)
+            elif isinstance(node, dict):
+                objs.append(node)
+                graph = node.get("@graph")
+                if isinstance(graph, list):
+                    _collect(graph)
+        _collect(data)
     return objs
 
 
@@ -873,8 +877,8 @@ def _apply_jsonld_detail(out: dict[str, Any], obj: dict[str, Any], url: str, max
                 pass
         if offers.get("priceCurrency"):
             out["cur"] = str(offers["priceCurrency"]).strip()
-        if offers.get("url") and not out["u"]:
-            out["u"] = normalize_url(str(offers["url"]))
+        if offers.get("url"):
+            out["u"] = normalize_url(str(offers["url"]), url)
         area = offers.get("areaServed")
         if isinstance(area, dict) and area.get("name"):
             out["c"] = _clean_text(str(area["name"]))
@@ -906,39 +910,72 @@ def parse_olx_html_detail(raw_html: str, url: str, max_desc_chars: int = 800) ->
     return out
 
 
-def parse_olx_html_search(raw_html: str, base_url: str, max_desc_chars: int = 0) -> list[dict[str, Any]]:
-    """Extract compact search results from an OLX HTML listing page (JSON-LD ItemList or link cards)."""
+def parse_olx_html_search(
+    raw_html: str,
+    base_url: str,
+    max_desc_chars: int = 0,
+    include_desc: bool = True,
+) -> list[dict[str, Any]]:
+    """Extract compact search results from an OLX HTML listing page (JSON-LD ItemList/@graph/Product or link cards)."""
     rows: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
     seen_urls: set[str] = set()
+    base_norm = normalize_url(base_url)
+
+    def _dedup_key(oid: Any, url: str, title: str, price: Any) -> str:
+        if oid is not None and str(oid).strip():
+            return f"id:{oid}"
+        if url and url != base_norm:
+            return f"url:{url}"
+        return f"title:{title}|{price}"
+
     for obj in _extract_json_ld_objects(raw_html):
-        if str(obj.get("@type") or "").lower() == "itemlist":
+        otype = str(obj.get("@type") or "").lower()
+        if otype == "itemlist":
             for el in obj.get("itemListElement") or []:
                 item = el.get("item") if isinstance(el, dict) else None
                 if not isinstance(item, dict):
                     item = el if isinstance(el, dict) else None
                 if not item:
                     continue
-                if not item.get("url"):
-                    continue
-                u = normalize_url(str(item["url"]), base_url)
-                if not u or u in seen_urls:
-                    continue
-                seen_urls.add(u)
-                offers = item.get("offers") if isinstance(item.get("offers"), dict) else {}
+                offers = item.get("offers")
+                if isinstance(offers, list) and offers:
+                    offers = offers[0]
+                if not isinstance(offers, dict):
+                    offers = {}
+                raw_u = str(item.get("url") or "").strip() or str(offers.get("url") or "").strip()
+                u = normalize_url(raw_u, base_url) if raw_u else ""
                 p_val = None
                 if offers.get("price") is not None:
                     try:
-                        p_val = int(float(str(offers["price"]).replace(" ", "")))
+                        p_val = int(float(str(offers["price"]).replace(" ", "").replace(",", ".")))
                     except ValueError:
                         pass
                 sku = item.get("sku")
-                try:
-                    oid: Any = int(str(sku)) if sku is not None else int(hashlib.md5(u.encode()).hexdigest()[:8], 16)
-                except ValueError:
-                    oid = str(sku)
+                title = _clean_text(str(item.get("name") or ""))
+                raw_id: Any = None
+                if sku is not None and str(sku).strip():
+                    try:
+                        raw_id = int(str(sku).strip())
+                    except ValueError:
+                        raw_id = str(sku).strip()
+                oid: Any
+                if raw_id is not None:
+                    oid = raw_id
+                else:
+                    seed = u if (u and u != base_norm) else f"{title}|{p_val}"
+                    oid = int(hashlib.md5(seed.encode("utf-8")).hexdigest()[:8], 16)
+                if u and u != base_norm and u in seen_urls:
+                    continue
+                dkey = _dedup_key(raw_id, u, title, p_val)
+                if dkey in seen_keys:
+                    continue
+                seen_keys.add(dkey)
+                if u and u != base_norm:
+                    seen_urls.add(u)
                 row: dict[str, Any] = {
                     "id": oid,
-                    "t": _clean_text(str(item.get("name") or "")),
+                    "t": title,
                     "p": p_val,
                     "cur": str(offers.get("priceCurrency") or "UAH"),
                     "c": "",
@@ -947,53 +984,77 @@ def parse_olx_html_search(raw_html: str, base_url: str, max_desc_chars: int = 0)
                     "promo": False,
                     "biz": False,
                     "d": "",
-                    "u": u,
+                    "u": u or base_norm,
                     "source": "html_jsonld_fallback",
                 }
-                if max_desc_chars > 0 and item.get("description"):
-                    row["desc"] = parse_html(str(item["description"]), base_url=u, max_chars=max_desc_chars)["text"]
+                if include_desc:
+                    raw_desc = str(item.get("description") or "")
+                    row["desc"] = parse_html(raw_desc, base_url=row["u"], max_chars=max_desc_chars)["text"] if raw_desc else ""
                 rows.append(row)
-        elif str(obj.get("@type") or "").lower() == "product":
+        elif otype == "product":
             offers_obj = obj.get("offers")[0] if isinstance(obj.get("offers"), list) and obj["offers"] else obj.get("offers")
             rec_url = str((offers_obj.get("url") if isinstance(offers_obj, dict) else None) or obj.get("url") or "")
-            if not rec_url:
-                continue
             rec = {
                 "id": None,
                 "t": "",
                 "p": None,
                 "cur": "UAH",
                 "c": "",
-                "u": normalize_url(rec_url, base_url),
+                "u": normalize_url(rec_url, base_url) if rec_url else base_norm,
                 "desc": "",
                 "source": "html_jsonld_fallback",
             }
             _apply_jsonld_detail(rec, obj, base_url, max_desc_chars)
-            if rec["u"] not in seen_urls:
-                seen_urls.add(rec["u"])
-                rows.append({
-                    "id": rec["id"],
-                    "t": rec["t"],
-                    "p": rec["p"],
-                    "cur": rec["cur"],
-                    "c": rec["c"],
-                    "cat_id": None,
-                    "cond": "",
-                    "promo": False,
-                    "biz": False,
-                    "d": "",
-                    "u": rec["u"],
-                    "source": "html_jsonld_fallback",
-                })
-    # Fallback anchor extraction if JSON-LD ItemList wasn't embedded
+            title = rec.get("t", "")
+            u = rec.get("u", "")
+            raw_id = rec.get("id")
+            oid = raw_id
+            if oid is None:
+                seed = u if (u and u != base_norm) else f"{title}|{rec.get('p')}"
+                oid = int(hashlib.md5(seed.encode("utf-8")).hexdigest()[:8], 16)
+            if u and u != base_norm and u in seen_urls:
+                continue
+            dkey = _dedup_key(raw_id, u, title, rec.get("p"))
+            if dkey in seen_keys:
+                continue
+            seen_keys.add(dkey)
+            if u and u != base_norm:
+                seen_urls.add(u)
+            row = {
+                "id": oid,
+                "t": title,
+                "p": rec.get("p"),
+                "cur": rec.get("cur", "UAH"),
+                "c": rec.get("c", ""),
+                "cat_id": None,
+                "cond": "",
+                "promo": False,
+                "biz": False,
+                "d": "",
+                "u": u or base_norm,
+                "source": "html_jsonld_fallback",
+            }
+            if include_desc:
+                row["desc"] = rec.get("desc", "")
+            rows.append(row)
+
+    # Fallback anchor extraction if JSON-LD didn't yield any rows
     if not rows:
         parsed = parse_html(raw_html, base_url=base_url, max_chars=0)
         for ln in parsed.get("links") or []:
             u = ln.get("url") or ""
-            if "/obyavlenie/" in u and u not in seen_urls:
-                seen_urls.add(u)
-                rows.append({
-                    "id": int(hashlib.md5(u.encode()).hexdigest()[:8], 16),
+            if "/obyavlenie/" in u:
+                if u and u != base_norm and u in seen_urls:
+                    continue
+                oid = int(hashlib.md5(u.encode("utf-8")).hexdigest()[:8], 16)
+                dkey = _dedup_key(None, u, ln.get("text") or "", None)
+                if dkey in seen_keys:
+                    continue
+                seen_keys.add(dkey)
+                if u and u != base_norm:
+                    seen_urls.add(u)
+                row = {
+                    "id": oid,
                     "t": ln.get("text") or "",
                     "p": None,
                     "cur": "UAH",
@@ -1005,7 +1066,10 @@ def parse_olx_html_search(raw_html: str, base_url: str, max_desc_chars: int = 0)
                     "d": "",
                     "u": u,
                     "source": "html_links_fallback",
-                })
+                }
+                if include_desc:
+                    row["desc"] = ""
+                rows.append(row)
     return rows
 
 
@@ -1242,8 +1306,36 @@ def _parse_batch_queries(raw_args: list[str]) -> list[str]:
     return [q.strip() for q in raw_args if q.strip()]
 
 
+def compute_price_stats(offers: list[dict[str, Any]], currency: str = "UAH") -> dict[str, Any]:
+    prices = sorted(
+        int(o["p"])
+        for o in offers
+        if o.get("p") is not None and (o.get("cur") or currency) == currency
+    )
+    cats = dict(Counter(o["cat_id"] for o in offers if o.get("cat_id") is not None).most_common(5))
+    if not prices:
+        return {"count": len(offers), "priced": 0, "cur": currency, "cats": cats}
+    qs = statistics.quantiles(prices, n=4) if len(prices) >= 4 else [prices[0], statistics.median(prices), prices[-1]]
+    return {
+        "count": len(offers),
+        "priced": len(prices),
+        "cur": currency,
+        "min": prices[0],
+        "max": prices[-1],
+        "avg": round(sum(prices) / len(prices)),
+        "median": round(statistics.median(prices)),
+        "mid_range": [round(qs[0]), round(qs[2])],
+        "cats": cats,
+    }
+
+
 def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[str, Any]]:
-    desc_chars = args.desc_chars if args.include_desc else 0
+    include_desc = not getattr(args, "no_desc", False)
+    desc_chars = int(getattr(args, "desc_chars", 0) or 0)
+    # --exclude/--must-match match against descriptions too, so fetch them even with --no-desc.
+    needs_desc_for_filter = bool(getattr(args, "exclude", None) or getattr(args, "must_match", None))
+    fetch_desc = include_desc or needs_desc_for_filter
+    parse_desc_chars = desc_chars if include_desc else 0
     try:
         raw = fetch_olx_raw(
             query=query,
@@ -1260,7 +1352,7 @@ def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[s
         rows: list[dict[str, Any]] = []
         for it in raw:
             try:
-                row = _parse_olx_item(it, max_desc_chars=desc_chars)
+                row = _parse_olx_item(it, max_desc_chars=parse_desc_chars, include_desc=fetch_desc)
                 row["query"] = query
                 rows.append(row)
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -1281,7 +1373,8 @@ def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[s
             rows = parse_olx_html_search(
                 hresp.body.decode("utf-8", errors="replace"),
                 base_url=hresp.final_url,
-                max_desc_chars=desc_chars,
+                max_desc_chars=parse_desc_chars,
+                include_desc=fetch_desc,
             )[: args.limit]
             for r in rows:
                 r["query"] = query
@@ -1351,15 +1444,44 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
         if cache_db:
             cache_db.close()
 
+    include_desc = not getattr(args, "no_desc", False)
+    if not include_desc:
+        for r in out:
+            r.pop("desc", None)
+
+    if getattr(args, "stats_only", False):
+        stats_all = compute_price_stats(out, currency=args.currency)
+        if len(uniq_queries) > 1:
+            per_q = {q: compute_price_stats([r for r in out if r.get("query") == q], currency=args.currency) for q in uniq_queries}
+            stats_payload: dict[str, Any] = {"total": stats_all, "by_query": per_q}
+        else:
+            stats_payload = stats_all
+        if args.format == "tsv":
+            s = stats_all
+            mr = f"{s['mid_range'][0]}-{s['mid_range'][1]}" if "mid_range" in s else "n/a"
+            print(f"count={s['count']} priced={s['priced']} cur={s['cur']} min={s.get('min','n/a')} max={s.get('max','n/a')} avg={s.get('avg','n/a')} median={s.get('median','n/a')} p25-p75={mr} cats={s['cats']}")
+        elif args.format == "json-pretty":
+            print(json.dumps(stats_payload, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(stats_payload, ensure_ascii=False, separators=(",", ":")))
+        if errors:
+            print(json.dumps({"errors": errors}, ensure_ascii=False), file=sys.stderr)
+            return EXIT_ERROR if not out else EXIT_OK
+        return EXIT_OK
+
     multi = len(uniq_queries) > 1
     if args.format == "tsv":
         cols = ["id", "price", "cat", "st", "city", "title", "url"]
+        if include_desc:
+            cols.append("desc")
         if multi:
             cols.insert(0, "query")
         print("\t".join(cols))
         for r in out:
             p = f"{r['p']}{r['cur']}" if r.get("p") is not None else "n/a"
             cells = [str(r.get("id", "")), p, str(r.get("cat_id") or ""), r.get("st", ""), _tsv_cell(r.get("c", "")), _tsv_cell(r.get("t", "")), _tsv_cell(r.get("u", ""))]
+            if include_desc:
+                cells.append(_tsv_cell(r.get("desc", "")))
             if multi:
                 cells.insert(0, _tsv_cell(r.get("query", "")))
             print("\t".join(cells))
@@ -1428,8 +1550,10 @@ def build_parser() -> argparse.ArgumentParser:
     so.add_argument("--exclude", default=None)
     so.add_argument("--must-match", default=None)
     so.add_argument("--skip-promoted", action="store_true")
-    so.add_argument("--include-desc", action="store_true")
-    so.add_argument("--desc-chars", type=int, default=200)
+    so.add_argument("--include-desc", action="store_true", help="Kept for backwards compatibility (descriptions are included by default).")
+    so.add_argument("--no-desc", action="store_true", help="Omit descriptions for ultra-compact output.")
+    so.add_argument("--desc-chars", type=int, default=0, help="Optional description char cap (0 = unlimited, default).")
+    so.add_argument("--stats-only", action="store_true", help="Emit only price/category statistics computed by CLI.")
     so.add_argument("--cache-db", "--db", dest="cache_db", default=None)
     so.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout seconds.")
     so.add_argument("--only-new", action="store_true")

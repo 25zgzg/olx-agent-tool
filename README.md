@@ -6,7 +6,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea043)
-![Tests](https://img.shields.io/badge/tests-286%20passed-2ea043)
+![Tests](https://img.shields.io/badge/tests-308%20passed-2ea043)
 ![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20DNS-1f6feb)
 ![Status](https://img.shields.io/badge/status-active-brightgreen)
 
@@ -30,7 +30,7 @@ machine-parseable output (TSV / JSON) that costs AI agents as few tokens as poss
 - **Token-cheap output** — TSV by default for listings, compact JSON for structured data, with token estimates.
 - **Resilient scraping** — retries with backoff on 429/5xx, bot-challenge detection, and a 403 fallback to HTML JSON-LD.
 - **Agent-safe** — blocks private/local addresses (SSRF), flags prompt-injection hints, strips scripts/styles/ads.
-- **Offline test suite** — 286 tests with mocked HTTP, DNS and sleep; the network is never touched.
+- **Offline test suite** — 308 tests with mocked HTTP, DNS and sleep; the network is never touched.
 
 ## ⚡ Quick start
 
@@ -40,6 +40,10 @@ python web_agent_tool.py fetch https://example.com --format json
 
 # OLX search: one or many queries, parallel workers, cross-query dedup
 python web_agent_tool.py search-olx "tesla p40" "rtx 3090" --max-price 20000 --format tsv
+
+# ultra-compact output (no descriptions) and price/category statistics only
+python web_agent_tool.py search-olx "tesla p40" --no-desc
+python web_agent_tool.py search-olx "tesla p40" "rtx 3090" --stats-only --format json
 
 # batch input from stdin / JSON array, with SQLite dedup cache
 printf 'p40\np100\n' | python web_agent_tool.py search-olx - --db olx.db --only-new
@@ -57,8 +61,12 @@ python olx_agent_tool.py gpu-watch --tier T1 --delay 0 --db olx_cache.db
 
 ### `search-olx` output
 
-Single query → `id  price  cat  st  city  title  url` (TSV).  
+Single query → `id  price  cat  st  city  title  url  desc` (TSV).
 Multiple queries → an extra leading `query` column; rows are deduplicated by offer id.
+
+Descriptions are included by default (full text, no truncation); pass `--no-desc` to omit the `desc` key/column, or `--desc-chars N` to cap them (`0` = unlimited, the default).
+
+`--stats-only` replaces listings with price/category statistics (`count`, `priced`, `cur`, `min`, `max`, `avg`, `median`, `mid_range`/`p25-p75`, `cats`). When no offers carry a price (`priced == 0`), only `count`, `priced`, `cur` and `cats` are present — `min`/`max`/`avg`/`median`/`mid_range` are omitted. Multi-query JSON returns `{"total": ..., "by_query": {query: stats}}`; multi-query `--format tsv --stats-only` prints only the `total` line.
 
 ## 🧩 Architecture
 
@@ -104,12 +112,12 @@ test.md                      original task notes / checklist
 ## 🧪 Tests
 
 ```bash
-python -m pytest test_web_agent_tool.py -q        # 123 passed
+python -m pytest test_web_agent_tool.py -q        # 145 passed
 python -m pytest test_olx_agent_tool.py -q        # 115 passed
 python -m pytest test_web_agent_tool_batch.py -q  # 48 passed
 ```
 
-All 286 tests run **offline** (~3 s) — HTTP, DNS and `time.sleep` are patched.
+All 308 tests run **offline** (~3 s) — HTTP, DNS and `time.sleep` are patched.
 
 > Pass test files explicitly: the repo also keeps a legacy `test_olx_agent_tool (2).py`
 > that bare `pytest` would collect.

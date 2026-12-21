@@ -675,6 +675,7 @@ def test_parse_olx_item_maps_api_fields():
         "biz": False,
         "d": "2026-12-19",
         "u": "https://www.olx.ua/d/uk/obyavlenie/x-ABC.html",
+        "desc": "",
     }
 
 
@@ -682,7 +683,8 @@ def test_parse_olx_item_cleans_description_when_requested():
     item = _olx_item(desc="<div>Clean <b>text</b><script>bad()</script></div>")
     row = wat._parse_olx_item(item, max_desc_chars=100)
     assert row["desc"] == "Clean text"
-    assert "desc" not in wat._parse_olx_item(item, max_desc_chars=0)
+    assert wat._parse_olx_item(item, max_desc_chars=0)["desc"] == "Clean text"
+    assert "desc" not in wat._parse_olx_item(item, include_desc=False)
 
 
 def test_parse_olx_item_region_fallback_and_state_key():
@@ -833,17 +835,23 @@ def _itemlist_html() -> str:
 
 def test_parse_olx_html_search_itemlist():
     rows = wat.parse_olx_html_search(_itemlist_html(), base_url="https://www.olx.ua/uk/list/q-x/")
-    assert len(rows) == 2
-    first, second = rows
+    assert len(rows) == 3
+    first, second, third = rows
     assert first["id"] == 101
     assert first["t"] == "First Offer"
     assert first["p"] == 15000
     assert first["u"] == "https://www.olx.ua/d/uk/obyavlenie/a-AAA.html"
     assert first["source"] == "html_jsonld_fallback"
+    assert first["desc"] == ""
     assert second["t"] == "Second Offer"
     assert second["u"] == "https://www.olx.ua/d/uk/obyavlenie/b-BBB.html"
     assert second["p"] == 2000
     assert isinstance(second["id"], int)
+    assert third["t"] == "No URL entry"
+    assert third["u"] == "https://www.olx.ua/uk/list/q-x/"
+    assert third["p"] is None
+    assert isinstance(third["id"], int)
+    assert len({r["id"] for r in rows}) == 3
 
 
 def test_parse_olx_html_search_itemlist_dedups_urls():
@@ -875,6 +883,7 @@ def test_parse_olx_html_search_product_node():
     assert rows[0]["p"] == 7500
     assert rows[0]["u"] == "https://www.olx.ua/d/uk/obyavlenie/solo-SOLO.html"
     assert rows[0]["source"] == "html_jsonld_fallback"
+    assert rows[0]["desc"] == ""
 
 
 def test_parse_olx_html_search_links_fallback():
@@ -1137,8 +1146,8 @@ def test_search_olx_single_query_tsv(monkeypatch, capsys):
     rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "Tesla P40"])
     assert rc == 0
     lines = out.strip().splitlines()
-    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl"
-    assert lines[1] == "101\t15000UAH\t1554\t\tKyiv\tTesla P40\thttps://www.olx.ua/d/uk/obyavlenie/item-101.html"
+    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tdesc"
+    assert lines[1] == "101\t15000UAH\t1554\t\tKyiv\tTesla P40\thttps://www.olx.ua/d/uk/obyavlenie/item-101.html\t"
     assert lines[2].startswith("102\tn/a\t")
     assert err == ""
     assert "query=Tesla+P40" in calls[0]["url"]
@@ -1172,6 +1181,10 @@ def test_search_olx_include_desc_flag(monkeypatch, capsys):
 
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--format", "json"])
     assert rc == 0
+    assert json.loads(out)[0]["desc"] == "Clean description text"
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--format", "json", "--no-desc"])
+    assert rc == 0
     assert "desc" not in json.loads(out)[0]
 
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--include-desc", "--desc-chars", "12", "--format", "json"])
@@ -1189,7 +1202,7 @@ def test_search_olx_batch_multiple_args_has_query_column_and_dedup(monkeypatch, 
     rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "alpha", "beta", "--concurrency", "2"])
     assert rc == 0
     lines = out.strip().splitlines()
-    assert lines[0] == "query\tid\tprice\tcat\tst\tcity\ttitle\turl"
+    assert lines[0] == "query\tid\tprice\tcat\tst\tcity\ttitle\turl\tdesc"
     assert lines[1].startswith("alpha\t1\t")
     assert lines[2].startswith("alpha\t2\t")
     assert lines[3].startswith("beta\t3\t")
@@ -1232,7 +1245,7 @@ def test_search_olx_duplicate_queries_are_merged(monkeypatch, capsys):
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "same", "same"])
     assert rc == 0
     assert len(calls) == 1
-    assert out.splitlines()[0] == "id\tprice\tcat\tst\tcity\ttitle\turl"
+    assert out.splitlines()[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tdesc"
 
 
 def test_search_olx_batch_error_isolation(monkeypatch, capsys):
@@ -1274,7 +1287,9 @@ def test_search_olx_403_falls_back_to_html_jsonld(monkeypatch, capsys):
     )
     assert rc == 0
     rows = json.loads(out)
-    assert [r["id"] for r in rows] == [101, rows[1]["id"]]
+    assert len(rows) == 3
+    assert rows[0]["id"] == 101
+    assert len({r["id"] for r in rows}) == 3
     assert all(r["source"] == "html_jsonld_fallback" for r in rows)
     html_url = calls[1]["url"]
     assert html_url.startswith("https://www.olx.ua/uk/list/q-Tesla-P40/")
@@ -1360,7 +1375,7 @@ def test_search_olx_cache_dedup_only_new_and_price_drop(monkeypatch, capsys, tmp
 
 
 def test_search_olx_tsv_sanitizes_tabs_and_newlines(monkeypatch, capsys):
-    item = _olx_item(1, title="Bad\tTitle\nLine", city="Kyiv\nCity")
+    item = _olx_item(1, title="Bad\tTitle\nLine", city="Kyiv\nCity", desc="<p>Desc\tTab\nLine</p>")
     fake, _ = _fake_fetch_url(_api_routes(default_items=[item]))
     monkeypatch.setattr(wat, "fetch_url", fake)
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q"])
@@ -1368,9 +1383,10 @@ def test_search_olx_tsv_sanitizes_tabs_and_newlines(monkeypatch, capsys):
     lines = out.strip().splitlines()
     assert len(lines) == 2
     cells = lines[1].split("\t")
-    assert len(cells) == 7
+    assert len(cells) == 8
     assert cells[4] == "Kyiv City"
     assert cells[5] == "Bad Title Line"
+    assert cells[7] == "Desc Tab Line"
 
 
 def test_search_olx_skips_malformed_items(monkeypatch, capsys):
@@ -1576,3 +1592,440 @@ def test_search_olx_db_alias_and_timeout_forwarded(monkeypatch, capsys, tmp_path
     assert len(json.loads(out)) == 1
     assert calls[0]["timeout"] == 2.5
     assert (tmp_path / "alias.db").exists()
+
+# ---------------------------------------------------------------------------
+# JSON-LD flattening, dedup and offers.url
+# ---------------------------------------------------------------------------
+
+def test_extract_json_ld_flattens_nested_graphs():
+    nested = {
+        "@context": "https://schema.org",
+        "@graph": [
+            {"@type": "BreadcrumbList"},
+            {
+                "@type": "WebPage",
+                "@graph": [
+                    {
+                        "@type": "ItemList",
+                        "itemListElement": [
+                            {"@type": "ListItem", "item": {"name": "Nested One", "sku": "11", "url": "https://www.olx.ua/d/uk/obyavlenie/n-1.html", "offers": {"price": 100}}},
+                            {"@type": "ListItem", "item": {"name": "Nested Two", "sku": "12", "url": "https://www.olx.ua/d/uk/obyavlenie/n-2.html", "offers": {"price": 200}}},
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(nested)}</script>'
+    objs = wat._extract_json_ld_objects(html)
+    assert any(str(o.get("@type") or "").lower() == "itemlist" for o in objs)
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert [(r["id"], r["t"]) for r in rows] == [(11, "Nested One"), (12, "Nested Two")]
+
+
+def test_extract_json_ld_flattens_top_level_list():
+    blobs = [
+        {"@type": "BreadcrumbList"},
+        {"@type": "Product", "name": "Listed", "sku": "77", "url": "https://www.olx.ua/d/uk/obyavlenie/l-1.html", "offers": {"price": 500}},
+    ]
+    html = f'<script type="application/ld+json">{json.dumps(blobs)}</script>'
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert len(rows) == 1
+    assert rows[0]["id"] == 77
+    assert rows[0]["u"] == "https://www.olx.ua/d/uk/obyavlenie/l-1.html"
+
+
+def test_parse_olx_html_search_keeps_items_with_missing_or_base_urls():
+    base = "https://www.olx.ua/uk/list/q-x/"
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "No URL One", "offers": {"price": 100}}},
+            {"@type": "ListItem", "item": {"name": "Base URL Two", "url": base, "offers": {"price": 200}}},
+            {"@type": "ListItem", "item": {"name": "Base URL Three", "url": "https://www.olx.ua/uk/list/q-x/", "offers": {"price": 300}}},
+            {"@type": "ListItem", "item": {"name": "Other Four", "url": "https://www.olx.ua/d/uk/obyavlenie/four.html", "offers": {"price": 400}}},
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    rows = wat.parse_olx_html_search(html, base_url=base)
+    assert [r["t"] for r in rows] == ["No URL One", "Base URL Two", "Base URL Three", "Other Four"]
+    assert len({r["id"] for r in rows}) == 4
+    assert all(isinstance(r["id"], int) for r in rows)
+    assert rows[0]["u"] == base
+    assert rows[1]["u"] == base
+    assert rows[2]["u"] == base
+    assert rows[3]["u"] == "https://www.olx.ua/d/uk/obyavlenie/four.html"
+    assert [r["p"] for r in rows] == [100, 200, 300, 400]
+
+
+def test_parse_olx_html_search_dedup_distinct_urls_same_title_price():
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "GPU", "url": "https://www.olx.ua/d/uk/obyavlenie/g-1.html", "offers": {"price": 5000}}},
+            {"@type": "ListItem", "item": {"name": "GPU", "url": "https://www.olx.ua/d/uk/obyavlenie/g-2.html", "offers": {"price": 5000}}},
+            {"@type": "ListItem", "item": {"name": "GPU", "url": "https://www.olx.ua/d/uk/obyavlenie/g-1.html", "offers": {"price": 5000}}},
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert [r["u"] for r in rows] == [
+        "https://www.olx.ua/d/uk/obyavlenie/g-1.html",
+        "https://www.olx.ua/d/uk/obyavlenie/g-2.html",
+    ]
+    assert len({r["id"] for r in rows}) == 2
+
+
+def test_parse_olx_html_search_include_desc_controls_desc_key():
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "With Desc", "sku": "5", "url": "https://www.olx.ua/d/uk/obyavlenie/w-5.html", "description": "<div>Hello <b>world</b></div>", "offers": {"price": 50}}},
+            {"@type": "ListItem", "item": {"name": "No Desc", "sku": "6", "url": "https://www.olx.ua/d/uk/obyavlenie/w-6.html", "offers": {"price": 60}}},
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    base = "https://www.olx.ua/uk/list/q-x/"
+
+    rows = wat.parse_olx_html_search(html, base_url=base, include_desc=False)
+    assert all("desc" not in r for r in rows)
+
+    rows = wat.parse_olx_html_search(html, base_url=base)
+    assert [r["desc"] for r in rows] == ["Hello world", ""]
+
+
+def test_parse_olx_html_search_links_fallback_include_desc_controls_key():
+    html = '<html><body><a href="/d/uk/obyavlenie/only-ONE.html">Only One</a></body></html>'
+    base = "https://www.olx.ua/uk/list/q-x/"
+    rows = wat.parse_olx_html_search(html, base_url=base, include_desc=False)
+    assert len(rows) == 1
+    assert "desc" not in rows[0]
+    rows = wat.parse_olx_html_search(html, base_url=base)
+    assert rows[0]["desc"] == ""
+
+
+def test_parse_olx_html_detail_prefers_offers_url():
+    page_url = "https://www.olx.ua/d/uk/obyavlenie/page-2.html"
+    obj = {
+        "@type": "Product",
+        "name": "Card",
+        "sku": "42",
+        "offers": {"price": "100", "priceCurrency": "UAH", "url": "/d/uk/obyavlenie/offer-1.html"},
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    row = wat.parse_olx_html_detail(html, page_url)
+    assert row["u"] == "https://www.olx.ua/d/uk/obyavlenie/offer-1.html"
+
+    obj["offers"]["url"] = "https://www.olx.ua/d/uk/obyavlenie/offer-absolute.html"
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    row = wat.parse_olx_html_detail(html, page_url)
+    assert row["u"] == "https://www.olx.ua/d/uk/obyavlenie/offer-absolute.html"
+
+
+# ---------------------------------------------------------------------------
+# Descriptions default-on
+# ---------------------------------------------------------------------------
+
+def test_parse_olx_item_desc_default_full_and_include_desc_false():
+    long_text = "word " * 60
+    item = _olx_item(desc=f"<p>{long_text}</p>")
+    row = wat._parse_olx_item(item)
+    assert row["desc"] == long_text.strip()
+    assert len(row["desc"]) > 100
+
+    short = wat._parse_olx_item(item, max_desc_chars=20)
+    assert len(short["desc"]) <= 20
+
+    assert "desc" not in wat._parse_olx_item(item, include_desc=False)
+
+
+def test_search_olx_tsv_desc_column_default_and_no_desc(monkeypatch, capsys):
+    item = _olx_item(1, title="With desc", desc="<div>Line\tone\nTwo</div>")
+    fake, _ = _fake_fetch_url(_api_routes(default_items=[item]))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q"])
+    assert rc == 0
+    lines = out.strip().splitlines()
+    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl\tdesc"
+    assert lines[1].split("\t")[7] == "Line one Two"
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--no-desc"])
+    assert rc == 0
+    lines = out.strip().splitlines()
+    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl"
+    assert len(lines[1].split("\t")) == 7
+
+
+def test_search_olx_json_desc_chars_truncation(monkeypatch, capsys):
+    long_text = "lorem ipsum " * 30
+    item = _olx_item(1, title="Long", desc=f"<p>{long_text}</p>")
+    fake, _ = _fake_fetch_url(_api_routes(default_items=[item]))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--format", "json"])
+    assert rc == 0
+    desc = json.loads(out)[0]["desc"]
+    assert desc == long_text.strip()
+    assert len(desc) > 100
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--format", "json", "--desc-chars", "10"])
+    assert rc == 0
+    desc = json.loads(out)[0]["desc"]
+    assert len(desc) <= 10
+    assert desc.startswith("lorem")
+
+
+# ---------------------------------------------------------------------------
+# Price statistics
+# ---------------------------------------------------------------------------
+
+def test_compute_price_stats_empty_and_unpriced():
+    assert wat.compute_price_stats([]) == {"count": 0, "priced": 0, "cur": "UAH", "cats": {}}
+    offers = [
+        {"p": None, "cur": "UAH", "cat_id": 10},
+        {"p": None, "cur": "UAH", "cat_id": 10},
+        {"p": None, "cur": "UAH", "cat_id": 20},
+    ]
+    stats = wat.compute_price_stats(offers)
+    assert stats == {"count": 3, "priced": 0, "cur": "UAH", "cats": {10: 2, 20: 1}}
+    assert "min" not in stats and "mid_range" not in stats
+
+
+def test_compute_price_stats_currency_filter():
+    offers = [
+        {"p": 100, "cur": "UAH", "cat_id": 1},
+        {"p": 200, "cur": "USD", "cat_id": 1},
+        {"p": 300, "cat_id": 2},
+        {"p": 400, "cur": "UAH", "cat_id": 1},
+    ]
+    stats = wat.compute_price_stats(offers, currency="UAH")
+    assert stats == {
+        "count": 4,
+        "priced": 3,
+        "cur": "UAH",
+        "min": 100,
+        "max": 400,
+        "avg": 267,
+        "median": 300,
+        "mid_range": [100, 400],
+        "cats": {1: 3, 2: 1},
+    }
+    usd = wat.compute_price_stats(offers, currency="USD")
+    assert usd["priced"] == 2
+    assert usd["min"] == 200 and usd["max"] == 300
+    assert usd["avg"] == 250 and usd["median"] == 250
+    assert usd["mid_range"] == [200, 300]
+
+
+def test_compute_price_stats_quartiles_and_cats_top5():
+    offers = [{"p": p, "cur": "UAH", "cat_id": 1} for p in range(1, 9)]
+    offers += [{"p": None, "cat_id": cid} for cid in (2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6)]
+    stats = wat.compute_price_stats(offers)
+    assert stats["priced"] == 8
+    assert stats["min"] == 1 and stats["max"] == 8
+    assert stats["avg"] == 4
+    assert stats["median"] == 4
+    assert stats["mid_range"] == [2, 7]
+    assert stats["cats"] == {1: 8, 2: 5, 3: 4, 4: 3, 5: 2}
+    assert 6 not in stats["cats"]
+
+
+def test_stats_only_json_single_query(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="A", price=1000, cat=10),
+        _olx_item(2, title="B", price=3000, cat=10),
+        _olx_item(3, title="C", price=None, cat=20),
+    ]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--stats-only", "--format", "json"])
+    assert rc == 0
+    assert json.loads(out) == {
+        "count": 3,
+        "priced": 2,
+        "cur": "UAH",
+        "min": 1000,
+        "max": 3000,
+        "avg": 2000,
+        "median": 2000,
+        "mid_range": [1000, 3000],
+        "cats": {"10": 2, "20": 1},
+    }
+
+
+def test_stats_only_json_multi_query(monkeypatch, capsys):
+    q1 = [_olx_item(1, title="A", price=1000, cat=10)]
+    q2 = [_olx_item(2, title="B", price=2000, cat=20), _olx_item(3, title="C", price=4000, cat=20)]
+    fake, _ = _fake_fetch_url(_api_routes(items_by_query={"query=alpha": q1, "query=beta": q2}))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "alpha", "beta", "--stats-only", "--format", "json", "--concurrency", "2"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert set(payload.keys()) == {"total", "by_query"}
+    assert payload["total"]["count"] == 3
+    assert payload["total"]["priced"] == 3
+    assert payload["total"]["min"] == 1000 and payload["total"]["max"] == 4000
+    assert payload["by_query"]["alpha"]["count"] == 1
+    assert payload["by_query"]["alpha"]["median"] == 1000
+    assert payload["by_query"]["beta"]["count"] == 2
+    assert payload["by_query"]["beta"]["median"] == 3000
+    assert payload["by_query"]["beta"]["avg"] == 3000
+
+
+def test_stats_only_tsv_line_and_unpriced_n_a(monkeypatch, capsys):
+    items = [_olx_item(1, title="A", price=500, cat=1554)]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--stats-only", "--format", "tsv"])
+    assert rc == 0
+    assert out.strip() == "count=1 priced=1 cur=UAH min=500 max=500 avg=500 median=500 p25-p75=500-500 cats={1554: 1}"
+
+    unpriced = [_olx_item(1, title="A", price=None, cat=None), _olx_item(2, title="B", price=None, cat=None)]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=unpriced))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--stats-only", "--format", "tsv"])
+    assert rc == 0
+    assert out.strip() == "count=2 priced=0 cur=UAH min=n/a max=n/a avg=n/a median=n/a p25-p75=n/a cats={}"
+
+
+def test_stats_only_403_fallback_json_pretty(monkeypatch, capsys):
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "A", "sku": "1", "url": "https://www.olx.ua/d/uk/obyavlenie/a-1.html", "offers": {"price": "1200", "priceCurrency": "UAH"}}},
+            {"@type": "ListItem", "item": {"name": "B", "sku": "2", "url": "https://www.olx.ua/d/uk/obyavlenie/b-2.html", "offers": {"price": "1800", "priceCurrency": "UAH"}}},
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    fake, _ = _fake_fetch_url([
+        (wat.OLX_API_BASE, wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)),
+        (wat.OLX_HTML_SEARCH_BASE, _fetch_resp(html, "text/html", url="https://www.olx.ua/uk/list/q-x/")),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "x", "--stats-only", "--format", "json-pretty"])
+    assert rc == 0
+    assert "\n  " in out
+    payload = json.loads(out)
+    assert payload["count"] == 2
+    assert payload["priced"] == 2
+    assert payload["min"] == 1200
+    assert payload["max"] == 1800
+    assert payload["median"] == 1500
+
+
+def test_stats_only_partial_error_isolation(monkeypatch, capsys):
+    def api_handler(url, kwargs):
+        if "query=failme" in url:
+            raise wat.ToolError("HTTP_500", "boom", wat.EXIT_ERROR, status=500)
+        return _fetch_resp(json.dumps({"data": [_olx_item(1, price=700)]}), "application/json", url=url)
+
+    fake, _ = _fake_fetch_url([(wat.OLX_API_BASE, api_handler)])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "ok", "failme", "--stats-only", "--format", "json", "--concurrency", "2"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["total"]["count"] == 1
+    assert payload["by_query"]["failme"]["count"] == 0
+    assert json.loads(err)["errors"][0]["query"] == "failme"
+
+    fake, _ = _fake_fetch_url([(wat.OLX_API_BASE, wat.ToolError("HTTP_500", "boom", wat.EXIT_ERROR, status=500))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--stats-only", "--format", "json"])
+    assert rc == 1
+    assert json.loads(out)["count"] == 0
+    assert json.loads(err)["errors"][0]["error_code"] == "HTTP_500"
+def test_parse_olx_html_search_itemlist_uses_offers_url_when_item_url_missing():
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {
+                "@type": "ListItem",
+                "item": {
+                    "name": "Offers URL Only",
+                    "offers": {"price": "123", "priceCurrency": "UAH", "url": "/d/uk/obyavlenie/offers-url-1.html"},
+                },
+            }
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert len(rows) == 1
+    assert rows[0]["u"] == "https://www.olx.ua/d/uk/obyavlenie/offers-url-1.html"
+    assert rows[0]["p"] == 123
+
+
+def test_parse_olx_html_search_dedups_same_url_across_itemlist_and_product():
+    url = "https://www.olx.ua/d/uk/obyavlenie/same-url-777.html"
+    itemlist = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "No Sku", "url": url, "offers": {"price": 100}}}
+        ],
+    }
+    product = {
+        "@type": "Product",
+        "name": "With Sku",
+        "sku": "900",
+        "offers": {"price": "100", "priceCurrency": "UAH", "url": url},
+    }
+    scripts = lambda *objs: "".join(f'<script type="application/ld+json">{json.dumps(o)}</script>' for o in objs)
+    base = "https://www.olx.ua/uk/list/q-x/"
+
+    rows = wat.parse_olx_html_search(scripts(itemlist, product), base_url=base)
+    assert len(rows) == 1
+    assert rows[0]["t"] == "No Sku"
+    assert rows[0]["u"] == url
+    assert rows[0]["id"] != 900
+
+    rows = wat.parse_olx_html_search(scripts(product, itemlist), base_url=base)
+    assert len(rows) == 1
+    assert rows[0]["t"] == "With Sku"
+    assert rows[0]["id"] == 900
+    assert rows[0]["u"] == url
+
+
+def test_search_olx_no_desc_with_filters_matches_description(monkeypatch, capsys):
+    desc = "lorem ipsum secret-keyword inside description"
+    item = _olx_item(1, title="Plain laptop", desc=f"<div>{desc}</div>")
+    fake, _ = _fake_fetch_url(_api_routes(default_items=[item]))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys,
+        ["search-olx", "q", "--no-desc", "--must-match", "secret-keyword", "--desc-chars", "5", "--format", "json"],
+    )
+    assert rc == 0
+    rows = json.loads(out)
+    assert [r["id"] for r in rows] == [1]
+    assert "desc" not in rows[0]
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--no-desc", "--must-match", "secret-keyword"])
+    assert rc == 0
+    lines = out.strip().splitlines()
+    assert lines[0] == "id\tprice\tcat\tst\tcity\ttitle\turl"
+    assert len(lines) == 2
+    assert len(lines[1].split("\t")) == 7
+
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys,
+        ["search-olx", "q", "--no-desc", "--exclude", "secret-keyword", "--format", "json"],
+    )
+    assert rc == 0
+    assert json.loads(out) == []
+
+
+def test_stats_only_multi_query_tsv_prints_single_total_line(monkeypatch, capsys):
+    q1 = [_olx_item(1, title="A", price=1000, cat=10)]
+    q2 = [_olx_item(2, title="B", price=3000, cat=20)]
+    fake, _ = _fake_fetch_url(_api_routes(items_by_query={"query=alpha": q1, "query=beta": q2}))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys,
+        ["search-olx", "alpha", "beta", "--stats-only", "--format", "tsv", "--concurrency", "2"],
+    )
+    assert rc == 0
+    lines = out.strip().splitlines()
+    assert len(lines) == 1
+    assert lines[0] == "count=2 priced=2 cur=UAH min=1000 max=3000 avg=2000 median=2000 p25-p75=1000-3000 cats={10: 1, 20: 1}"
+    assert "by_query" not in out
