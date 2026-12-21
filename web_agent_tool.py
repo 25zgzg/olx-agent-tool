@@ -547,14 +547,40 @@ class _CleanHTMLParser(HTMLParser):
         }
 
 
-def parse_html(raw_html: str, base_url: str, max_chars: int = 0) -> dict[str, Any]:
+def _apply_list_limits(
+    doc: dict[str, Any],
+    links_limit: int = 0,
+    images_limit: int = 0,
+    drop_jsonld: bool = False,
+) -> dict[str, Any]:
+    """Trim HTML `links`/`images` lists (limits > 0) and empty `json_ld`; non-HTML docs are returned as-is."""
+    if doc.get("type") != "html":
+        return doc
+    out = dict(doc)
+    if links_limit > 0 and isinstance(out.get("links"), list) and len(out["links"]) > links_limit:
+        out["links"] = out["links"][:links_limit]
+    if images_limit > 0 and isinstance(out.get("images"), list) and len(out["images"]) > images_limit:
+        out["images"] = out["images"][:images_limit]
+    if drop_jsonld:
+        out["json_ld"] = []
+    return out
+
+
+def parse_html(
+    raw_html: str,
+    base_url: str,
+    max_chars: int = 0,
+    links_limit: int = 0,
+    images_limit: int = 0,
+    drop_jsonld: bool = False,
+) -> dict[str, Any]:
     parser = _CleanHTMLParser(base_url=base_url)
     parser.feed(raw_html)
     parser.close()
     doc = parser.finalize()
     if max_chars > 0 and len(doc["text"]) > max_chars:
         doc["text"] = doc["text"][: max_chars - 1].rstrip() + "…"
-    return doc
+    return _apply_list_limits(doc, links_limit=links_limit, images_limit=images_limit, drop_jsonld=drop_jsonld)
 
 
 def parse_json_doc(raw_text: str, fields: list[str] | None = None) -> dict[str, Any]:
@@ -1309,12 +1335,24 @@ def process_one_url(
     cache_db: CacheDB | None,
     ttl: int,
     allow_private: bool,
+    links_limit: int = 0,
+    images_limit: int = 0,
+    drop_jsonld: bool = False,
 ) -> dict[str, Any]:
     cache_key = hashlib.sha256(f"{method}:{url}:{body_bytes or b''}".encode("utf-8")).hexdigest()
     if cache_db and ttl > 0:
         cached = cache_db.get_cache(cache_key)
         if cached is not None:
             cached["cached"] = True
+            data = cached.get("data")
+            if isinstance(data, dict):
+                trimmed = _apply_list_limits(data, links_limit=links_limit, images_limit=images_limit, drop_jsonld=drop_jsonld)
+                cached["data"] = trimmed
+                metrics = cached.get("metrics")
+                if isinstance(metrics, dict):
+                    out_serialized = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+                    metrics["out_bytes"] = len(out_serialized.encode("utf-8"))
+                    metrics["out_est_tokens"] = est_tokens(out_serialized)
             return cached
 
     t0 = time.perf_counter()
@@ -1336,7 +1374,14 @@ def process_one_url(
     elif ctype in ("application/xml", "text/xml") or text.lstrip().startswith("<?xml"):
         doc = parse_xml_doc(text)
     else:
-        doc = parse_html(text, base_url=resp.final_url, max_chars=max_chars)
+        doc = parse_html(
+            text,
+            base_url=resp.final_url,
+            max_chars=max_chars,
+            links_limit=links_limit,
+            images_limit=images_limit,
+            drop_jsonld=drop_jsonld,
+        )
         if fields:
             doc = project_fields(doc, fields)
 
@@ -1402,6 +1447,9 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                 cache_db=cache_db,
                 ttl=args.ttl,
                 allow_private=args.allow_private,
+                links_limit=args.links_limit,
+                images_limit=args.images_limit,
+                drop_jsonld=args.drop_jsonld,
             )
 
         if max_workers == 1:
@@ -1720,6 +1768,17 @@ class _JsonArgumentParser(argparse.ArgumentParser):
         raise SystemExit(EXIT_BLOCKED_INPUT)
 
 
+def _non_negative_int(value: str) -> int:
+    """argparse type: integer >= 0 (0 usually means 'unlimited' / 'none'); negatives are a usage error."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {n}")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _JsonArgumentParser(prog="web_agent_tool", description="Autonomous token-efficient web parser CLI for AI agents.")
     sub = p.add_subparsers(dest="cmd", required=True, parser_class=_JsonArgumentParser)
@@ -1734,6 +1793,9 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--concurrency", type=int, default=1)
     f.add_argument("--max-bytes", type=int, default=5 * 1024 * 1024)
     f.add_argument("--max-chars", type=int, default=4000)
+    f.add_argument("--links-limit", type=_non_negative_int, default=30, help="Max links to keep in HTML output (default: 30; 0 = unlimited).")
+    f.add_argument("--images-limit", type=_non_negative_int, default=10, help="Max images to keep in HTML output (default: 10; 0 = unlimited).")
+    f.add_argument("--drop-jsonld", action="store_true", help="Drop HTML json_ld entries (key stays as an empty list).")
     f.add_argument("--fields", default=None, help="Comma-separated field projection.")
     f.add_argument("--cache-db", default=None)
     f.add_argument("--ttl", type=int, default=0, help="Cache TTL seconds (0 disables cache).")

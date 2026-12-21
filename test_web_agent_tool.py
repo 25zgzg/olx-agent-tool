@@ -2437,3 +2437,157 @@ def test_detail_olx_uppercase_https_scheme_is_url(monkeypatch, capsys):
     assert row["u"] == "https://www.olx.ua/uk/obyavlenie/card-IDTZDaN.html"
     assert row["code"] == "IDTZDaN"
     assert [c["url"] for c in calls] == [url]
+
+
+# ---------------------------------------------------------------------------
+# fetch: links/images/json_ld limits (L11, 18.9)
+# ---------------------------------------------------------------------------
+
+def _big_html_page() -> str:
+    links = "".join(f'<a href="https://example.com/l{i}">L{i}</a>' for i in range(40))
+    imgs = "".join(f'<img src="https://example.com/i{i}.png" alt="I{i}">' for i in range(15))
+    ld = '<script type="application/ld+json">{"@type": "Product", "name": "Json Item"}</script>'
+    return f"<html><head>{ld}</head><body><main><p>Big page</p>{links}{imgs}</main></body></html>"
+
+
+def _run_fetch(monkeypatch, capsys, page_html, *extra):
+    fake, calls = _fake_fetch_url([("https://example.com/page", _fetch_resp(page_html, "text/html", url="https://example.com/page"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["fetch", "https://example.com/page", *extra])
+    return rc, out, err, calls
+
+
+def test_fetch_default_limits_trim_links_and_images(monkeypatch, capsys):
+    rc, out, err, _ = _run_fetch(monkeypatch, capsys, _big_html_page())
+    assert rc == 0 and err == ""
+    data = json.loads(out)["data"]
+    assert len(data["links"]) == 30
+    assert len(data["images"]) == 10
+    assert len(data["json_ld"]) == 1
+
+
+def test_fetch_links_limit_five(monkeypatch, capsys):
+    rc, out, _, _ = _run_fetch(monkeypatch, capsys, _big_html_page(), "--links-limit", "5")
+    assert rc == 0
+    data = json.loads(out)["data"]
+    assert [ln["url"] for ln in data["links"]] == [f"https://example.com/l{i}" for i in range(5)]
+    assert len(data["images"]) == 10
+
+
+def test_fetch_limits_zero_means_unlimited(monkeypatch, capsys):
+    rc, out, _, _ = _run_fetch(monkeypatch, capsys, _big_html_page(), "--links-limit", "0", "--images-limit", "0")
+    assert rc == 0
+    data = json.loads(out)["data"]
+    assert len(data["links"]) == 40
+    assert len(data["images"]) == 15
+
+
+def test_fetch_images_limit_custom(monkeypatch, capsys):
+    rc, out, _, _ = _run_fetch(monkeypatch, capsys, _big_html_page(), "--images-limit", "3")
+    assert rc == 0
+    data = json.loads(out)["data"]
+    assert len(data["images"]) == 3
+    assert len(data["links"]) == 30
+
+
+@pytest.mark.parametrize("flag", ["--links-limit", "--images-limit"])
+def test_fetch_negative_list_limit_is_json_error(monkeypatch, capsys, flag):
+    rc, out, err, calls = _run_fetch(monkeypatch, capsys, _big_html_page(), flag, "-1")
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    payload = json.loads(err)
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert flag in payload["message"]
+    assert calls == []
+
+
+def test_fetch_drop_jsonld(monkeypatch, capsys):
+    rc, out, _, _ = _run_fetch(monkeypatch, capsys, _big_html_page(), "--drop-jsonld")
+    assert rc == 0
+    data = json.loads(out)["data"]
+    assert data["json_ld"] == []
+    assert "json_ld" in data
+    assert len(data["links"]) == 30
+
+
+def test_fetch_metrics_reflect_trimmed_doc(monkeypatch, capsys):
+    rc, out, _, _ = _run_fetch(monkeypatch, capsys, _big_html_page(), "--links-limit", "1", "--images-limit", "1", "--drop-jsonld")
+    assert rc == 0
+    payload = json.loads(out)
+    expected = json.dumps(payload["data"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert payload["metrics"]["out_bytes"] == len(expected)
+    assert payload["metrics"]["out_est_tokens"] == wat.est_tokens(expected.decode("utf-8"))
+
+    rc, out_default, _, _ = _run_fetch(monkeypatch, capsys, _big_html_page())
+    assert rc == 0
+    assert payload["metrics"]["out_bytes"] < json.loads(out_default)["metrics"]["out_bytes"]
+
+
+def test_fetch_limits_do_not_touch_json_docs(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url([("https://example.com/api", _fetch_resp('{"a": 1, "b": 2}', "application/json", url="https://example.com/api"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys,
+        ["fetch", "https://example.com/api", "--links-limit", "1", "--images-limit", "1", "--drop-jsonld"],
+    )
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["data"] == {"type": "json", "data": {"a": 1, "b": 2}}
+
+
+def test_fetch_cached_result_is_trimmed_by_limits(monkeypatch, capsys, tmp_path):
+    db_path = str(tmp_path / "fetch.db")
+    fake, calls = _fake_fetch_url([("https://example.com/page", _fetch_resp(_big_html_page(), "text/html", url="https://example.com/page"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+
+    base = ["fetch", "https://example.com/page", "--cache-db", db_path, "--ttl", "60"]
+    rc, out, _ = _run_cli(monkeypatch, capsys, base)
+    assert rc == 0
+    first = json.loads(out)
+    assert first["cached"] is False
+    assert len(first["data"]["links"]) == 30 and len(first["data"]["images"]) == 10
+    assert len(calls) == 1
+
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys,
+        base + ["--links-limit", "5", "--images-limit", "2", "--drop-jsonld"],
+    )
+    assert rc == 0
+    second = json.loads(out)
+    assert second["cached"] is True
+    assert len(second["data"]["links"]) == 5
+    assert len(second["data"]["images"]) == 2
+    assert second["data"]["json_ld"] == []
+    assert len(calls) == 1
+
+    # the cached full doc is not corrupted by the stricter call
+    rc, out, _ = _run_cli(monkeypatch, capsys, base)
+    assert rc == 0
+    third = json.loads(out)
+    assert third["cached"] is True
+    assert len(third["data"]["links"]) == 30
+    assert len(third["data"]["images"]) == 10
+    assert len(third["data"]["json_ld"]) == 1
+    assert len(calls) == 1
+
+
+def test_parse_html_direct_defaults_unchanged_and_limits_apply():
+    doc = wat.parse_html(_big_html_page(), base_url="https://example.com/")
+    assert len(doc["links"]) == 40
+    assert len(doc["images"]) == 15
+    assert len(doc["json_ld"]) == 1
+
+    trimmed = wat.parse_html(
+        _big_html_page(),
+        base_url="https://example.com/",
+        links_limit=5,
+        images_limit=2,
+        drop_jsonld=True,
+    )
+    assert len(trimmed["links"]) == 5
+    assert len(trimmed["images"]) == 2
+    assert trimmed["json_ld"] == []
+    assert trimmed["text"].startswith("Big page")
+    assert trimmed["text"] == doc["text"]
+    # original doc holder is not mutated by trimming
+    assert len(doc["links"]) == 40

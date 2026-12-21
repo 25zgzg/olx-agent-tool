@@ -70,6 +70,10 @@ Descriptions are included by default (full text, no truncation); pass `--no-desc
 
 `--stats-only` replaces listings with price/category statistics (`count`, `priced`, `cur`, `min`, `max`, `avg`, `median`, `mid_range`/`p25-p75`, `cats`). When no offers carry a price (`priced == 0`), only `count`, `priced`, `cur` and `cats` are present — `min`/`max`/`avg`/`median`/`mid_range` are omitted. Multi-query JSON returns `{"total": ..., "by_query": {query: stats}}`; multi-query `--format tsv --stats-only` prints only the `total` line.
 
+### `fetch` list limits
+
+HTML output keeps at most `--links-limit` links (default `30`) and `--images-limit` images (default `10`); `0` = unlimited. Negative values are a usage error (JSON `INVALID_INPUT`, exit 2). `--drop-jsonld` empties `json_ld` (the key stays as `[]`). The same limits apply to cached responses, and `metrics.out_bytes`/`out_est_tokens` reflect the trimmed doc; JSON/XML docs are untouched. Example: `python web_agent_tool.py fetch https://example.com --links-limit 10 --images-limit 0 --drop-jsonld`.
+
 ## 🧩 Architecture
 
 ```
