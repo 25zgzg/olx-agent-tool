@@ -88,7 +88,7 @@ live-дефектів (`code`/`search_url`, чистка tracking-params, заг
   Завжди з явними файлами, бо pytest без аргументів підхоплює `test_olx_agent_tool (2).py`.
 
 ## Знімок репо
-- Гілка: `dev` → `2d6a6f5` (`feature/olx-live-fixes`, ff-мерж, запушено в `origin/dev`). Локальні гілки `feature/olx-parser-core-fixes`, `feature/web-agent-tool`,
+- Гілка: `dev` → `1982cac` (`feature/olx-live-fixes` ff-мерж: `2d6a6f5` код + `1982cac` STATUS; запушено в `origin/dev`). Локальні гілки `feature/olx-parser-core-fixes`, `feature/web-agent-tool`,
   `feature/olx-jsonld-stats-desc`, `chore/repo-presentation`, `feature/pasted-olx-compatibility`, `feature/olx-live-fixes` — на місці, не видалені
 - Коміти: `0825fa9` (бутстрап) → `da02f5c` → `28d81bb` → `5e1224f` → `b169802` → `c3e32e2` → `751aaec` → `e047736` → `0f80f20` → `a0b36f0` → `4882652` → `bb10abe` → `dd2fe1a` → `ef91024` → `2d6a6f5`
 - Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний, `dev` запушено, HEAD `2d6a6f5`)
