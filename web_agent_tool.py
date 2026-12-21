@@ -1323,6 +1323,35 @@ def _tsv_cell(v: Any) -> str:
     return str(v if v is not None else "").replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
 
 
+def _apply_fetch_output_limits(
+    result: dict[str, Any],
+    links_limit: int = 0,
+    images_limit: int = 0,
+    drop_jsonld: bool = False,
+    fields: list[str] | None = None,
+) -> dict[str, Any]:
+    """Copy a fetch result, trim its HTML `data` (list limits / drop-jsonld), re-project `fields`, recompute out metrics.
+
+    The input result (e.g. a freshly built result or a cached doc) is never mutated.
+    """
+    data = result.get("data")
+    if not isinstance(data, dict):
+        return dict(result)
+    trimmed = _apply_list_limits(data, links_limit=links_limit, images_limit=images_limit, drop_jsonld=drop_jsonld)
+    if fields:
+        trimmed = project_fields(trimmed, fields)
+    out = dict(result)
+    out["data"] = trimmed
+    metrics = result.get("metrics")
+    if isinstance(metrics, dict):
+        out_metrics = dict(metrics)
+        out_serialized = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+        out_metrics["out_bytes"] = len(out_serialized.encode("utf-8"))
+        out_metrics["out_est_tokens"] = est_tokens(out_serialized)
+        out["metrics"] = out_metrics
+    return out
+
+
 def process_one_url(
     url: str,
     method: str,
@@ -1343,17 +1372,13 @@ def process_one_url(
     if cache_db and ttl > 0:
         cached = cache_db.get_cache(cache_key)
         if cached is not None:
-            cached["cached"] = True
-            data = cached.get("data")
-            if isinstance(data, dict):
-                trimmed = _apply_list_limits(data, links_limit=links_limit, images_limit=images_limit, drop_jsonld=drop_jsonld)
-                cached["data"] = trimmed
-                metrics = cached.get("metrics")
-                if isinstance(metrics, dict):
-                    out_serialized = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
-                    metrics["out_bytes"] = len(out_serialized.encode("utf-8"))
-                    metrics["out_est_tokens"] = est_tokens(out_serialized)
-            return cached
+            return _apply_fetch_output_limits(
+                {**cached, "cached": True},
+                links_limit=links_limit,
+                images_limit=images_limit,
+                drop_jsonld=drop_jsonld,
+                fields=fields,
+            )
 
     t0 = time.perf_counter()
     resp = fetch_url(
@@ -1374,14 +1399,9 @@ def process_one_url(
     elif ctype in ("application/xml", "text/xml") or text.lstrip().startswith("<?xml"):
         doc = parse_xml_doc(text)
     else:
-        doc = parse_html(
-            text,
-            base_url=resp.final_url,
-            max_chars=max_chars,
-            links_limit=links_limit,
-            images_limit=images_limit,
-            drop_jsonld=drop_jsonld,
-        )
+        # Parse the UNTRIMMED doc: list limits are an output concern, and the cache must keep the full doc
+        # so later calls with other limits / without --drop-jsonld are not silently truncated.
+        doc = parse_html(text, base_url=resp.final_url, max_chars=max_chars)
         if fields:
             doc = project_fields(doc, fields)
 
@@ -1409,7 +1429,12 @@ def process_one_url(
         result["warnings"] = [f"possible_prompt_injection: {w}" for w in warnings]
     if cache_db and ttl > 0:
         cache_db.set_cache(cache_key, resp.final_url, result, ttl=ttl)
-    return result
+    return _apply_fetch_output_limits(
+        result,
+        links_limit=links_limit,
+        images_limit=images_limit,
+        drop_jsonld=drop_jsonld,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1726,14 +1751,18 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
             if summary_mode:
                 top_rows: list[dict[str, Any]] = []
                 if summary_top > 0:
-                    priced = [r for r in rows if r.get("p") is not None]
+                    priced = [
+                        r
+                        for r in rows
+                        if r.get("p") is not None and (r.get("cur") or args.currency) == args.currency
+                    ]
                     priced.sort(key=lambda r: r["p"])  # stable: ties keep original order
                     top_rows = [
                         {
                             "id": r.get("id"),
                             "t": r.get("t", ""),
                             "p": r.get("p"),
-                            "cur": r.get("cur", "UAH"),
+                            "cur": r.get("cur") or args.currency,
                             "c": r.get("c", ""),
                             "u": r.get("u", ""),
                             "code": r.get("code", ""),
@@ -1754,7 +1783,10 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
             mr = f"{s['mid_range'][0]}-{s['mid_range'][1]}" if "mid_range" in s else "n/a"
             line = f"count={s['count']} priced={s['priced']} cur={s['cur']} min={s.get('min','n/a')} max={s.get('max','n/a')} avg={s.get('avg','n/a')} median={s.get('median','n/a')} p25-p75={mr} cats={s['cats']}"
             if summary_mode:
-                top_str = ";".join(f"{r['id']}:{r['p']}:{_tsv_cell(r['t'])}" for r in s["top"])
+                # ':' / ';' inside titles would break the id:price:title;... structure -> spaces
+                top_str = ";".join(
+                    f"{r['id']}:{r['p']}:{_tsv_cell(r['t']).replace(':', ' ').replace(';', ' ')}" for r in s["top"]
+                )
                 line += f" top={top_str}"
             print(line)
         elif args.format == "json-pretty":
@@ -1820,14 +1852,11 @@ class _JsonArgumentParser(argparse.ArgumentParser):
 
 
 def _non_negative_int(value: str) -> int:
-    """argparse type: integer >= 0 (0 usually means 'unlimited' / 'none'); negatives are a usage error."""
-    try:
-        n = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
-    if n < 0:
-        raise argparse.ArgumentTypeError(f"must be >= 0, got {n}")
-    return n
+    """argparse type: ASCII digits only, >= 0 (0 usually means 'unlimited' / 'none')."""
+    s = value.strip()
+    if not (s.isascii() and s.isdigit()):
+        raise argparse.ArgumentTypeError(f"invalid non-negative int value: {value!r}")
+    return int(s)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1880,7 +1909,7 @@ def build_parser() -> argparse.ArgumentParser:
     so.add_argument("--desc-chars", type=int, default=0, help="Optional description char cap (0 = unlimited, default).")
     so.add_argument("--stats-only", action="store_true", help="Emit only price/category statistics computed by CLI.")
     so.add_argument("--summary", action="store_true", help="Emit price/category statistics plus the N cheapest priced offers (top-N); wins over --stats-only.")
-    so.add_argument("--summary-top", type=_non_negative_int, default=5, help="Rows in the --summary top list (default: 5; 0 = none).")
+    so.add_argument("--summary-top", type=_non_negative_int, default=5, help="Rows in the --summary top list (default: 5; 0 = none; only with --summary).")
     so.add_argument("--cache-db", "--db", dest="cache_db", default=None)
     so.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout seconds.")
     so.add_argument("--only-new", action="store_true")

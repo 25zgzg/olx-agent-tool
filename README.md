@@ -70,7 +70,7 @@ Descriptions are included by default (full text, no truncation); pass `--no-desc
 
 `--stats-only` replaces listings with price/category statistics (`count`, `priced`, `cur`, `min`, `max`, `avg`, `median`, `mid_range`/`p25-p75`, `cats`). When no offers carry a price (`priced == 0`), only `count`, `priced`, `cur` and `cats` are present — `min`/`max`/`avg`/`median`/`mid_range` are omitted. Multi-query JSON returns `{"total": ..., "by_query": {query: stats}}`; multi-query `--format tsv --stats-only` prints only the `total` line.
 
-`--summary` prints the same statistics plus `top`: up to `--summary-top` (default `5`; `0` = none; negative = usage error) cheapest priced offers sorted by price, each `{"id", "t", "p", "cur", "c", "u", "code"}`. It wins over `--stats-only` when both are passed and respects the same filters/dedup pipeline. Batch JSON returns `{"total": ..., "by_query": {query: summary}}`; TSV stays one line and appends ` top=<id>:<price>:<title>;<id>:<price>:<title>` (empty after `top=` when there are no priced offers).
+`--summary` prints the same statistics plus `top`: up to `--summary-top` (default `5`; `0` = none; negative = usage error; only with `--summary`) cheapest priced offers in the selected `--currency` sorted by price, each `{"id", "t", "p", "cur", "c", "u", "code"}`. It wins over `--stats-only` when both are passed and respects the same filters/dedup pipeline. Batch JSON returns `{"total": ..., "by_query": {query: summary}}`; TSV stays one line and appends ` top=<id>:<price>:<title>;<id>:<price>:<title>` (empty after `top=` when there are no priced offers; `:` and `;` inside titles are replaced with spaces so the `;`-joined entries stay parseable).
 
 ### `fetch` output and limits
 

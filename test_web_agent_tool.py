@@ -2768,8 +2768,14 @@ def test_summary_json_pretty(monkeypatch, capsys):
 # ---------------------------------------------------------------------------
 
 def test_fetch_multi_url_tsv_input_order(monkeypatch, capsys):
+    # The first URL finishes LAST (0.1 s delay) so completion order != input order;
+    # the TSV table must still be printed in input order.
+    def slow_first(url, kwargs):
+        time.sleep(0.1)
+        return _fetch_resp("<main><p>one</p></main>", url="https://example.com/1")
+
     fake, calls = _fake_fetch_url([
-        ("https://example.com/1", _fetch_resp("<main><p>one</p></main>", url="https://example.com/1")),
+        ("https://example.com/1", slow_first),
         ("https://example.com/2", _fetch_resp("<main><p>two\twords</p></main>", url="https://example.com/2")),
     ])
     monkeypatch.setattr(wat, "fetch_url", fake)
@@ -2881,3 +2887,141 @@ def test_fetch_dash_among_multiple_args_is_literal_url(monkeypatch, capsys):
     lines = out.splitlines()
     assert lines[1] == "https://example.com/1\t200\t\tone"
     assert lines[2] == "-\tHTTP_404\t\t"
+
+
+# ---------------------------------------------------------------------------
+# Day 2 review fixes: untrimmed cache storage, currency-filtered summary top,
+# TSV top= escaping, strict ASCII ints
+# ---------------------------------------------------------------------------
+
+def test_fetch_strict_limits_do_not_poison_cache(monkeypatch, capsys, tmp_path):
+    db_path = str(tmp_path / "fetch_strict.db")
+    fake, calls = _fake_fetch_url([("https://example.com/page", _fetch_resp(_big_html_page(), "text/html", url="https://example.com/page"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    base = ["fetch", "https://example.com/page", "--cache-db", db_path, "--ttl", "60", "--format", "json"]
+
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys,
+        base + ["--links-limit", "5", "--images-limit", "2", "--drop-jsonld"],
+    )
+    assert rc == 0
+    first = json.loads(out)
+    assert first["cached"] is False
+    assert len(first["data"]["links"]) == 5
+    assert len(first["data"]["images"]) == 2
+    assert first["data"]["json_ld"] == []
+    assert len(calls) == 1
+
+    # cache stored the UNTRIMMED doc: unlimited limits + full json_ld on the cache hit
+    rc, out, _ = _run_cli(monkeypatch, capsys, base + ["--links-limit", "0", "--images-limit", "0"])
+    assert rc == 0
+    second = json.loads(out)
+    assert second["cached"] is True
+    assert len(second["data"]["links"]) == 40
+    assert len(second["data"]["images"]) == 15
+    assert len(second["data"]["json_ld"]) == 1
+    assert len(calls) == 1
+
+
+def test_fetch_cached_hit_respects_fields_with_drop_jsonld(monkeypatch, capsys, tmp_path):
+    db_path = str(tmp_path / "fetch_fields.db")
+    fake, calls = _fake_fetch_url([("https://example.com/page", _fetch_resp(_big_html_page(), "text/html", url="https://example.com/page"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    base = ["fetch", "https://example.com/page", "--cache-db", db_path, "--ttl", "60", "--format", "json"]
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, base)
+    assert rc == 0
+    assert json.loads(out)["cached"] is False
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, base + ["--fields", "links,text", "--drop-jsonld"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["cached"] is True
+    assert set(payload["data"].keys()) == {"links", "text"}
+    assert "json_ld" not in payload["data"]
+    assert len(payload["data"]["links"]) == 30
+    assert len(calls) == 1
+
+    # the cached full doc is still intact after the projected hit
+    rc, out, _ = _run_cli(monkeypatch, capsys, base + ["--links-limit", "0", "--images-limit", "0"])
+    payload = json.loads(out)
+    assert payload["cached"] is True
+    assert set(payload["data"].keys()) == {"type", "title", "meta", "headings", "text", "lists", "tables", "links", "images", "json_ld"}
+    assert len(payload["data"]["links"]) == 40
+    assert len(payload["data"]["images"]) == 15
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("bad", ["-1", "abc", "+5", "1_0", "١٢", "１２", "5.0"])
+def test_fetch_links_limit_rejects_non_ascii_digit_values(monkeypatch, capsys, bad):
+    rc, out, err, calls = _run_fetch(monkeypatch, capsys, _big_html_page(), "--links-limit", bad)
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    assert json.loads(err)["error_code"] == "INVALID_INPUT"
+    assert calls == []
+
+
+@pytest.mark.parametrize("bad", ["-1", "abc", "+5", "1_0", "١٢", "１２"])
+def test_summary_top_rejects_non_ascii_digit_values(monkeypatch, capsys, bad):
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary-top", bad])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    assert json.loads(err)["error_code"] == "INVALID_INPUT"
+
+
+def test_summary_top_respects_currency(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="Cheap USD", price=10, currency="USD"),
+        _olx_item(2, title="UAH 500", price=500, currency="UAH"),
+        _olx_item(3, title="UAH 200", price=200, currency="UAH"),
+        _olx_item(4, title="USD 300", price=300, currency="USD"),
+    ]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--currency", "UAH", "--format", "json"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["count"] == 4
+    assert payload["priced"] == 2
+    assert payload["min"] == 200 and payload["max"] == 500
+    assert [r["id"] for r in payload["top"]] == [3, 2]
+    assert [r["p"] for r in payload["top"]] == [200, 500]
+    assert all(r["cur"] == "UAH" for r in payload["top"])
+
+
+def test_summary_top_currency_usd_selection(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="Cheap USD", price=10, currency="USD"),
+        _olx_item(2, title="UAH 100", price=100, currency="UAH"),
+        _olx_item(3, title="USD 50", price=50, currency="USD"),
+    ]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--currency", "USD", "--format", "json"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["priced"] == 2
+    assert [r["id"] for r in payload["top"]] == [1, 3]
+    assert all(r["cur"] == "USD" for r in payload["top"])
+
+
+def test_summary_tsv_top_escapes_colon_and_semicolon_in_title(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="Tesla P40: 24GB; гарантія", price=100, cat=10),
+        _olx_item(2, title="Plain GPU", price=300, cat=10),
+        _olx_item(3, title="Mid: card; x", price=200, cat=10),
+    ]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--format", "tsv"])
+    assert rc == 0
+    line = out.strip()
+    assert "cats={10: 3} top=" in line
+    top_part = line.split(" top=", 1)[1]
+    entries = top_part.split(";")
+    assert len(entries) == 3
+    for entry in entries:
+        assert entry.count(":") == 2
+    assert entries[0] == "1:100:Tesla P40  24GB  гарантія"
+    assert entries[1] == "3:200:Mid  card  x"
+    assert entries[2] == "2:300:Plain GPU"
