@@ -1,0 +1,18 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Test / tooling caches
+.pytest_cache/
+
+# Local SQLite cache (generated, default --db value)
+olx_cache.db
+*.db-journal
+
+# Editors
+.idea/
+.vscode/
