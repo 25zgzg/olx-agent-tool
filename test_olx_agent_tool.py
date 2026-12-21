@@ -1028,3 +1028,26 @@ def test_cli_detail_requires_offer_id(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["olx_agent_tool", "detail"])
     with pytest.raises(SystemExit):
         olx_agent_tool.main()
+
+
+def test_cli_argparse_errors_are_json(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["olx_agent_tool", "bogus"])
+    with pytest.raises(SystemExit) as exc:
+        olx_agent_tool.main()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert "bogus" in payload["message"]
+
+
+def test_cli_detail_bad_int_is_json_error(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["olx_agent_tool", "detail", "not-an-int"])
+    with pytest.raises(SystemExit) as exc:
+        olx_agent_tool.main()
+    assert exc.value.code == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert "offer_id" in payload["message"]

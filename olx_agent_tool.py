@@ -461,12 +461,20 @@ def cmd_gpu_watch(args: argparse.Namespace) -> int:
     return 0
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that reports usage errors as one JSON line on stderr (exit 2), not plain usage text."""
+
+    def error(self, message: str) -> None:
+        print(json.dumps({"error_code": "INVALID_INPUT", "message": message}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _JsonArgumentParser(
         prog="olx_agent_tool",
         description="Token-efficient OLX.ua JSON parser for AI agents.",
     )
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_JsonArgumentParser)
 
     s = sub.add_parser("search", help="Search OLX.ua listings.")
     s.add_argument("query", help="Search query string.")

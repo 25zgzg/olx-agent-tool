@@ -1703,9 +1703,17 @@ def cmd_cache_purge(args: argparse.Namespace) -> int:
         db.close()
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that reports usage errors as one JSON line on stderr (exit 2), not plain usage text."""
+
+    def error(self, message: str) -> None:
+        print(json.dumps({"error_code": "INVALID_INPUT", "message": message}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(EXIT_BLOCKED_INPUT)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="web_agent_tool", description="Autonomous token-efficient web parser CLI for AI agents.")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p = _JsonArgumentParser(prog="web_agent_tool", description="Autonomous token-efficient web parser CLI for AI agents.")
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_JsonArgumentParser)
 
     f = sub.add_parser("fetch", help="Fetch and parse any HTTP(S) URL (or '-' for stdin URL list).")
     f.add_argument("url")

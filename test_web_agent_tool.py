@@ -1662,6 +1662,67 @@ def test_cli_help_and_missing_subcommand(capsys, monkeypatch):
     assert rc == 2
 
 
+def _assert_json_argparse_error(rc: int, out: str, err: str) -> dict:
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1, f"expected one JSON line on stderr, got: {err!r}"
+    payload = json.loads(lines[0])
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert isinstance(payload["message"], str) and payload["message"]
+    return payload
+
+
+def test_cli_argparse_unknown_flag_is_json_error(capsys, monkeypatch):
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--nope"])
+    payload = _assert_json_argparse_error(rc, out, err)
+    assert "--nope" in payload["message"]
+
+
+def test_cli_argparse_missing_positional_is_json_error(capsys, monkeypatch):
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx"])
+    payload = _assert_json_argparse_error(rc, out, err)
+    assert "queries" in payload["message"]
+
+
+def test_cli_argparse_bad_int_is_json_error(capsys, monkeypatch):
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--limit", "abc"])
+    payload = _assert_json_argparse_error(rc, out, err)
+    assert "--limit" in payload["message"]
+
+
+def test_cli_argparse_invalid_choice_is_json_error(capsys, monkeypatch):
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--format", "xml"])
+    payload = _assert_json_argparse_error(rc, out, err)
+    assert "--format" in payload["message"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["no-such-command"],
+        ["fetch"],
+        ["detail-olx"],
+        ["cache-purge"],
+    ],
+)
+def test_cli_argparse_errors_are_json_across_commands(capsys, monkeypatch, argv):
+    rc, out, err = _run_cli(monkeypatch, capsys, argv)
+    _assert_json_argparse_error(rc, out, err)
+
+
+def test_cli_help_is_plain_text_on_stdout(capsys, monkeypatch):
+    rc, out, err = _run_cli(monkeypatch, capsys, ["--help"])
+    assert rc == 0
+    assert err == ""
+    assert out.startswith("usage: web_agent_tool")
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "--help"])
+    assert rc == 0
+    assert err == ""
+    assert "--skip-promoted" in out and "usage: web_agent_tool search-olx" in out
+
+
 def test_tool_error_to_dict_includes_status():
     err = wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
     assert err.to_dict() == {"error_code": "HTTP_403", "message": "denied", "http_status": 403}
