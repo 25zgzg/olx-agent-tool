@@ -124,7 +124,7 @@ class Offer:
         if self.status != "seen":
             flags.append(self.status)
         if self.condition:
-            flags.append(self.condition)
+            flags.append(self._clean_tsv(self.condition))
         if self.business:
             flags.append("biz")
         flag_str = ",".join(flags)
@@ -267,7 +267,7 @@ def fetch_offers(
     for item in items:
         try:
             offers.append(parse_offer(item, max_desc_chars=max_desc_chars))
-        except (KeyError, TypeError, ValueError) as e:
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
             print(f"[warn] skipped malformed offer: {e}", file=sys.stderr)
     return offers
 

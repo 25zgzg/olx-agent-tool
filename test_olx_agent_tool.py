@@ -171,6 +171,17 @@ def test_strip_html_truncates_with_ellipsis():
     assert len(out) == 10
 
 
+def test_strip_html_drops_multiline_and_uppercase_script_style_blocks():
+    raw = (
+        '<p>A</p><SCRIPT type="text/javascript">\nline1()\nline2()\n</SCRIPT>'
+        "<STYLE>\nbody{color:red}\n</STYLE><p>B</p>"
+    )
+    out = strip_html(raw)
+    assert out == "A B"
+    assert "line1" not in out
+    assert "color:red" not in out
+
+
 def test_strip_html_keeps_long_text_when_max_chars_zero():
     text = "word " * 100
     out = strip_html(text, max_chars=0)
@@ -234,6 +245,16 @@ def test_parse_offer_rejects_non_dict():
 
 def test_parse_offer_allows_missing_title():
     assert parse_offer({"id": 5}).title == ""
+
+
+def test_parse_offer_ignores_non_dict_params_entries():
+    item = api_item()
+    item["params"] = ["x", {"key": "price", "value": "bad"}, 5]
+    offer = parse_offer(item)
+    assert offer.id == 10001
+    assert offer.price is None
+    assert offer.currency == "UAH"
+    assert offer.condition == ""
 
 
 def test_parse_offer_preserves_unicode_and_emoji():
@@ -343,6 +364,26 @@ def test_fetch_offers_passes_description_limit(monkeypatch):
     monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
     offers = fetch_offers("gpu", max_desc_chars=12)
     assert len(offers[0].description) == 12
+
+
+@pytest.mark.parametrize(
+    "bad_item",
+    [
+        "bad",
+        {"id": 2, "location": "Kyiv"},
+        {"id": 3, "location": {"city": "Kyiv"}},
+        {"id": 4, "promotion": "top"},
+    ],
+    ids=["non-dict-item", "non-dict-location", "non-dict-city", "non-dict-promotion"],
+)
+def test_fetch_offers_skips_items_with_unexpected_shapes(monkeypatch, capsys, bad_item):
+    def fake_json(url, **kwargs):
+        return {"data": [api_item(offer_id="1"), bad_item, api_item(offer_id="9")]}
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    offers = fetch_offers("gpu")
+    assert [o.id for o in offers] == [1, 9]
+    assert "[warn] skipped malformed offer" in capsys.readouterr().err
 
 
 # --------------------------------------------------------------------------- #
@@ -536,6 +577,8 @@ def test_blacklist_rejects_unsuitable_listings(title):
         "RTX 4060 Ti 16GB",
         "RTX 5060 Ti 16GB",
         "RTX 3090 24GB",
+        "RTX 3090 24 ГБ",
+        "Tesla P40 24GB",
     ],
 )
 def test_blacklist_accepts_target_cards(title):
@@ -708,6 +751,22 @@ def test_to_tsv_line_sanitizes_tabs_newlines():
     assert fields[4] == "Line1 Line2 Tabbed CR"
     assert "\n" not in offer.to_tsv_line()
     assert "\r" not in offer.to_tsv_line()
+
+
+def test_to_tsv_line_sanitizes_condition_description_and_url():
+    offer = make_offer(
+        condition="Вживане\nта\tперевірене",
+        description="Line1\nLine2\tTabbed\rCR",
+        url="https://www.olx.ua/d/uk/x-ID1.html\nnext",
+    )
+    line = offer.to_tsv_line(include_desc=True)
+    assert "\n" not in line
+    assert "\r" not in line
+    fields = line.split("\t")
+    assert len(fields) == 7
+    assert fields[2] == "new,Вживане та перевірене"
+    assert fields[5] == "https://www.olx.ua/d/uk/x-ID1.html next"
+    assert fields[6] == "Line1 Line2 Tabbed CR"
 
 
 def test_to_tsv_line_missing_price():
