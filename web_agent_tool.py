@@ -1695,17 +1695,46 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
         for r in out:
             r.pop("desc", None)
 
-    if getattr(args, "stats_only", False):
-        stats_all = compute_price_stats(out, currency=args.currency)
+    summary_mode = bool(getattr(args, "summary", False))
+    if summary_mode or getattr(args, "stats_only", False):
+        summary_top = int(getattr(args, "summary_top", 5) or 0) if summary_mode else 0
+
+        def _stats_or_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+            result = compute_price_stats(rows, currency=args.currency)
+            if summary_mode:
+                top_rows: list[dict[str, Any]] = []
+                if summary_top > 0:
+                    priced = [r for r in rows if r.get("p") is not None]
+                    priced.sort(key=lambda r: r["p"])  # stable: ties keep original order
+                    top_rows = [
+                        {
+                            "id": r.get("id"),
+                            "t": r.get("t", ""),
+                            "p": r.get("p"),
+                            "cur": r.get("cur", "UAH"),
+                            "c": r.get("c", ""),
+                            "u": r.get("u", ""),
+                            "code": r.get("code", ""),
+                        }
+                        for r in priced[:summary_top]
+                    ]
+                result["top"] = top_rows
+            return result
+
+        stats_all = _stats_or_summary(out)
         if len(uniq_queries) > 1:
-            per_q = {q: compute_price_stats([r for r in out if r.get("query") == q], currency=args.currency) for q in uniq_queries}
+            per_q = {q: _stats_or_summary([r for r in out if r.get("query") == q]) for q in uniq_queries}
             stats_payload: dict[str, Any] = {"total": stats_all, "by_query": per_q}
         else:
             stats_payload = stats_all
         if args.format == "tsv":
             s = stats_all
             mr = f"{s['mid_range'][0]}-{s['mid_range'][1]}" if "mid_range" in s else "n/a"
-            print(f"count={s['count']} priced={s['priced']} cur={s['cur']} min={s.get('min','n/a')} max={s.get('max','n/a')} avg={s.get('avg','n/a')} median={s.get('median','n/a')} p25-p75={mr} cats={s['cats']}")
+            line = f"count={s['count']} priced={s['priced']} cur={s['cur']} min={s.get('min','n/a')} max={s.get('max','n/a')} avg={s.get('avg','n/a')} median={s.get('median','n/a')} p25-p75={mr} cats={s['cats']}"
+            if summary_mode:
+                top_str = ";".join(f"{r['id']}:{r['p']}:{_tsv_cell(r['t'])}" for r in s["top"])
+                line += f" top={top_str}"
+            print(line)
         elif args.format == "json-pretty":
             print(json.dumps(stats_payload, ensure_ascii=False, indent=2))
         else:
@@ -1828,6 +1857,8 @@ def build_parser() -> argparse.ArgumentParser:
     so.add_argument("--no-desc", action="store_true", help="Omit descriptions for ultra-compact output.")
     so.add_argument("--desc-chars", type=int, default=0, help="Optional description char cap (0 = unlimited, default).")
     so.add_argument("--stats-only", action="store_true", help="Emit only price/category statistics computed by CLI.")
+    so.add_argument("--summary", action="store_true", help="Emit price/category statistics plus the N cheapest priced offers (top-N); wins over --stats-only.")
+    so.add_argument("--summary-top", type=_non_negative_int, default=5, help="Rows in the --summary top list (default: 5; 0 = none).")
     so.add_argument("--cache-db", "--db", dest="cache_db", default=None)
     so.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout seconds.")
     so.add_argument("--only-new", action="store_true")

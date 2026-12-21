@@ -2591,3 +2591,173 @@ def test_parse_html_direct_defaults_unchanged_and_limits_apply():
     assert trimmed["text"] == doc["text"]
     # original doc holder is not mutated by trimming
     assert len(doc["links"]) == 40
+
+
+# ---------------------------------------------------------------------------
+# search-olx --summary (stats + top-N cheapest priced offers)
+# ---------------------------------------------------------------------------
+
+def _summary_items():
+    return [
+        _olx_item(1, title="P500", price=500, cat=10),
+        _olx_item(2, title="P100", price=100, cat=10),
+        _olx_item(3, title="Unpriced", price=None, cat=20),
+        _olx_item(4, title="P300", price=300, cat=20),
+        _olx_item(5, title="P200", price=200, cat=10),
+        _olx_item(6, title="P400", price=400, cat=20),
+        _olx_item(7, title="P50", price=50, cat=10),
+    ]
+
+
+def test_summary_json_single_query_top_default(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url(_api_routes(default_items=_summary_items()))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--format", "json"])
+    assert rc == 0 and err == ""
+    payload = json.loads(out)
+    assert set(payload.keys()) == {"count", "priced", "cur", "min", "max", "avg", "median", "mid_range", "cats", "top"}
+    assert payload["count"] == 7
+    assert payload["priced"] == 6
+    top = payload["top"]
+    assert len(top) == 5
+    assert [r["p"] for r in top] == [50, 100, 200, 300, 400]
+    assert [r["id"] for r in top] == [7, 2, 5, 4, 6]
+    assert [r["t"] for r in top] == ["P50", "P100", "P200", "P300", "P400"]
+    for row in top:
+        assert list(row.keys()) == ["id", "t", "p", "cur", "c", "u", "code"]
+        assert "desc" not in row and "search_url" not in row and "source" not in row
+    assert top[0]["cur"] == "UAH"
+    assert top[0]["c"] == "Kyiv"
+    assert top[0]["u"] == "https://www.olx.ua/uk/obyavlenie/item-7.html"
+    assert top[0]["code"] == ""
+
+
+def test_summary_top_2(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url(_api_routes(default_items=_summary_items()))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--summary-top", "2", "--format", "json"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert [r["p"] for r in payload["top"]] == [50, 100]
+    assert [r["id"] for r in payload["top"]] == [7, 2]
+    assert payload["count"] == 7
+
+
+def test_summary_top_0_gives_empty_top(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url(_api_routes(default_items=_summary_items()))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--summary-top", "0", "--format", "json"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["top"] == []
+    assert payload["priced"] == 6
+
+
+def test_summary_unpriced_only_has_empty_top(monkeypatch, capsys):
+    items = [_olx_item(1, title="A", price=None, cat=None), _olx_item(2, title="B", price=None, cat=None)]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--format", "json"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload == {"count": 2, "priced": 0, "cur": "UAH", "cats": {}, "top": []}
+
+
+def test_summary_batch_json_total_and_by_query(monkeypatch, capsys):
+    q1 = [_olx_item(1, title="P500", price=500), _olx_item(2, title="P100", price=100)]
+    q2 = [_olx_item(3, title="P50", price=50), _olx_item(4, title="P300", price=300)]
+    fake, _ = _fake_fetch_url(_api_routes(items_by_query={"query=alpha": q1, "query=beta": q2}))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys,
+        ["search-olx", "alpha", "beta", "--summary", "--format", "json", "--concurrency", "2"],
+    )
+    assert rc == 0 and err == ""
+    payload = json.loads(out)
+    assert set(payload.keys()) == {"total", "by_query"}
+    assert payload["total"]["count"] == 4
+    assert [r["p"] for r in payload["total"]["top"]] == [50, 100, 300, 500]
+    assert [r["id"] for r in payload["total"]["top"]] == [3, 2, 4, 1]
+    assert [r["id"] for r in payload["by_query"]["alpha"]["top"]] == [2, 1]
+    assert [r["id"] for r in payload["by_query"]["beta"]["top"]] == [3, 4]
+    assert set(payload["by_query"]["alpha"].keys()) == set(payload["total"].keys())
+
+
+def test_summary_tsv_single_line_with_top(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="Cheap", price=100, cat=10),
+        _olx_item(3, title="Low", price=200, cat=10),
+        _olx_item(2, title="Mid", price=300, cat=10),
+    ]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--format", "tsv"])
+    assert rc == 0
+    lines = out.strip().splitlines()
+    assert len(lines) == 1
+    assert lines[0] == (
+        "count=3 priced=3 cur=UAH min=100 max=300 avg=200 median=200 p25-p75=100-300 "
+        "cats={10: 3} top=1:100:Cheap;3:200:Low;2:300:Mid"
+    )
+
+
+def test_summary_tsv_no_priced_has_empty_top(monkeypatch, capsys):
+    items = [_olx_item(1, title="A", price=None, cat=None), _olx_item(2, title="B", price=None, cat=None)]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--format", "tsv"])
+    assert rc == 0
+    assert out.strip() == "count=2 priced=0 cur=UAH min=n/a max=n/a avg=n/a median=n/a p25-p75=n/a cats={} top="
+
+
+def test_summary_top_negative_is_json_error(monkeypatch, capsys):
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary-top", "-1"])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    payload = json.loads(err)
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert "--summary-top" in payload["message"]
+
+
+def test_summary_wins_over_stats_only(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url(_api_routes(default_items=_summary_items()))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--stats-only", "--summary", "--format", "json"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert "top" in payload and len(payload["top"]) == 5
+
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--stats-only", "--format", "json"])
+    assert rc == 0
+    assert "top" not in json.loads(out)
+
+
+def test_summary_respects_shared_filters(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="Keep GPU", price=5000),
+        _olx_item(2, title="Keep GPU big", price=50000),
+        _olx_item(3, title="Keep GPU promo", price=6000, promo=True),
+        _olx_item(4, title="Other thing", price=1000),
+    ]
+    fake, _ = _fake_fetch_url(_api_routes(default_items=items))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys,
+        ["search-olx", "gpu", "--summary", "--max-price", "10000", "--skip-promoted", "--must-match", "keep", "--format", "json"],
+    )
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["count"] == 1
+    assert payload["priced"] == 1
+    assert payload["min"] == 5000 and payload["max"] == 5000
+    assert [r["id"] for r in payload["top"]] == [1]
+
+
+def test_summary_json_pretty(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url(_api_routes(default_items=_summary_items()))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "gpu", "--summary", "--format", "json-pretty"])
+    assert rc == 0
+    assert "\n  " in out
+    payload = json.loads(out)
+    assert len(payload["top"]) == 5
