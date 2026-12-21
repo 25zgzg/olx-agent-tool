@@ -37,6 +37,7 @@
   `run_cli` повертає код виходу `main()`.
 - `dev`: `git merge --ff-only feature/olx-parser-core-fixes`, потім
   `git merge --ff-only feature/web-agent-tool` → `dev` на `e047736`.
+- Створено приватний репо `25zgzg/olx-agent-tool`, додано `origin`, запушено `dev`.
 
 ## У роботі
 Нічого.
@@ -68,4 +69,4 @@
 ## Знімок репо
 - Гілка: `dev` (`feature/olx-parser-core-fixes` і `feature/web-agent-tool` — на місці, не видалені)
 - Коміти: `0825fa9` (бутстрап), `da02f5c`, `28d81bb`, `5e1224f`, `b169802`, `c3e32e2`, `751aaec`, `e047736`
-- Remote: немає
+- Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний, `dev` запушено)
