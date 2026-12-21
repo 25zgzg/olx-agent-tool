@@ -152,18 +152,18 @@
 
 ### День 1
 
-- [ ] `1.1` URL normalization (2 год) + тести
-- [ ] `1.4` facets-olx non-int guard (30 хв)
-- [ ] `1.6` detail-olx numeric id валідація (30 хв)
-- [ ] `1.3` argparse → JSON помилки (2 год)
-- [ ] Прогнати всі 4 с'юти, оновити `bugs.md`
+- [x] `1.1` URL normalization (2 год) + тести
+- [x] `1.4` facets-olx non-int guard (30 хв)
+- [x] `1.6` detail-olx numeric id валідація (30 хв)
+- [x] `1.3` argparse → JSON помилки (2 год)
+- [x] Прогнати всі 4 с'юти, оновити `bugs.md`
 
 ### День 2
 
-- [ ] `2.1` ліміти на lists у fetch (2 год) + тести
-- [ ] `2.3` `--summary` (1 год)
-- [ ] `1.7` fetch multi-URL + TSV (1 год)
-- [ ] Прогнати, оновити `TZ.md` і `STATUS.md`
+- [x] `2.1` ліміти на lists у fetch (2 год) + тести
+- [x] `2.3` `--summary` (1 год)
+- [x] `1.7` fetch multi-URL + TSV (1 год)
+- [x] Прогнати, оновити `TZ.md` і `STATUS.md`
 
 **Разом:** ~10 год → закриє 5 болей з L1–L14 + 18.12 + 18.9.
 
