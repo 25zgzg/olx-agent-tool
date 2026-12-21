@@ -16,3 +16,6 @@ olx_cache.db
 # Editors
 .idea/
 .vscode/
+
+# Generated test reports
+.test_report.txt

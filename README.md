@@ -1,0 +1,136 @@
+<div align="center">
+
+# 🛰️ olx-agent-tool
+
+**Token-efficient OLX.ua & web parser CLIs built for AI agents — Python standard library only.**
+
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea043)
+![Tests](https://img.shields.io/badge/tests-286%20passed-2ea043)
+![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20DNS-1f6feb)
+![Status](https://img.shields.io/badge/status-active-brightgreen)
+
+</div>
+
+---
+
+## ✨ What's inside
+
+Two standalone CLIs that turn noisy web pages and OLX.ua listings into compact,
+machine-parseable output (TSV / JSON) that costs AI agents as few tokens as possible.
+
+| Tool | Purpose |
+| --- | --- |
+| **`web_agent_tool.py`** | General-purpose web parser: fetch & clean any URL, OLX API + HTML JSON-LD fallback, parallel batch search, SQLite cache, SSRF guard. Independent of any GPU-specific logic. |
+| **`olx_agent_tool.py`** | GPU-focused OLX.ua watcher: GPU blacklist/tier classifier, `search` / `detail` / `gpu-watch`, dedup & price-drop tracking. |
+
+## 🚀 Why it's different
+
+- **Zero dependencies** — Python 3.10+ stdlib only; drop the scripts anywhere and run.
+- **Token-cheap output** — TSV by default for listings, compact JSON for structured data, with token estimates.
+- **Resilient scraping** — retries with backoff on 429/5xx, bot-challenge detection, and a 403 fallback to HTML JSON-LD.
+- **Agent-safe** — blocks private/local addresses (SSRF), flags prompt-injection hints, strips scripts/styles/ads.
+- **Offline test suite** — 286 tests with mocked HTTP, DNS and sleep; the network is never touched.
+
+## ⚡ Quick start
+
+```bash
+# any URL → clean compact content
+python web_agent_tool.py fetch https://example.com --format json
+
+# OLX search: one or many queries, parallel workers, cross-query dedup
+python web_agent_tool.py search-olx "tesla p40" "rtx 3090" --max-price 20000 --format tsv
+
+# batch input from stdin / JSON array, with SQLite dedup cache
+printf 'p40\np100\n' | python web_agent_tool.py search-olx - --db olx.db --only-new
+
+# single listing, category facets, cache maintenance
+python web_agent_tool.py detail-olx 123456789 --max-chars 500
+python web_agent_tool.py facets-olx "tesla p40"
+python web_agent_tool.py cache-purge --cache-db olx.db
+
+# GPU watchlist (old GPU-specific tool)
+python olx_agent_tool.py search "rtx 3090" --max-price 20000
+python olx_agent_tool.py detail 123456789
+python olx_agent_tool.py gpu-watch --tier T1 --delay 0 --db olx_cache.db
+```
+
+### `search-olx` output
+
+Single query → `id  price  cat  st  city  title  url` (TSV).  
+Multiple queries → an extra leading `query` column; rows are deduplicated by offer id.
+
+## 🧩 Architecture
+
+```
+                 ┌──────────────────────────────┐
+  agent / CLI ──▶│          web_agent_tool.py   │
+                 │  fetch · search-olx ·        │
+                 │  facets-olx · detail-olx ·    │
+                 │  cache-purge                 │
+                 └───────┬──────────────┬───────┘
+                         │              │
+              ┌──────────▼─────┐  ┌─────▼──────────┐
+              │  HTTP layer    │  │  SQLite cache  │
+              │  SSRF guard    │  │  dedup / TTL   │
+              │  retry+backoff │  │  price history │
+              └──────────┬─────┘  └────────────────┘
+                         │ 403 → HTML JSON-LD fallback
+                         ▼
+                   OLX.ua API / HTML
+
+                 ┌──────────────────────────────┐
+  agent / CLI ──▶│          olx_agent_tool.py   │
+                 │  search · detail · gpu-watch │
+                 │  GPU blacklist + tier T1/T2  │
+                 └──────────────────────────────┘
+```
+
+## 🗂️ Repository layout
+
+```
+web_agent_tool.py            universal web/OLX parser CLI
+olx_agent_tool.py            GPU-focused OLX watcher CLI
+test_web_agent_tool.py       123 tests: HTTP layer, parsing, OLX, CLI
+test_olx_agent_tool.py       115 tests: parser, filters, dedup, CLI
+test_web_agent_tool_batch.py  48 tests: batch search, parallelism, dedup
+conftest.py                  shared fixtures & offline HTTP/DNS mocks
+run_tests.sh / run_tests.ps1 convenience test runners
+test_plan.md                 test plan & coverage map
+STATUS.md                    handoff: current state, next steps, repo snapshot
+test.md                      original task notes / checklist
+```
+
+## 🧪 Tests
+
+```bash
+python -m pytest test_web_agent_tool.py -q        # 123 passed
+python -m pytest test_olx_agent_tool.py -q        # 115 passed
+python -m pytest test_web_agent_tool_batch.py -q  # 48 passed
+```
+
+All 286 tests run **offline** (~3 s) — HTTP, DNS and `time.sleep` are patched.
+
+> Pass test files explicitly: the repo also keeps a legacy `test_olx_agent_tool (2).py`
+> that bare `pytest` would collect.
+
+## 🛡️ Safety notes
+
+- `fetch_url` resolves hostnames and refuses private/loopback/link-local targets before any request.
+- Redirects are re-validated; credentials embedded in URLs are rejected.
+- HTML extraction drops `script`/`style`/`noscript`/`iframe` and ad/chrome blocks; injection hints are reported.
+- Runtime never shells out, never evaluates code, and never installs packages.
+
+## 🗺️ Roadmap
+
+- [x] Core parser hardening + full offline test suites
+- [x] Unified batch `search-olx` with `--db` / `--timeout` / JSON-LD fallback
+- [x] Private GitHub repository (`25zgzg/olx-agent-tool`)
+- [ ] Approve TZ → create `PLAN.md`
+- [ ] Port to Rust
+
+## 📄 Docs
+
+- [`STATUS.md`](STATUS.md) — what was done, what's next, repo snapshot
+- [`test_plan.md`](test_plan.md) — test categories and contracts
+- `tz.md` — draft TZ (local, outside the repo)
