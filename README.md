@@ -72,9 +72,11 @@ Descriptions are included by default (full text, no truncation); pass `--no-desc
 
 `--summary` prints the same statistics plus `top`: up to `--summary-top` (default `5`; `0` = none; negative = usage error) cheapest priced offers sorted by price, each `{"id", "t", "p", "cur", "c", "u", "code"}`. It wins over `--stats-only` when both are passed and respects the same filters/dedup pipeline. Batch JSON returns `{"total": ..., "by_query": {query: summary}}`; TSV stays one line and appends ` top=<id>:<price>:<title>;<id>:<price>:<title>` (empty after `top=` when there are no priced offers).
 
-### `fetch` list limits
+### `fetch` output and limits
 
 HTML output keeps at most `--links-limit` links (default `30`) and `--images-limit` images (default `10`); `0` = unlimited. Negative values are a usage error (JSON `INVALID_INPUT`, exit 2). `--drop-jsonld` empties `json_ld` (the key stays as `[]`). The same limits apply to cached responses, and `metrics.out_bytes`/`out_est_tokens` reflect the trimmed doc; JSON/XML docs are untouched. Example: `python web_agent_tool.py fetch https://example.com --links-limit 10 --images-limit 0 --drop-jsonld`.
+
+`fetch` accepts several URLs (`fetch URL1 URL2`). One URL behaves as before (JSON object, or the `title`/`url`/`text` TSV block). Several URLs: JSON returns `{"results": [...], "errors": [...]}`; `--format tsv` prints `url  status  title  text` with one row per input URL in input order (failed rows carry the error code in `status` and empty title/text), errors are also printed as `{"errors": [...]}` on stderr, and the exit code is 1 only if every URL failed. A single `-` still reads the URL list from stdin; `-` among several arguments is treated as a literal URL.
 
 ## 🧩 Architecture
 

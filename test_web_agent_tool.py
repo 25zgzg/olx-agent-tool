@@ -2761,3 +2761,123 @@ def test_summary_json_pretty(monkeypatch, capsys):
     assert "\n  " in out
     payload = json.loads(out)
     assert len(payload["top"]) == 5
+
+
+# ---------------------------------------------------------------------------
+# fetch: multiple URLs + per-URL TSV table (L9)
+# ---------------------------------------------------------------------------
+
+def test_fetch_multi_url_tsv_input_order(monkeypatch, capsys):
+    fake, calls = _fake_fetch_url([
+        ("https://example.com/1", _fetch_resp("<main><p>one</p></main>", url="https://example.com/1")),
+        ("https://example.com/2", _fetch_resp("<main><p>two\twords</p></main>", url="https://example.com/2")),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys,
+        ["fetch", "https://example.com/1", "https://example.com/2", "--format", "tsv", "--concurrency", "2"],
+    )
+    assert rc == 0 and err == ""
+    lines = out.splitlines()
+    assert lines[0] == "url\tstatus\ttitle\ttext"
+    assert lines[1] == "https://example.com/1\t200\t\tone"
+    assert lines[2] == "https://example.com/2\t200\t\ttwo words"
+    assert len(calls) == 2
+
+
+def test_fetch_multi_url_tsv_partial_failure(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url([
+        ("https://example.com/good", _fetch_resp("<main><p>ok</p></main>", url="https://example.com/good")),
+        ("https://example.com/bad", wat.ToolError("HTTP_404", "nope", wat.EXIT_ERROR, status=404)),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys,
+        ["fetch", "https://example.com/bad", "https://example.com/good", "--format", "tsv", "--delay", "0"],
+    )
+    assert rc == 0
+    lines = out.splitlines()
+    assert lines[0] == "url\tstatus\ttitle\ttext"
+    assert lines[1] == "https://example.com/bad\tHTTP_404\t\t"
+    assert lines[2] == "https://example.com/good\t200\t\tok"
+    err_payload = json.loads(err)
+    assert err_payload["errors"][0]["url"] == "https://example.com/bad"
+    assert err_payload["errors"][0]["error_code"] == "HTTP_404"
+
+
+def test_fetch_multi_url_tsv_all_fail_nonzero(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url([
+        ("https://example.com/a", wat.ToolError("HTTP_500", "boom", wat.EXIT_ERROR, status=500)),
+        ("https://example.com/b", wat.ToolError("HTTP_404", "nope", wat.EXIT_ERROR, status=404)),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys,
+        ["fetch", "https://example.com/a", "https://example.com/b", "--format", "tsv", "--delay", "0"],
+    )
+    assert rc == wat.EXIT_ERROR
+    lines = out.splitlines()
+    assert lines[0] == "url\tstatus\ttitle\ttext"
+    assert lines[1] == "https://example.com/a\tHTTP_500\t\t"
+    assert lines[2] == "https://example.com/b\tHTTP_404\t\t"
+    assert [e["error_code"] for e in json.loads(err)["errors"]] == ["HTTP_500", "HTTP_404"]
+
+
+def test_fetch_multi_url_json_payload(monkeypatch, capsys):
+    fake, calls = _fake_fetch_url([
+        ("https://example.com/1", _fetch_resp("<main><p>one</p></main>", url="https://example.com/1")),
+        ("https://example.com/2", _fetch_resp("<main><p>two</p></main>", url="https://example.com/2")),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["fetch", "https://example.com/1", "https://example.com/2", "--delay", "0"])
+    assert rc == 0 and err == ""
+    payload = json.loads(out)
+    assert set(payload.keys()) == {"results", "errors"}
+    assert payload["errors"] == []
+    assert len(payload["results"]) == 2
+    assert {r["url"] for r in payload["results"]} == {"https://example.com/1", "https://example.com/2"}
+    assert len(calls) == 2
+
+
+def test_fetch_multi_url_json_partial_failure(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url([
+        ("https://example.com/good", _fetch_resp("<main><p>ok</p></main>", url="https://example.com/good")),
+        ("https://example.com/bad", wat.ToolError("HTTP_500", "boom", wat.EXIT_ERROR, status=500)),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["fetch", "https://example.com/good", "https://example.com/bad", "--delay", "0"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert len(payload["results"]) == 1
+    assert payload["errors"][0]["url"] == "https://example.com/bad"
+    assert payload["errors"][0]["error_code"] == "HTTP_500"
+
+
+def test_fetch_stdin_list_tsv(monkeypatch, capsys):
+    fake, _ = _fake_fetch_url([
+        ("https://example.com/1", _fetch_resp("<main><p>one</p></main>", url="https://example.com/1")),
+        ("https://example.com/2", _fetch_resp("<main><p>two</p></main>", url="https://example.com/2")),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("https://example.com/1\nhttps://example.com/2\n"))
+    rc, out, err = _run_cli(monkeypatch, capsys, ["fetch", "-", "--format", "tsv", "--delay", "0"])
+    assert rc == 0 and err == ""
+    lines = out.splitlines()
+    assert lines[0] == "url\tstatus\ttitle\ttext"
+    assert [ln.split("\t")[0] for ln in lines[1:]] == ["https://example.com/1", "https://example.com/2"]
+    assert lines[1] == "https://example.com/1\t200\t\tone"
+    assert lines[2] == "https://example.com/2\t200\t\ttwo"
+
+
+def test_fetch_dash_among_multiple_args_is_literal_url(monkeypatch, capsys):
+    fake, calls = _fake_fetch_url([
+        ("https://example.com/1", _fetch_resp("<main><p>one</p></main>", url="https://example.com/1")),
+    ])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("https://example.com/from-stdin\n"))
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["fetch", "https://example.com/1", "-", "--format", "tsv", "--delay", "0"])
+    assert rc == 0
+    assert [c["url"] for c in calls] == ["https://example.com/1", "-"]
+    lines = out.splitlines()
+    assert lines[1] == "https://example.com/1\t200\t\tone"
+    assert lines[2] == "-\tHTTP_404\t\t"

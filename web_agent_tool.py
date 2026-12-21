@@ -7,8 +7,8 @@ Linux/Alpine containers and ports 1-to-1 to Rust (`reqwest` + `scraper` + `serde
 + `rusqlite` + `clap`).
 
 Subcommands:
-  fetch        Fetch & extract clean structured data from any HTTP(S) URL (HTML, JSON, XML).
-               Pass '-' as URL to read URLs line-by-line from stdin.
+  fetch        Fetch & extract clean structured data from one or more HTTP(S) URLs (HTML, JSON, XML).
+               Pass a single '-' as URL to read URLs line-by-line from stdin.
   search-olx   Generic OLX.ua JSON API search (no hardcoded product lists or blacklists).
   facets-olx   Return top OLX.ua categories for a query so an agent can disambiguate itself.
   cache-purge  Delete expired entries from the SQLite response cache.
@@ -1418,10 +1418,11 @@ def process_one_url(
 
 def cmd_fetch(args: argparse.Namespace) -> int:
     urls: list[str]
-    if args.url == "-":
+    raw_urls = list(args.urls)
+    if raw_urls == ["-"]:
         urls = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
     else:
-        urls = [args.url]
+        urls = raw_urls
     if not urls:
         raise ToolError("INVALID_INPUT", "No URLs provided", EXIT_BLOCKED_INPUT)
 
@@ -1432,6 +1433,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     try:
         results: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
+        outcomes: dict[int, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
         max_workers = max(1, min(args.concurrency, len(urls)))
 
         def _work(u: str) -> dict[str, Any]:
@@ -1457,21 +1459,29 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                 if i > 0 and args.delay > 0:
                     time.sleep(args.delay)
                 try:
-                    results.append(_work(u))
+                    res = _work(u)
+                    results.append(res)
+                    outcomes[i] = (res, None)
                 except ToolError as e:
-                    errors.append({"url": u, **e.to_dict()})
+                    err_item = {"url": u, **e.to_dict()}
+                    errors.append(err_item)
+                    outcomes[i] = (None, err_item)
                     if len(urls) == 1:
                         print(json.dumps(e.to_dict(), ensure_ascii=False), file=sys.stderr)
                         return e.exit_code
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futs = {pool.submit(_work, u): u for u in urls}
+                futs = {pool.submit(_work, u): (i, u) for i, u in enumerate(urls)}
                 for fut in concurrent.futures.as_completed(futs):
-                    u = futs[fut]
+                    i, u = futs[fut]
                     try:
-                        results.append(fut.result())
+                        res = fut.result()
+                        results.append(res)
+                        outcomes[i] = (res, None)
                     except ToolError as e:
-                        errors.append({"url": u, **e.to_dict()})
+                        err_item = {"url": u, **e.to_dict()}
+                        errors.append(err_item)
+                        outcomes[i] = (None, err_item)
 
         payload: Any = results[0] if len(urls) == 1 and results else {"results": results, "errors": errors}
         if args.format == "tsv" and len(urls) == 1 and results:
@@ -1479,10 +1489,22 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             print(f"title\t{_tsv_cell(d.get('title', ''))}")
             print(f"url\t{_tsv_cell(results[0]['url'])}")
             print(f"text\t{_tsv_cell(d.get('text', ''))}")
+        elif args.format == "tsv" and len(urls) > 1:
+            print("url\tstatus\ttitle\ttext")
+            for i, u in enumerate(urls):
+                res, err_item = outcomes.get(i, (None, None))
+                if res is not None:
+                    d = res.get("data") if isinstance(res.get("data"), dict) else {}
+                    print(f"{_tsv_cell(res.get('url', u))}\t{res.get('status', '')}\t{_tsv_cell(d.get('title', ''))}\t{_tsv_cell(d.get('text', ''))}")
+                else:
+                    code = (err_item or {}).get("error_code", "")
+                    print(f"{_tsv_cell(u)}\t{_tsv_cell(code)}\t\t")
         elif args.format == "json-pretty":
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        if errors and args.format == "tsv" and len(urls) > 1:
+            print(json.dumps({"errors": errors}, ensure_ascii=False), file=sys.stderr)
         return EXIT_ERROR if (errors and not results) else EXIT_OK
     finally:
         if cache_db:
@@ -1812,8 +1834,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = _JsonArgumentParser(prog="web_agent_tool", description="Autonomous token-efficient web parser CLI for AI agents.")
     sub = p.add_subparsers(dest="cmd", required=True, parser_class=_JsonArgumentParser)
 
-    f = sub.add_parser("fetch", help="Fetch and parse any HTTP(S) URL (or '-' for stdin URL list).")
-    f.add_argument("url")
+    f = sub.add_parser("fetch", help="Fetch and parse one or more HTTP(S) URLs (or '-' for a stdin URL list).")
+    f.add_argument("urls", nargs="+", help="One or more HTTP(S) URLs; a single '-' reads a URL list from stdin.")
     f.add_argument("--method", choices=["GET", "POST"], default="GET")
     f.add_argument("--data", default=None, help="POST body payload.")
     f.add_argument("--timeout", type=float, default=15.0)
