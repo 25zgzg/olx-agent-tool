@@ -3,12 +3,11 @@
 Оновлено: 2026-12-21
 
 ## Де зупинились
-На гілці `feature/web-agent-tool`: `web_agent_tool.py` і тести (`5e1224f`), узгодження
-batch-інтерфейсу `search-olx` (`b169802`: поле `query`, аліас `--db`, `--timeout`) і
-прибрано шари сумісності з GPU-агентом (`c3e32e2`). Віддаптований batch-набір
-`test_web_agent_tool_batch.py` (48 тестів) і `conftest.py` лишаються untracked (тести Nazar).
-Робоче дерево чисте (крім untracked). Під нею — `feature/olx-parser-core-fixes`
-(`da02f5c`, `28d81bb`, 115 тестів). У `dev` нічого не змержено.
+`feature/olx-parser-core-fixes` (`28d81bb`) і `feature/web-agent-tool` (`e047736`)
+змержено в `dev` (fast-forward, локально, без push). У `dev` тепер:
+`olx_agent_tool.py`, `web_agent_tool.py`, `test_olx_agent_tool.py` (115 тестів),
+`test_web_agent_tool.py` (123 тести), `test_web_agent_tool_batch.py` (48 тестів) і
+оновлений `STATUS.md`. Усі тести на `dev` зелені (286 passed). Далі — затвердження ТЗ.
 
 ## Зроблено
 - Гілка `feature/olx-parser-core-fixes` (від `dev`):
@@ -31,40 +30,42 @@ batch-інтерфейсу `search-olx` (`b169802`: поле `query`, аліас
   - `c3e32e2`: прибрано обгортки `is_blacklisted`/`classify_tier` і CLI-аліаси
     `search`/`detail`/`gpu-watch` з `web_agent_tool.py` — універсальний інструмент
     відокремлено від старого GPU-парсера.
-- Batch-набір `test_web_agent_tool_batch.py` (48 тестів) віддаптовано: `conftest`-мок
-  перехоплює `build_opener().open()` (а не лише `urlopen`), маршрутизує за точним
-  `query=`, дає таймаут, не пускає DNS/мережу, `run_cli` повертає код виходу `main()`.
-- Незакомічені правки іншої сесії (`olx_agent_tool.py`: `is_blacklisted`/`classify_tier`
-  і толерантний `parse_offer`; ширший `.gitignore`) прибрані з робочого дерева в
-  `stash@{0}` — вони ламали 4 тести `test_olx_agent_tool.py`. `olx_agent_tool.py` знову
-  на HEAD, 115 passed.
+  - `e047736`: закомічено `test_web_agent_tool_batch.py` (48 тестів): формати входу,
+    single/multi, паралельність, дедуплікація, ізоляція помилок, TSV/JSON, SQLite, edge cases.
+- Batch-набір віддаптовано: `conftest`-мок перехоплює `build_opener().open()` (а не лише
+  `urlopen`), маршрутизує за точним `query=`, дає таймаут, не пускає DNS/мережу,
+  `run_cli` повертає код виходу `main()`.
+- `dev`: `git merge --ff-only feature/olx-parser-core-fixes`, потім
+  `git merge --ff-only feature/web-agent-tool` → `dev` на `e047736`.
 
 ## У роботі
 Нічого.
 
 ## Далі
-- Чекати рішення Nazar про мерж гілок у `dev`.
-- ТЗ (чернетка 1.0) написано 2026-12-21: `Y:\py\logs\olx_agent_tool(olx_Parser)\tz.md` — чекає затвердження Nazar → далі `PLAN.md`.
+- Затвердити ТЗ (чернетка 1.0, `Y:\py\logs\olx_agent_tool(olx_Parser)\tz.md`) → створити `PLAN.md`.
 - Далі порт на Rust.
 
 ## Відкриті питання
-- Мерж `feature/olx-parser-core-fixes` і `feature/web-agent-tool` у `dev`.
-- Untracked у теці коду: `conftest.py`, `test_web_agent_tool_batch.py`, `test_olx_agent_tool (2).py`,
-  `run_tests.sh`, `run_tests.ps1`, `test_plan.md`, `.test_report.txt` — робота Nazar (його тести);
-  не комітити без його рішення. `conftest.py` і batch-набір віддаптовано оркестратором під наш HTTP-шар.
-- `stash@{0}`: правки `olx_agent_tool.py`/`.gitignore` з іншої сесії — вирішити, чи потрібні.
+- `stash@{0}`: `olx_agent_tool.py` — інша сесія 22:02 знову додала `is_blacklisted`/
+  `classify_tier` і толерантний `parse_offer` (ламає 4 тести `test_olx_agent_tool.py`).
+- `stash@{1}`: `web_agent_tool.py` — інша сесія 22:01 знову додала обгортки
+  `is_blacklisted`/`classify_tier` і аліаси `search`/`detail`/`gpu-watch`.
+- `stash@{2}`: `olx_agent_tool.py` (ті самі зміни) + ширший `.gitignore` з іншої сесії.
+  Усі три stash не дропати, поки Nazar не вирішить.
+- Untracked у теці коду: `conftest.py`, `test_olx_agent_tool (2).py`, `run_tests.sh`,
+  `run_tests.ps1`, `test_plan.md`, `.test_report.txt` — робота Nazar; не комітити без рішення.
+  `conftest.py` віддаптований під наш HTTP-шар.
 - Чи лишати `test.md` у репо.
 - Чи потрібен remote.
 
 ## Як запустити
 - `python web_agent_tool.py --help` (`fetch`, `search-olx`, `facets-olx`, `detail-olx`, `cache-purge`).
 - `python olx_agent_tool.py --help` (`search`, `detail`, `gpu-watch`).
-- `python -m pytest test_web_agent_tool.py -q` → 123 passed; `python -m pytest test_web_agent_tool_batch.py -q`
-  → 48 passed; разом `python -m pytest test_web_agent_tool.py test_web_agent_tool_batch.py -q` → 171 passed.
-- `python -m pytest test_olx_agent_tool.py -q` → 115 passed. Завжди з явним файлом, бо pytest без
-  аргументів підхоплює `test_olx_agent_tool (2).py`.
+- `python -m pytest test_web_agent_tool.py -q` → 123 passed; `python -m pytest test_olx_agent_tool.py -q`
+  → 115 passed; `python -m pytest test_web_agent_tool_batch.py -q` → 48 passed; разом → 286 passed.
+  Завжди з явними файлами, бо pytest без аргументів підхоплює `test_olx_agent_tool (2).py`.
 
 ## Знімок репо
-- Гілка: `feature/web-agent-tool` (від `feature/olx-parser-core-fixes` ← `dev`)
-- Коміти: `0825fa9` (бутстрап, `dev`), `da02f5c`, `28d81bb`, `5e1224f`, `b169802`, `c3e32e2`
+- Гілка: `dev` (`feature/olx-parser-core-fixes` і `feature/web-agent-tool` — на місці, не видалені)
+- Коміти: `0825fa9` (бутстрап), `da02f5c`, `28d81bb`, `5e1224f`, `b169802`, `c3e32e2`, `751aaec`, `e047736`
 - Remote: немає
