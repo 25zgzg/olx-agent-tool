@@ -1440,11 +1440,18 @@ def cmd_facets_olx(args: argparse.Namespace) -> int:
     counts = Counter()
     sample_titles: dict[int, str] = {}
     for it in raw:
-        cid = (it.get("category") or {}).get("id")
+        if not isinstance(it, dict):
+            continue
+        cat = it.get("category")
+        cid = cat.get("id") if isinstance(cat, dict) else None
         if cid is None:
             continue
-        counts[int(cid)] += 1
-        sample_titles.setdefault(int(cid), str(it.get("title") or "").strip()[:60])
+        try:
+            cid_int = int(cid)
+        except (TypeError, ValueError):
+            continue
+        counts[cid_int] += 1
+        sample_titles.setdefault(cid_int, str(it.get("title") or "").strip()[:60])
     rows = [{"cat_id": cid, "count": cnt, "sample": sample_titles[cid]} for cid, cnt in counts.most_common()]
     if args.format == "tsv":
         print("cat_id\tcount\tsample")

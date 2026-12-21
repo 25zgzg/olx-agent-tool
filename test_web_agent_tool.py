@@ -1547,6 +1547,53 @@ def test_facets_olx_json(monkeypatch, capsys):
     assert json.loads(out) == [{"cat_id": 10, "count": 1, "sample": "T"}]
 
 
+def test_facets_olx_skips_non_int_category_id_and_bad_items(monkeypatch, capsys):
+    items = [
+        "not-a-dict",
+        None,
+        {"id": 1, "title": "Bad string cat", "category": {"id": "abc"}},
+        {"id": 2, "title": "None cat", "category": {"id": None}},
+        {"id": 3, "title": "List cat", "category": {"id": [1554]}},
+        {"id": 4, "title": "Category not a dict", "category": "gpu"},
+        {"id": 5, "title": "No category"},
+        {"id": 6, "title": "Good gpu", "category": {"id": 1554}},
+        {"id": 7, "title": "Second good gpu", "category": {"id": 1554}},
+        {"id": 8, "title": "Other gpu", "category": {"id": 1580}},
+    ]
+    fake, _ = _fake_fetch_url([(wat.OLX_API_BASE, _fetch_resp(json.dumps({"data": items}), "application/json"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["facets-olx", "gpu", "--format", "json"])
+    assert rc == 0
+    assert "Traceback" not in err
+    assert json.loads(out) == [
+        {"cat_id": 1554, "count": 2, "sample": "Good gpu"},
+        {"cat_id": 1580, "count": 1, "sample": "Other gpu"},
+    ]
+
+
+def test_facets_olx_tsv_survives_non_int_category_id(monkeypatch, capsys):
+    items = [
+        {"id": 1, "title": "Bad", "category": {"id": "abc"}},
+        {"id": 2, "title": "Good", "category": {"id": "1554"}},
+    ]
+    fake, _ = _fake_fetch_url([(wat.OLX_API_BASE, _fetch_resp(json.dumps({"data": items}), "application/json"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["facets-olx", "gpu"])
+    assert rc == 0
+    assert "Traceback" not in err
+    assert out.splitlines() == ["cat_id\tcount\tsample", "1554\t1\tGood"]
+
+
+def test_facets_olx_all_items_invalid_outputs_empty(monkeypatch, capsys):
+    items = ["not-a-dict", {"id": 1, "title": "Bad", "category": {"id": "abc"}}]
+    fake, _ = _fake_fetch_url([(wat.OLX_API_BASE, _fetch_resp(json.dumps({"data": items}), "application/json"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["facets-olx", "gpu", "--format", "json"])
+    assert rc == 0
+    assert "Traceback" not in err
+    assert json.loads(out) == []
+
+
 def test_cache_purge_cli_deletes_only_expired(tmp_path, monkeypatch, capsys):
     db_path = tmp_path / "purge.db"
     db = wat.CacheDB(db_path)
