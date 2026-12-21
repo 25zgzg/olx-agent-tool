@@ -53,9 +53,9 @@
   `is_blacklisted`/`classify_tier` і аліаси `search`/`detail`/`gpu-watch`.
 - `stash@{2}`: `olx_agent_tool.py` (ті самі зміни) + ширший `.gitignore` з іншої сесії.
   Усі три stash не дропати, поки Nazar не вирішить.
-- Untracked у теці коду: `conftest.py`, `test_olx_agent_tool (2).py`, `run_tests.sh`,
-  `run_tests.ps1`, `test_plan.md`, `.test_report.txt` — робота Nazar; не комітити без рішення.
-  `conftest.py` віддаптований під наш HTTP-шар.
+- Усі файли проєкту закомічено (включно з `conftest.py`, `run_tests.*`, `test_plan.md`,
+  `test_olx_agent_tool (2).py`, порожнім `plan.md`). `.test_report.txt` тепер у `.gitignore`.
+  Додано `README.md` (огляд, приклади CLI, архітектура, тести); `chore/repo-presentation` → `dev`.
 - Чи лишати `test.md` у репо.
 - Чи потрібен remote.
 
@@ -68,5 +68,5 @@
 
 ## Знімок репо
 - Гілка: `dev` (`feature/olx-parser-core-fixes` і `feature/web-agent-tool` — на місці, не видалені)
-- Коміти: `0825fa9` (бутстрап), `da02f5c`, `28d81bb`, `5e1224f`, `b169802`, `c3e32e2`, `751aaec`, `e047736`
-- Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний, `dev` запушено)
+- Коміти: `0825fa9` (бутстрап), `da02f5c`, `28d81bb`, `5e1224f`, `b169802`, `c3e32e2`, `751aaec`, `e047736`, `0f80f20`, `a0b36f0`, `4882652`
+- Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний, `dev` запушено на `4882652`+)
