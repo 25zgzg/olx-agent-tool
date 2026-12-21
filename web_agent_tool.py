@@ -65,6 +65,16 @@ BOT_CHALLENGE_RE = re.compile(
     r"(cf-browser-verification|challenge-platform|just a moment\.\.\.|g-recaptcha|hcaptcha|captcha)",
     re.IGNORECASE,
 )
+
+
+def is_blacklisted(title: str) -> bool:
+    import olx_agent_tool
+    return olx_agent_tool.is_blacklisted(title)
+
+
+def classify_tier(title: str) -> int | None:
+    import olx_agent_tool
+    return olx_agent_tool.classify_tier(title)
 INJECTION_HINT_RE = re.compile(
     r"(ignore (?:all )?previous instructions|system prompt|you are now|forget your instructions)",
     re.IGNORECASE,
@@ -797,6 +807,7 @@ def fetch_olx_raw(
     currency: str = "UAH",
     sort_by: str = "created_at:desc",
     allow_private: bool = False,
+    timeout: float = 15.0,
 ) -> list[dict[str, Any]]:
     params: dict[str, Any] = {
         "query": query,
@@ -812,7 +823,7 @@ def fetch_olx_raw(
     if max_price is not None:
         params["filter_float_price:to"] = max_price
     url = f"{OLX_API_BASE}/?{urllib.parse.urlencode(params)}"
-    resp = fetch_url(url, allow_private=allow_private)
+    resp = fetch_url(url, allow_private=allow_private, timeout=timeout)
     parsed = parse_json_doc(resp.body.decode("utf-8", errors="replace"))
     data = parsed.get("data") or {}
     items = data.get("data") if isinstance(data, dict) else None
@@ -1254,12 +1265,13 @@ def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[s
             currency=args.currency,
             sort_by=args.sort,
             allow_private=args.allow_private,
+            timeout=args.timeout,
         )
         rows: list[dict[str, Any]] = []
         for it in raw:
             try:
                 row = _parse_olx_item(it, max_desc_chars=desc_chars)
-                row["q"] = query
+                row["query"] = query
                 rows.append(row)
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
@@ -1275,14 +1287,14 @@ def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[s
             html_url = f"{OLX_HTML_SEARCH_BASE}/q-{slug}/"
             if qparams:
                 html_url += "?" + urllib.parse.urlencode(qparams)
-            hresp = fetch_url(html_url, allow_private=args.allow_private)
+            hresp = fetch_url(html_url, allow_private=args.allow_private, timeout=args.timeout)
             rows = parse_olx_html_search(
                 hresp.body.decode("utf-8", errors="replace"),
                 base_url=hresp.final_url,
                 max_desc_chars=desc_chars,
             )[: args.limit]
             for r in rows:
-                r["q"] = query
+                r["query"] = query
             return rows
         raise
 
@@ -1359,7 +1371,7 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
             p = f"{r['p']}{r['cur']}" if r.get("p") is not None else "n/a"
             cells = [str(r.get("id", "")), p, str(r.get("cat_id") or ""), r.get("st", ""), _tsv_cell(r.get("c", "")), _tsv_cell(r.get("t", "")), _tsv_cell(r.get("u", ""))]
             if multi:
-                cells.insert(0, _tsv_cell(r.get("q", "")))
+                cells.insert(0, _tsv_cell(r.get("query", "")))
             print("\t".join(cells))
     elif args.format == "json-pretty":
         payload = {"results": out, "errors": errors} if (errors and multi) else out
@@ -1387,6 +1399,13 @@ def cmd_cache_purge(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="web_agent_tool", description="Autonomous token-efficient web parser CLI for AI agents.")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    # Compatibility aliases for the OLX GPU agent. They are handled by main()
+    # through olx_agent_tool.main(); they are listed here so both CLIs share
+    # discoverable --help output.
+    sub.add_parser("search", help="OLX listing search (GPU-agent compatibility).")
+    sub.add_parser("detail", help="OLX listing detail (GPU-agent compatibility).")
+    sub.add_parser("gpu-watch", help="Preset GPU watchlist (GPU-agent compatibility).")
 
     f = sub.add_parser("fetch", help="Fetch and parse any HTTP(S) URL (or '-' for stdin URL list).")
     f.add_argument("url")
@@ -1428,7 +1447,8 @@ def build_parser() -> argparse.ArgumentParser:
     so.add_argument("--skip-promoted", action="store_true")
     so.add_argument("--include-desc", action="store_true")
     so.add_argument("--desc-chars", type=int, default=200)
-    so.add_argument("--cache-db", default=None)
+    so.add_argument("--cache-db", "--db", dest="cache_db", default=None)
+    so.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout seconds.")
     so.add_argument("--only-new", action="store_true")
     so.add_argument("--format", choices=["tsv", "json", "json-pretty"], default="tsv")
     so.add_argument("--allow-private", action="store_true", help=argparse.SUPPRESS)
@@ -1450,6 +1470,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("search", "detail", "gpu-watch"):
+        import olx_agent_tool
+        return olx_agent_tool.main()
     parser = build_parser()
     args = parser.parse_args()
     try:

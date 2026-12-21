@@ -1203,7 +1203,7 @@ def test_search_olx_batch_json_array_argument(monkeypatch, capsys):
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", '["q1", "q2"]', "--format", "json", "--concurrency", "2"])
     assert rc == 0
     rows = json.loads(out)
-    assert [r["q"] for r in rows] == ["q1", "q2"]
+    assert [r["query"] for r in rows] == ["q1", "q2"]
     assert len(calls) == 2
 
 
@@ -1213,7 +1213,7 @@ def test_search_olx_batch_stdin_lines(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO("q1\nq2\n"))
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "-", "--format", "json", "--concurrency", "2"])
     assert rc == 0
-    assert [r["q"] for r in json.loads(out)] == ["q1", "q2"]
+    assert [r["query"] for r in json.loads(out)] == ["q1", "q2"]
     assert len(calls) == 2
 
 
@@ -1223,7 +1223,7 @@ def test_search_olx_batch_stdin_json_array(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO('["q1", "q2"]'))
     rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "-", "--format", "json", "--concurrency", "2"])
     assert rc == 0
-    assert [r["q"] for r in json.loads(out)] == ["q1", "q2"]
+    assert [r["query"] for r in json.loads(out)] == ["q1", "q2"]
 
 
 def test_search_olx_duplicate_queries_are_merged(monkeypatch, capsys):
@@ -1562,3 +1562,17 @@ def test_tool_error_to_dict_includes_status():
     err = wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
     assert err.to_dict() == {"error_code": "HTTP_403", "message": "denied", "http_status": 403}
     assert wat.ToolError("X", "y").to_dict() == {"error_code": "X", "message": "y"}
+
+
+def test_search_olx_db_alias_and_timeout_forwarded(monkeypatch, capsys, tmp_path):
+    db_path = str(tmp_path / "alias.db")
+    fake, calls = _fake_fetch_url(_api_routes(default_items=[_olx_item(1)]))
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys,
+        ["search-olx", "q", "--db", db_path, "--timeout", "2.5", "--format", "json"],
+    )
+    assert rc == 0
+    assert len(json.loads(out)) == 1
+    assert calls[0]["timeout"] == 2.5
+    assert (tmp_path / "alias.db").exists()
