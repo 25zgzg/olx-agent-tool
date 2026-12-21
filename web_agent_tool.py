@@ -742,7 +742,7 @@ _ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.IGNORECASE | re.DOTALL)
 _SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.IGNORECASE | re.DOTALL)
 _ATTR_RE = re.compile(r"""([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
-_OLX_LOCALE_PATH_RE = re.compile(r"^/d/([A-Za-z]{2})/obyavlenie(/.*)?$")
+_OLX_LOCALE_PATH_RE = re.compile(r"^/d/([A-Za-z]{2})/obyavlenie(/.*)?$", re.IGNORECASE)
 _TRACKING_PARAMS = {
     "utm_source",
     "utm_medium",
@@ -787,7 +787,7 @@ def normalize_olx_url(url: str) -> str:
     m = _OLX_LOCALE_PATH_RE.match(parts.path)
     if not m:
         return url
-    path = f"/{m.group(1)}/obyavlenie{m.group(2) or ''}"
+    path = f"/{m.group(1).lower()}/obyavlenie{m.group(2) or ''}"
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
@@ -1084,7 +1084,7 @@ def parse_olx_html_search(
     rows: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     seen_urls: set[str] = set()
-    base_norm = normalize_url(base_url)
+    base_norm = clean_olx_url(normalize_olx_url(normalize_url(base_url)))
 
     def _dedup_key(oid: Any, url: str, title: str, price: Any) -> str:
         if oid is not None and str(oid).strip():
@@ -1250,11 +1250,11 @@ def parse_olx_html_search(
 
 def cmd_detail_olx(args: argparse.Namespace) -> int:
     target = args.target.strip()
-    is_url = target.startswith(("http://", "https://"))
+    is_url = target.lower().startswith(("http://", "https://"))
     api_err: ToolError | None = None
 
     if not is_url:
-        if not target.isdigit():
+        if not (target.isascii() and target.isdigit()):
             raise ToolError(
                 "INVALID_INPUT",
                 f"detail-olx target must be a numeric offer ID or an http(s) URL, got: {target!r}",
@@ -1450,11 +1450,20 @@ def cmd_facets_olx(args: argparse.Namespace) -> int:
             continue
         cat = it.get("category")
         cid = cat.get("id") if isinstance(cat, dict) else None
-        if cid is None:
+        # Strict: only a real int (not bool) or an ASCII-digit string (spaces stripped) counts.
+        if isinstance(cid, bool):
             continue
-        try:
-            cid_int = int(cid)
-        except (TypeError, ValueError):
+        if isinstance(cid, int):
+            cid_int = cid
+        elif isinstance(cid, str):
+            s = cid.strip()
+            if not (s.isascii() and s.isdigit()):
+                continue
+            try:
+                cid_int = int(s)
+            except (TypeError, ValueError, OverflowError):
+                continue
+        else:
             continue
         counts[cid_int] += 1
         sample_titles.setdefault(cid_int, str(it.get("title") or "").strip()[:60])

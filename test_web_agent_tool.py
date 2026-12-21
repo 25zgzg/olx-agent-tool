@@ -1517,7 +1517,10 @@ def test_detail_olx_respects_max_chars(monkeypatch, capsys):
     assert desc.endswith("…")
 
 
-@pytest.mark.parametrize("target", ["abc", "", "12a", "-5", "https:/olx.ua/x"])
+@pytest.mark.parametrize(
+    "target",
+    ["abc", "", "12a", "-5", "https:/olx.ua/x", "²", "١٢", "１２"],
+)
 def test_detail_olx_rejects_non_numeric_non_url_target(monkeypatch, capsys, target):
     fake, calls = _fake_fetch_url(_api_routes(default_items=[_olx_item(1)]))
     monkeypatch.setattr(wat, "fetch_url", fake)
@@ -1597,6 +1600,14 @@ def test_facets_olx_skips_non_int_category_id_and_bad_items(monkeypatch, capsys)
         {"id": 6, "title": "Good gpu", "category": {"id": 1554}},
         {"id": 7, "title": "Second good gpu", "category": {"id": 1554}},
         {"id": 8, "title": "Other gpu", "category": {"id": 1580}},
+        {"id": 9, "title": "Bool true cat", "category": {"id": True}},
+        {"id": 10, "title": "Bool false cat", "category": {"id": False}},
+        {"id": 11, "title": "Float cat", "category": {"id": 1554.9}},
+        {"id": 12, "title": "Arabic digits cat", "category": {"id": "١٢"}},
+        {"id": 13, "title": "Underscore cat", "category": {"id": "1_000"}},
+        {"id": 14, "title": "Spaced str cat", "category": {"id": " 12 "}},
+        {"id": 15, "title": "Inf float cat", "category": {"id": float("inf")}},
+        {"id": 16, "title": "Huge float cat", "category": {"id": 1e308}},
     ]
     fake, _ = _fake_fetch_url([(wat.OLX_API_BASE, _fetch_resp(json.dumps({"data": items}), "application/json"))])
     monkeypatch.setattr(wat, "fetch_url", fake)
@@ -1606,20 +1617,42 @@ def test_facets_olx_skips_non_int_category_id_and_bad_items(monkeypatch, capsys)
     assert json.loads(out) == [
         {"cat_id": 1554, "count": 2, "sample": "Good gpu"},
         {"cat_id": 1580, "count": 1, "sample": "Other gpu"},
+        {"cat_id": 12, "count": 1, "sample": "Spaced str cat"},
     ]
+
+
+def test_facets_olx_rejects_bool_and_float_category_ids(monkeypatch, capsys):
+    items = [
+        {"id": 1, "title": "Bool true", "category": {"id": True}},
+        {"id": 2, "title": "Bool false", "category": {"id": False}},
+        {"id": 3, "title": "Float", "category": {"id": 1554.9}},
+        {"id": 4, "title": "Inf", "category": {"id": float("inf")}},
+        {"id": 5, "title": "Huge float", "category": {"id": 1e308}},
+        {"id": 6, "title": "Arabic digits", "category": {"id": "١٢"}},
+        {"id": 7, "title": "Underscore", "category": {"id": "1_000"}},
+        {"id": 8, "title": "Plus sign", "category": {"id": "+12"}},
+    ]
+    fake, _ = _fake_fetch_url([(wat.OLX_API_BASE, _fetch_resp(json.dumps({"data": items}), "application/json"))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["facets-olx", "gpu", "--format", "json"])
+    assert rc == 0
+    assert "Traceback" not in err
+    assert json.loads(out) == []
 
 
 def test_facets_olx_tsv_survives_non_int_category_id(monkeypatch, capsys):
     items = [
         {"id": 1, "title": "Bad", "category": {"id": "abc"}},
         {"id": 2, "title": "Good", "category": {"id": "1554"}},
+        {"id": 3, "title": "Bool", "category": {"id": True}},
+        {"id": 4, "title": "Spaced", "category": {"id": " 12 "}},
     ]
     fake, _ = _fake_fetch_url([(wat.OLX_API_BASE, _fetch_resp(json.dumps({"data": items}), "application/json"))])
     monkeypatch.setattr(wat, "fetch_url", fake)
     rc, out, err = _run_cli(monkeypatch, capsys, ["facets-olx", "gpu"])
     assert rc == 0
     assert "Traceback" not in err
-    assert out.splitlines() == ["cat_id\tcount\tsample", "1554\t1\tGood"]
+    assert out.splitlines() == ["cat_id\tcount\tsample", "1554\t1\tGood", "12\t1\tSpaced"]
 
 
 def test_facets_olx_all_items_invalid_outputs_empty(monkeypatch, capsys):
@@ -2195,6 +2228,14 @@ def test_stats_only_multi_query_tsv_prints_single_total_line(monkeypatch, capsys
             "https://www.olx.ua/uk/obyavlenie/tesla-p40-24gb-ID11UZjS.html",
         ),
         (
+            "https://www.olx.ua/d/UK/obyavlenie/x.html",
+            "https://www.olx.ua/uk/obyavlenie/x.html",
+        ),
+        (
+            "https://www.olx.ua/d/Uk/Obyavlenie/X.html",
+            "https://www.olx.ua/uk/obyavlenie/X.html",
+        ),
+        (
             "https://www.olx.ua/d/ru/obyavlenie/card.html?page=2#frag",
             "https://www.olx.ua/ru/obyavlenie/card.html?page=2#frag",
         ),
@@ -2346,3 +2387,53 @@ def test_normalize_olx_url_search_tsv_cells(monkeypatch, capsys):
     cells = out.splitlines()[1].split("\t")
     assert cells[6] == "https://www.olx.ua/uk/obyavlenie/tesla-p40-ID11UZjS.html"
     assert cells[7] == "ID11UZjS"
+
+
+def test_parse_olx_html_search_base_url_is_normalized_and_cleaned():
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "No URL entry", "offers": {"price": 100}}},
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    base_url = "https://www.olx.ua/d/uk/obyavlenie/x-ID1.html?utm_source=x&page=2#frag"
+    rows = wat.parse_olx_html_search(html, base_url=base_url)
+    assert len(rows) == 1
+    u = rows[0]["u"]
+    assert u == "https://www.olx.ua/uk/obyavlenie/x-ID1.html?page=2"
+    assert "/d/" not in u
+    assert "utm_source" not in u and "#" not in u
+    assert rows[0]["code"] == "ID1"
+    assert rows[0]["search_url"] == "https://www.olx.ua/uk/list/q-ID1/"
+
+
+def test_parse_olx_html_search_base_url_uppercase_locale_is_lowercased():
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "No URL entry", "offers": {"price": 100}}},
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    base_url = "https://www.olx.ua/d/UK/Obyavlenie/x-ID7.html?fbclid=z"
+    rows = wat.parse_olx_html_search(html, base_url=base_url)
+    assert len(rows) == 1
+    assert rows[0]["u"] == "https://www.olx.ua/uk/obyavlenie/x-ID7.html"
+    assert rows[0]["code"] == "ID7"
+
+
+def test_detail_olx_uppercase_https_scheme_is_url(monkeypatch, capsys):
+    url = "HTTPS://www.olx.ua/uk/obyavlenie/card-IDTZDaN.html"
+    html = (
+        '<html><head><meta property="og:title" content="Plain">'
+        '<meta property="og:description" content="Txt"></head><body>x</body></html>'
+    )
+    fake, calls = _fake_fetch_url([("HTTPS://", _fetch_resp(html, "text/html", url=url))])
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["detail-olx", url])
+    assert rc == 0
+    row = json.loads(out)
+    assert row["u"] == "https://www.olx.ua/uk/obyavlenie/card-IDTZDaN.html"
+    assert row["code"] == "IDTZDaN"
+    assert [c["url"] for c in calls] == [url]
