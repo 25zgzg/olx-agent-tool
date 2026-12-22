@@ -951,3 +951,379 @@ def test_review_legacy_blacklist_bandwidth_units():
     assert not legacy.DEFAULT_BLACKLIST_RE.search("download 8 GB/s")
     assert not legacy.DEFAULT_BLACKLIST_RE.search("швидкість 8ГБ/с")
     assert not legacy.DEFAULT_BLACKLIST_RE.search("8 ГБ / сек")
+
+
+# ---------------------------------------------------------------------------
+# 8. Review gap-filling (feature/olx-tests-hardening)
+# ---------------------------------------------------------------------------
+
+class _HeadersStub:
+    """http.client.HTTPMessage stand-in: get_content_charset() plus dict-like get()."""
+
+    def __init__(self, charset=None, ctype=None):
+        self._charset = charset
+        self._ctype = ctype
+
+    def get_content_charset(self):
+        return self._charset
+
+    def get(self, name, default=None):
+        if name.lower() == "content-type" and self._ctype is not None:
+            return self._ctype
+        return default
+
+
+def test_review_charset_from_headers_none_and_empty():
+    assert wat._charset_from_headers(None) == ""
+    assert wat._charset_from_headers({}) == ""
+
+
+def test_review_charset_from_headers_message_object():
+    assert wat._charset_from_headers(_HeadersStub(charset="windows-1251")) == "windows-1251"
+    assert wat._charset_from_headers(_HeadersStub(charset=None, ctype="text/html; charset=windows-1251")) == "windows-1251"
+
+
+def test_review_charset_from_headers_quoted_and_extra_params():
+    assert wat._charset_from_headers({"Content-Type": 'text/html; charset="windows-1251"'}) == "windows-1251"
+    assert wat._charset_from_headers({"Content-Type": "text/html; charset=windows-1251; boundary=x"}) == "windows-1251"
+
+
+def test_review_charset_from_headers_bogus_returned_verbatim():
+    assert wat._charset_from_headers({"Content-Type": "text/html; charset=bogus-charset"}) == "bogus-charset"
+
+
+def test_review_charset_from_headers_dict_case_fallback():
+    # Primary lookup wins when the canonical key is present.
+    both = {"Content-Type": "text/html; charset=windows-1251", "content-type": "text/html; charset=koi8-r"}
+    assert wat._charset_from_headers(both) == "windows-1251"
+    # Lowercase-only dict falls back to the items() scan.
+    assert wat._charset_from_headers({"content-type": "text/html; charset=windows-1251"}) == "windows-1251"
+    assert wat._charset_from_headers({"content-type": "text/html"}) == ""
+
+
+def test_review_decode_body_empty_and_invalid_utf8():
+    assert wat._decode_body(b"", "") == ""
+    assert wat._decode_body(b"", "windows-1251") == ""
+    assert "\ufffd" in wat._decode_body(b"\xff\xfe", "")
+
+
+def test_review_decode_body_meta_sniff_cp1251():
+    body = '<meta http-equiv="Content-Type" content="text/html; charset=windows-1251"><p>Привіт</p>'.encode("windows-1251")
+    assert "Привіт" in wat._decode_body(body, "")
+
+
+def test_review_decode_body_declared_charset_wins_over_meta():
+    body = '<meta http-equiv="Content-Type" content="text/html; charset=windows-1251"><p>Привіт</p>'.encode("windows-1251")
+    decoded = wat._decode_body(body, "utf-8")
+    assert "Привіт" not in decoded
+    assert "\ufffd" in decoded
+
+
+def test_review_decode_body_idna_charset_falls_through_to_meta():
+    body = '<meta charset="windows-1251"><p>Привіт</p>'.encode("windows-1251")
+    charset = wat._charset_from_headers({"Content-Type": "text/html; charset=idna"})
+    assert charset == "idna"
+    assert "Привіт" in wat._decode_body(body, charset)
+
+
+def test_review_fetch_response_charset_field(monkeypatch):
+    resp = wat.FetchResponse(
+        url="https://example.com/",
+        final_url="https://example.com/",
+        status=200,
+        content_type="text/html",
+        body=b"",
+        elapsed_ms=1.0,
+    )
+    assert resp.charset == ""
+
+    body_1251 = '<meta charset="windows-1251"><p>Привіт</p>'.encode("windows-1251")
+    # Header without charset: only <meta> carries it, so FetchResponse.charset stays empty.
+    _install_opener(monkeypatch, lambda req, _t: FakeResponse(body_1251, headers={"Content-Type": "text/html"}))
+    assert wat.fetch_url("https://example.com/").charset == ""
+
+    _install_opener(
+        monkeypatch,
+        lambda req, _t: FakeResponse(body_1251, headers={"Content-Type": "text/html; charset=windows-1251"}),
+    )
+    assert wat.fetch_url("https://example.com/").charset == "windows-1251"
+
+
+def test_review_recovered_db_is_usable(tmp_path):
+    path = tmp_path / "corrupt.db"
+    path.write_bytes(b"not a sqlite database file at all")
+    db = wat.CacheDB(path)
+    try:
+        assert db.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        db.set_cache("k1", "https://example.com/", {"ok": True}, ttl=60)
+        assert db.get_cache("k1") == {"ok": True}
+        assert db.get_cache("missing") is None
+    finally:
+        db.close()
+
+
+def test_review_cache_db_looks_like_corruption():
+    assert wat.CacheDB._looks_like_corruption(sqlite3.DatabaseError("file is not a database")) is True
+    assert wat.CacheDB._looks_like_corruption(sqlite3.DatabaseError("malformed disk image")) is True
+    assert wat.CacheDB._looks_like_corruption(sqlite3.OperationalError("database is locked")) is False
+
+
+def test_review_bot_blocked_bare_captcha_on_200_is_allowed(monkeypatch):
+    body = b"<html><body>captcha</body></html>"
+    _install_opener(monkeypatch, lambda req, _t: FakeResponse(body, headers={"Content-Type": "text/html"}))
+    resp = wat.fetch_url("https://example.com/", retries=0)
+    assert resp.status == 200
+    assert resp.body == body
+
+
+def test_review_bot_blocked_cf_mitigated_on_200(monkeypatch):
+    _install_opener(
+        monkeypatch,
+        lambda req, _t: FakeResponse(
+            b"<html><body>ok</body></html>",
+            headers={"Content-Type": "text/html", "cf-mitigated": "challenge"},
+        ),
+    )
+    with pytest.raises(wat.ToolError) as ei:
+        wat.fetch_url("https://example.com/", retries=0)
+    assert ei.value.code == "BOT_BLOCKED"
+    assert ei.value.exit_code == wat.EXIT_BOT_BLOCK
+
+
+@pytest.mark.parametrize("code", [403, 429, 503])
+def test_review_bot_blocked_bare_captcha_on_error_status(monkeypatch, code):
+    def handler(req, _t):
+        return urllib.error.HTTPError(
+            req.full_url, code, "x", {"Content-Type": "text/html"}, io.BytesIO(b"captcha")
+        )
+
+    _install_opener(monkeypatch, handler)
+    with pytest.raises(wat.ToolError) as ei:
+        wat.fetch_url("https://example.com/", retries=0)
+    assert ei.value.code == "BOT_BLOCKED"
+    assert ei.value.exit_code == wat.EXIT_BOT_BLOCK
+
+
+def test_review_bot_blocked_retries_before_giving_up(monkeypatch):
+    def handler(req, _t):
+        return urllib.error.HTTPError(
+            req.full_url, 503, "x", {"Content-Type": "text/html"}, io.BytesIO(b"captcha")
+        )
+
+    opener = _install_opener(monkeypatch, handler)
+    with pytest.raises(wat.ToolError) as ei:
+        wat.fetch_url("https://example.com/", retries=2)
+    assert ei.value.code == "BOT_BLOCKED"
+    assert len(opener.requests) == 3
+
+
+@pytest.mark.parametrize("sub", [["detail-olx", "123"], ["facets-olx", "gpu"]], ids=["detail", "facets"])
+@pytest.mark.parametrize("value", ["0", "-1", "inf", "-inf", "nan"])
+def test_review_detail_facets_timeout_edges(monkeypatch, capsys, sub, value):
+    rc, _, err = _run_wat(monkeypatch, capsys, [*sub, "--timeout", value])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert json.loads(err)["error_code"] == "INVALID_INPUT"
+
+
+@pytest.mark.parametrize("sub", [["detail-olx", "123"], ["facets-olx", "gpu"]], ids=["detail", "facets"])
+def test_review_detail_facets_timeout_non_numeric(monkeypatch, capsys, sub):
+    rc, _, err = _run_wat(monkeypatch, capsys, [*sub, "--timeout", "abc"])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    payload = json.loads(err)
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert "--timeout" in payload["message"]
+
+
+def test_review_detail_facets_timeout_passthrough(monkeypatch, capsys):
+    seen: list = []
+
+    def fake_fetch(url, **kw):
+        seen.append(kw.get("timeout"))
+        raise wat.ToolError("HTTP_404", "stop", wat.EXIT_ERROR, status=404)
+
+    monkeypatch.setattr(wat, "fetch_url", fake_fetch)
+
+    rc, _, _ = _run_wat(monkeypatch, capsys, ["detail-olx", "123", "--timeout", "2.5"])
+    assert rc == wat.EXIT_ERROR
+    assert seen[-1] == 2.5
+
+    rc, _, _ = _run_wat(monkeypatch, capsys, ["facets-olx", "gpu", "--timeout", "3.5"])
+    assert rc == wat.EXIT_ERROR
+    assert seen[-1] == 3.5
+
+
+@pytest.mark.parametrize("price", ["inf", "1e400", "nan", float("inf"), float("nan")])
+def test_review_itemlist_price_edges(price):
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {
+                "item": {
+                    "@type": "Product",
+                    "url": "https://www.olx.ua/d/uk/obyavlenie/x-1-ID1.html",
+                    "name": "Edge",
+                    "sku": "1",
+                    "offers": {"price": price, "priceCurrency": "UAH"},
+                }
+            }
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    rows = wat.parse_olx_html_search(html, base_url="https://www.olx.ua/uk/list/q-x/")
+    assert len(rows) == 1
+    assert rows[0]["p"] is None
+    assert rows[0]["cur"] == "UAH"
+    assert rows[0]["t"] == "Edge"
+
+
+@pytest.mark.parametrize("price", ["1e400", "nan", float("inf"), float("nan")])
+def test_review_detail_jsonld_price_edges(price):
+    url = "https://www.olx.ua/d/uk/obyavlenie/p-9-ID9.html"
+    obj = {"@type": "Product", "name": "Edge", "sku": "9", "offers": {"price": price, "url": url}}
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    row = wat.parse_olx_html_detail(html, url=url)
+    assert row["p"] is None
+    assert row["id"] == 9
+    assert row["t"] == "Edge"
+
+
+def test_review_fetch_multiurl_error_order_reversed(monkeypatch, capsys):
+    urls = [f"https://example.com/{i}" for i in range(5)]
+    # Index 4 finishes first, index 0 last: errors (0, 2, 4) and results must still be URL-ordered.
+    delays = {0: 0.4, 1: 0.05, 2: 0.3, 3: 0.15, 4: 0.0}
+
+    def fake_fetch(url, **kw):
+        idx = int(url.rsplit("/", 1)[1])
+        threading.Event().wait(delays[idx])
+        if idx % 2 == 0:
+            raise wat.ToolError("HTTP_500", f"boom-{idx}", wat.EXIT_ERROR, status=500)
+        return _fetch_resp(f"<main><p>ok-{idx}</p></main>", url=url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake_fetch)
+    rc, out, _ = _run_wat(monkeypatch, capsys, ["fetch", *urls, "--concurrency", "5", "--format", "json"])
+    payload = json.loads(out)
+    assert [e["url"] for e in payload["errors"]] == [urls[0], urls[2], urls[4]]
+    assert [r["url"] for r in payload["results"]] == [urls[1], urls[3]]
+    assert rc == 0
+
+
+def test_review_search_must_match_invalid_regex(monkeypatch, capsys):
+    rc, _, err = _run_wat(monkeypatch, capsys, ["search-olx", "gpu", "--must-match", "[unclosed"])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    payload = json.loads(err)
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert "Invalid regex" in payload["message"]
+
+
+def test_review_parse_html_malformed_attributes():
+    doc = wat.parse_html(
+        '<html><head><link rel="canonical" href="http://[bad"></head>'
+        '<body><img src="http://[bad"><img src="https://example.com/ok.png"></body></html>',
+        base_url="https://example.com/",
+    )
+    assert doc["meta"].get("canonical") in (None, "")
+    assert [img["src"] for img in doc["images"]] == ["https://example.com/ok.png"]
+
+
+def test_review_fetch_cache_concurrency_barrier(monkeypatch, capsys, tmp_path):
+    urls = [f"https://example.com/{i}" for i in range(4)]
+    barrier = threading.Barrier(4)
+    thread_ids: list[int] = []
+    calls: list[str] = []
+
+    def fake_fetch(url, **kw):
+        calls.append(url)
+        thread_ids.append(threading.get_ident())
+        barrier.wait(timeout=5)  # only completes if all 4 workers really run concurrently
+        return _fetch_resp(f"<main><p>body-{url.rsplit('/', 1)[1]}</p></main>", url=url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake_fetch)
+    argv = [
+        "fetch",
+        *urls,
+        "--concurrency",
+        "4",
+        "--cache-db",
+        str(tmp_path / "cache.db"),
+        "--ttl",
+        "60",
+        "--format",
+        "json",
+    ]
+
+    rc, out, _ = _run_wat(monkeypatch, capsys, argv)
+    assert rc == 0
+    payload = json.loads(out)
+    assert [r["url"] for r in payload["results"]] == urls
+    assert len(set(thread_ids)) == 4
+    assert len(calls) == 4
+
+    conn = sqlite3.connect(str(tmp_path / "cache.db"))
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 4
+    finally:
+        conn.close()
+
+    # Second run: every URL is served from the TTL cache, fetch_url is not called again.
+    rc, out, _ = _run_wat(monkeypatch, capsys, argv)
+    assert rc == 0
+    payload = json.loads(out)
+    assert [r["url"] for r in payload["results"]] == urls
+    assert all(r["cached"] is True for r in payload["results"])
+    assert len(calls) == 4
+
+
+def test_review_legacy_apply_dedup_drop_chain(tmp_path):
+    conn = legacy.init_db(tmp_path / "d.db")
+    try:
+        o1 = legacy.parse_offer(
+            {"id": 7, "title": "GPU", "params": [{"key": "price", "value": {"value": 5000, "currency": "UAH"}}]}
+        )
+        assert legacy.apply_dedup(conn, [o1], only_new=False)[0].status == "new"
+        o2 = legacy.parse_offer({"id": 7, "title": "GPU", "params": []})
+        legacy.apply_dedup(conn, [o2], only_new=False)
+        assert conn.execute("SELECT last_price FROM seen_offers WHERE id=7").fetchone()[0] == 5000
+
+        o3 = legacy.parse_offer(
+            {"id": 7, "title": "GPU", "params": [{"key": "price", "value": {"value": 4000, "currency": "UAH"}}]}
+        )
+        res = legacy.apply_dedup(conn, [o3], only_new=False)
+        assert res[0].status == "drop(5000->4000)"
+        assert conn.execute("SELECT last_price FROM seen_offers WHERE id=7").fetchone()[0] == 4000
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("body", [b"", b"{broken", b"[]", b'\xff\xfe{"a":1}'], ids=["empty", "broken", "non-dict", "bad-utf8"])
+def test_review_legacy_http_get_json_single_call(monkeypatch, body):
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req)
+        return FakeResponse(body)
+
+    monkeypatch.setattr(legacy.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(RuntimeError):
+        legacy.http_get_json("https://example.com/api")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("raw_price", [float("inf"), float("nan"), "inf", None])
+def test_review_legacy_parse_offer_non_finite_price(raw_price):
+    item = {
+        "id": 11,
+        "title": "GPU",
+        "params": [{"key": "price", "value": {"value": raw_price, "currency": "UAH"}}],
+    }
+    offer = legacy.parse_offer(item)
+    assert offer.price is None
+    assert offer.to_compact_dict()["p"] == "n/a"
+    assert offer.to_tsv_line().split("\t")[1] == "n/a"
+
+
+def test_review_legacy_blacklist_blocks_bare_8gb():
+    assert legacy.DEFAULT_BLACKLIST_RE.search("8ГБ")
+    assert legacy.DEFAULT_BLACKLIST_RE.search("Відеокарта 8ГБ GDDR6")
+    assert not legacy.DEFAULT_BLACKLIST_RE.search("8ГБ/с")
+    assert not legacy.DEFAULT_BLACKLIST_RE.search("8 ГБ / сек")
+    assert not legacy.DEFAULT_BLACKLIST_RE.search("8 GB/s")
