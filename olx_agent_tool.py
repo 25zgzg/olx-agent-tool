@@ -311,7 +311,7 @@ def apply_dedup(conn: sqlite3.Connection, offers: list[Offer], only_new: bool) -
     out: list[Offer] = []
     for offer in offers:
         cur = conn.execute(
-            "SELECT last_price FROM seen_offers WHERE id = ?", (offer.id,)
+            "SELECT last_price, currency FROM seen_offers WHERE id = ?", (offer.id,)
         ).fetchone()
         if cur is None:
             offer.status = "new"
@@ -324,18 +324,29 @@ def apply_dedup(conn: sqlite3.Connection, offers: list[Offer], only_new: bool) -
             )
             out.append(offer)
         else:
-            prev_price = cur[0]
-            if offer.price is not None and prev_price is not None and offer.price < prev_price:
-                offer.status = f"drop({prev_price}->{offer.price})"
-                out.append(offer)
-            else:
+            prev_price, prev_currency = cur
+            currency_changed = (prev_currency or "").upper() != (offer.currency or "").upper()
+            if offer.price is not None and currency_changed:
+                # 10000 UAH -> 500 USD is a currency switch, not a price drop: reset baseline.
                 offer.status = "seen"
                 if not only_new:
                     out.append(offer)
-            conn.execute(
-                "UPDATE seen_offers SET last_price = COALESCE(?, last_price), last_seen_ts = ? WHERE id = ?",
-                (offer.price, now, offer.id),
-            )
+                conn.execute(
+                    "UPDATE seen_offers SET last_price = ?, currency = ?, last_seen_ts = ? WHERE id = ?",
+                    (offer.price, offer.currency, now, offer.id),
+                )
+            else:
+                if offer.price is not None and prev_price is not None and offer.price < prev_price:
+                    offer.status = f"drop({prev_price}->{offer.price})"
+                    out.append(offer)
+                else:
+                    offer.status = "seen"
+                    if not only_new:
+                        out.append(offer)
+                conn.execute(
+                    "UPDATE seen_offers SET last_price = COALESCE(?, last_price), last_seen_ts = ? WHERE id = ?",
+                    (offer.price, now, offer.id),
+                )
     conn.commit()
     return out
 
@@ -346,22 +357,29 @@ def filter_offers(
     must_match_re: re.Pattern[str] | None,
     skip_promoted: bool,
     max_price: int | None = None,
+    min_price: int | None = None,
+    currency: str = "UAH",
 ) -> list[Offer]:
     kept: list[Offer] = []
     seen_ids: set[int] = set()
     for o in offers:
         if o.id in seen_ids:
             continue
-        seen_ids.add(o.id)
         if skip_promoted and o.promoted:
             continue
-        if max_price is not None and o.price is not None and o.price > max_price:
-            continue
+        # Price bounds apply only to offers in the requested currency (case-insensitive):
+        # a 500 USD listing must not be judged against UAH bounds and vice versa.
+        if o.price is not None and str(o.currency or currency).upper() == str(currency).upper():
+            if max_price is not None and o.price > max_price:
+                continue
+            if min_price is not None and o.price < min_price:
+                continue
         haystack = f"{o.title} {o.description}"
         if exclude_re and exclude_re.search(haystack):
             continue
         if must_match_re and not must_match_re.search(haystack):
             continue
+        seen_ids.add(o.id)
         kept.append(o)
     return kept
 
@@ -400,7 +418,15 @@ def cmd_search(args: argparse.Namespace) -> int:
         must_re = re.compile(args.must_match, re.IGNORECASE) if args.must_match else None
     except re.error as e:
         raise RuntimeError(f"Invalid regex: {e}") from e
-    offers = filter_offers(offers, exclude_re, must_re, args.skip_promoted, args.max_price)
+    offers = filter_offers(
+        offers,
+        exclude_re,
+        must_re,
+        args.skip_promoted,
+        args.max_price,
+        min_price=args.min_price,
+        currency=args.currency,
+    )
 
     if args.db:
         conn = init_db(Path(args.db))

@@ -36,6 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
@@ -92,6 +93,34 @@ class ToolError(RuntimeError):
         if self.status is not None:
             out["http_status"] = self.status
         return out
+
+
+# Deferred warnings (e.g. corrupt-cache recovery) are merged into the single stderr JSON
+# diagnostics line by the CLI emitters instead of being printed eagerly.
+_PENDING_WARNINGS_LOCK = threading.Lock()
+_PENDING_WARNINGS: list[str] = []
+
+
+def _record_pending_warning(message: str) -> None:
+    with _PENDING_WARNINGS_LOCK:
+        _PENDING_WARNINGS.append(message)
+
+
+def _drain_pending_warnings() -> list[str]:
+    with _PENDING_WARNINGS_LOCK:
+        if not _PENDING_WARNINGS:
+            return []
+        warnings = list(_PENDING_WARNINGS)
+        _PENDING_WARNINGS.clear()
+        return warnings
+
+
+def _merge_pending_warnings(payload: dict[str, Any], warnings: list[str] | None = None) -> dict[str, Any]:
+    merged = list(warnings or [])
+    merged.extend(_drain_pending_warnings())
+    if not merged:
+        return payload
+    return {**payload, "warnings": merged}
 
 
 # ---------------------------------------------------------------------------
@@ -192,16 +221,44 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         self.allow_private = allow_private
         self.hops = 0
         self.visited: set[str] = set()
+        self._prevalidated_target: str | None = None
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self.hops += 1
         if self.hops > self.max_redirects:
             raise ToolError("TOO_MANY_REDIRECTS", f"Exceeded {self.max_redirects} redirects", EXIT_ERROR, status=code)
-        target = validate_url(newurl, allow_private=self.allow_private)
+        prevalidated = self._prevalidated_target
+        self._prevalidated_target = None
+        if prevalidated is not None and _safe_normalize_url(newurl) == prevalidated:
+            target = prevalidated
+        else:
+            target = validate_url(newurl, allow_private=self.allow_private)
         if target in self.visited:
             raise ToolError("REDIRECT_LOOP", f"Redirect loop detected at {target}", EXIT_ERROR, status=code)
         self.visited.add(target)
         return super().redirect_request(req, fp, code, msg, headers, target)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        # stdlib rejects non-http(s)/ftp Location values with a plain HTTPError before reaching
+        # redirect_request(); validate the target ourselves so the CLI gets INVALID_SCHEME/exit 2.
+        self._prevalidated_target = None
+        if headers is not None and "location" in headers:
+            location = headers["location"]
+        elif headers is not None and "uri" in headers:
+            location = headers["uri"]
+        else:
+            return super().http_error_302(req, fp, code, msg, headers)
+        try:
+            target = urllib.parse.urljoin(req.full_url, str(location).strip())
+        except ValueError as e:
+            raise ToolError("INVALID_URL", f"Malformed redirect Location {location!r}: {e}", EXIT_BLOCKED_INPUT) from e
+        self._prevalidated_target = validate_url(target, allow_private=self.allow_private)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +313,7 @@ def _decode_body(body: bytes, declared_charset: str = "") -> str:
     if enc:
         try:
             return body.decode(enc, errors="replace")
-        except (LookupError, UnicodeError):
+        except (LookupError, UnicodeError, ValueError):
             pass
     m = _META_CHARSET_RE.search(body[:4096])
     if m:
@@ -264,9 +321,100 @@ def _decode_body(body: bytes, declared_charset: str = "") -> str:
         if sniffed:
             try:
                 return body.decode(sniffed, errors="replace")
-            except (LookupError, UnicodeError):
+            except (LookupError, UnicodeError, ValueError):
                 pass
     return body.decode("utf-8", errors="replace")
+
+
+def _inflate_limited(data: bytes, wbits: int, max_bytes: int, status: int | None, label: str) -> bytes:
+    """Inflate one zlib/deflate stream while enforcing `max_bytes` on the decompressed size."""
+    out = bytearray()
+    try:
+        dec = zlib.decompressobj(wbits)
+        buf = data
+        while True:
+            piece = dec.decompress(buf, max_bytes - len(out) + 1)
+            out.extend(piece)
+            if len(out) > max_bytes:
+                raise ToolError(
+                    "RESPONSE_TOO_LARGE",
+                    f"Decompressed response exceeded max_bytes={max_bytes}",
+                    EXIT_ERROR,
+                    status=status,
+                )
+            buf = dec.unconsumed_tail
+            if not buf:
+                break
+        out.extend(dec.flush())
+    except zlib.error as e:
+        raise ToolError("NETWORK_ERROR", f"Corrupt {label} response body: {e}", EXIT_ERROR, status=status) from e
+    if len(out) > max_bytes:
+        raise ToolError(
+            "RESPONSE_TOO_LARGE",
+            f"Decompressed response exceeded max_bytes={max_bytes}",
+            EXIT_ERROR,
+            status=status,
+        )
+    if not dec.eof:
+        raise ToolError("NETWORK_ERROR", f"Incomplete {label} response body", EXIT_ERROR, status=status)
+    return bytes(out)
+
+
+def _gunzip_limited(data: bytes, max_bytes: int, status: int | None) -> bytes:
+    """Gunzip (possibly multi-member) with a hard cap on the decompressed size."""
+    out = bytearray()
+    buf = data
+    while True:
+        try:
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            while True:
+                piece = dec.decompress(buf, max_bytes - len(out) + 1)
+                out.extend(piece)
+                if len(out) > max_bytes:
+                    raise ToolError(
+                        "RESPONSE_TOO_LARGE",
+                        f"Decompressed response exceeded max_bytes={max_bytes}",
+                        EXIT_ERROR,
+                        status=status,
+                    )
+                buf = dec.unconsumed_tail
+                if not buf:
+                    break
+            out.extend(dec.flush())
+        except zlib.error as e:
+            raise ToolError("NETWORK_ERROR", f"Corrupt gzip response body: {e}", EXIT_ERROR, status=status) from e
+        if len(out) > max_bytes:
+            raise ToolError(
+                "RESPONSE_TOO_LARGE",
+                f"Decompressed response exceeded max_bytes={max_bytes}",
+                EXIT_ERROR,
+                status=status,
+            )
+        if not dec.eof:
+            raise ToolError("NETWORK_ERROR", "Incomplete gzip response body", EXIT_ERROR, status=status)
+        buf = dec.unused_data
+        if not buf:
+            break
+    return bytes(out)
+
+
+def _decompress_body(body: bytes, content_encoding: str, max_bytes: int, status: int | None) -> bytes:
+    if not body:
+        return body
+    encodings = [e.strip().lower() for e in (content_encoding or "").split(",") if e.strip()]
+    out = body
+    for enc in reversed(encodings):
+        if enc in ("gzip", "x-gzip"):
+            out = _gunzip_limited(out, max_bytes, status)
+        elif enc == "deflate":
+            try:
+                out = _inflate_limited(out, zlib.MAX_WBITS, max_bytes, status, "deflate")
+            except ToolError as e:
+                if e.code != "NETWORK_ERROR":
+                    raise
+                # Some servers send raw deflate without the zlib wrapper.
+                out = _inflate_limited(out, -zlib.MAX_WBITS, max_bytes, status, "deflate")
+    return out
 
 
 def fetch_url(
@@ -311,8 +459,11 @@ def fetch_url(
                         EXIT_ERROR,
                         status=resp.status,
                     )
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 hdr = resp.headers if resp.headers is not None else {}
+                content_encoding = str(hdr.get("Content-Encoding") or "").strip()
+                if content_encoding:
+                    raw = _decompress_body(raw, content_encoding, max_bytes, int(resp.status))
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 ctype = (hdr.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 charset = _charset_from_headers(hdr)
                 # Check anti-bot challenge in body if HTML
@@ -753,7 +904,16 @@ class CacheDB:
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.RLock()
-        self.conn = self._open_or_recover()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as e:
+            raise ToolError("CACHE_ERROR", f"Cannot create cache directory for {path}: {e}", EXIT_ERROR) from e
+        try:
+            self.conn = self._open_or_recover()
+        except ToolError:
+            raise
+        except sqlite3.Error as e:
+            raise ToolError("CACHE_ERROR", f"Cannot open cache database {path}: {e}", EXIT_ERROR) from e
 
     def _connect_and_init(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=10.0, check_same_thread=False)
@@ -813,11 +973,31 @@ class CacheDB:
                         continue
                     raise
                 break
-        for suffix in ("", "-wal", "-shm"):
+        backup: Path | None = None
+        if self.path.exists():
+            ts = int(time.time() * 1_000_000)
+            backup = Path(f"{self.path}.corrupt.{ts}")
+            counter = 1
+            while backup.exists():
+                backup = Path(f"{self.path}.corrupt.{ts}.{counter}")
+                counter += 1
+            try:
+                self.path.replace(backup)
+            except OSError:
+                try:
+                    backup.write_bytes(self.path.read_bytes())
+                    self.path.unlink(missing_ok=True)
+                except OSError:
+                    backup = None
+        for suffix in ("-wal", "-shm"):
             try:
                 Path(str(self.path) + suffix).unlink(missing_ok=True)
             except OSError:
                 pass
+        if backup is not None:
+            _record_pending_warning(f"cache_corrupted_recovered: corrupt cache database backed up to {backup}")
+        else:
+            _record_pending_warning("cache_corrupted_recovered: corrupt cache database reset")
         return self._connect_and_init()
 
     def get_cache(self, key: str, now: int | None = None) -> dict[str, Any] | None:
@@ -873,7 +1053,9 @@ class CacheDB:
     ) -> str:
         with self._lock:
             now = int(time.time())
-            row = self.conn.execute("SELECT last_price FROM seen_items WHERE id = ?", (item_id,)).fetchone()
+            row = self.conn.execute(
+                "SELECT last_price, currency FROM seen_items WHERE id = ?", (item_id,)
+            ).fetchone()
             if row is None:
                 self.conn.execute(
                     "INSERT INTO seen_items (id, source, title, last_price, currency, url, first_seen_ts, last_seen_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -882,7 +1064,17 @@ class CacheDB:
                 if commit:
                     self.conn.commit()
                 return "new"
-            prev = row[0]
+            prev, prev_currency = row
+            currency_changed = (prev_currency or "").upper() != (currency or "").upper()
+            if price is not None and currency_changed:
+                # 10000 UAH -> 500 USD is not a price drop: reset the baseline and the currency.
+                self.conn.execute(
+                    "UPDATE seen_items SET last_price=?, currency=?, last_seen_ts=? WHERE id=?",
+                    (price, currency, now, item_id),
+                )
+                if commit:
+                    self.conn.commit()
+                return "seen"
             self.conn.execute(
                 # COALESCE: a listing without a price (e.g. HTML-link fallback) must not erase the stored price.
                 "UPDATE seen_items SET last_price=COALESCE(?, last_price), last_seen_ts=? WHERE id=?",
@@ -1682,7 +1874,11 @@ def process_one_url(
     images_limit: int = 0,
     drop_jsonld: bool = False,
 ) -> dict[str, Any]:
-    cache_key = hashlib.sha256(f"{method}:{url}:{body_bytes or b''}".encode("utf-8")).hexdigest()
+    try:
+        normalized_url = normalize_url(url)
+    except (ValueError, AttributeError):
+        normalized_url = url
+    cache_key = hashlib.sha256(f"{method}:{normalized_url}:{body_bytes or b''}".encode("utf-8")).hexdigest()
     if cache_db and ttl > 0:
         cached = cache_db.get_cache(cache_key)
         if cached is not None:
@@ -1706,12 +1902,26 @@ def process_one_url(
         allow_private=allow_private,
     )
     text = _decode_body(resp.body, getattr(resp, "charset", ""))
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
     ctype = resp.content_type
     t_parse = time.perf_counter()
 
-    if ctype == "application/json" or text.lstrip().startswith(("{", "[")):
+    is_json_ctype = ctype == "application/json" or ctype.endswith("+json")
+    is_xml_ctype = ctype in ("application/xml", "text/xml") or ctype.endswith("+xml")
+    if is_json_ctype:
         doc = parse_json_doc(text)
-    elif ctype in ("application/xml", "text/xml") or text.lstrip().startswith("<?xml"):
+    elif is_xml_ctype:
+        doc = parse_xml_doc(text)
+    elif text.lstrip().startswith(("{", "[")):
+        try:
+            doc = parse_json_doc(text)
+        except ToolError as e:
+            if e.code != "INVALID_JSON":
+                raise
+            # Non-JSON content types often start with '[' / '{' as plain prose (logs, warnings).
+            doc = parse_html(text, base_url=resp.final_url)
+    elif text.lstrip().startswith("<?xml"):
         doc = parse_xml_doc(text)
     else:
         # Parse the FULL doc: list limits, the text cap and field projection are per-call output
@@ -1808,7 +2018,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                     errors.append(err_item)
                     outcomes[i] = (None, err_item)
                     if len(urls) == 1:
-                        print(json.dumps(e.to_dict(), ensure_ascii=False), file=sys.stderr)
+                        print(json.dumps(_merge_pending_warnings(e.to_dict()), ensure_ascii=False), file=sys.stderr)
                         return e.exit_code
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -1850,7 +2060,11 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         else:
             print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
         if errors and args.format == "tsv" and len(urls) > 1:
-            print(json.dumps({"errors": errors}, ensure_ascii=False), file=sys.stderr)
+            print(json.dumps(_merge_pending_warnings({"errors": errors}), ensure_ascii=False), file=sys.stderr)
+        else:
+            pending = _drain_pending_warnings()
+            if pending:
+                print(json.dumps({"warnings": pending}, ensure_ascii=False), file=sys.stderr)
         return EXIT_ERROR if (errors and not results) else EXIT_OK
     finally:
         if cache_db:
@@ -1925,10 +2139,11 @@ def _parse_batch_queries(raw_args: list[str]) -> list[str]:
 
 
 def compute_price_stats(offers: list[dict[str, Any]], currency: str = "UAH") -> dict[str, Any]:
+    target_currency = str(currency or "").upper()
     prices = sorted(
         int(o["p"])
         for o in offers
-        if o.get("p") is not None and (o.get("cur") or currency) == currency
+        if o.get("p") is not None and str(o.get("cur") or currency or "").upper() == target_currency
     )
     # Only hashable scalar category IDs are counted (a malformed list/dict cat_id must not crash Counter).
     cats = dict(
@@ -2053,23 +2268,28 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
                 rid = row.get("id")
                 if rid in seen_ids:
                     continue
-                seen_ids.add(rid)
                 if args.skip_promoted and row.get("promo"):
                     continue
-                if args.max_price is not None and row.get("p") is not None and row["p"] > args.max_price:
-                    continue
+                price = row.get("p")
+                row_currency = row.get("cur") or args.currency
+                if price is not None and str(row_currency).upper() == str(args.currency).upper():
+                    if args.min_price is not None and price < args.min_price:
+                        continue
+                    if args.max_price is not None and price > args.max_price:
+                        continue
                 hay = f"{row.get('t', '')} {row.get('desc', '')}"
                 if exc_re and exc_re.search(hay):
                     continue
                 if must_re and not must_re.search(hay):
                     continue
+                seen_ids.add(rid)
                 if cache_db:
                     st = cache_db.track_item(
                         f"olx:{rid}",
                         "olx.ua",
                         row.get("t", ""),
                         row.get("p"),
-                        row.get("cur", "UAH"),
+                        str(row_currency),
                         row.get("u", ""),
                         commit=False,
                     )
@@ -2092,9 +2312,13 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
     def _emit_diagnostics() -> None:
         """One stderr JSON line for everything the model must not miss (stdout stays pure TSV/JSON)."""
         diag: dict[str, Any] = {}
+        warnings: list[str] = []
         # Anchor-link fallback rows carry no price/city at all.
         if any(r.get("source") == "html_links_fallback" for r in out):
-            diag["warnings"] = [_LINKS_FALLBACK_WARNING]
+            warnings.append(_LINKS_FALLBACK_WARNING)
+        warnings.extend(_drain_pending_warnings())
+        if warnings:
+            diag["warnings"] = warnings
         if errors:
             diag["errors"] = errors
         if diag:
@@ -2109,10 +2333,12 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
             if summary_mode:
                 top_rows: list[dict[str, Any]] = []
                 if summary_top > 0:
+                    target_currency = str(args.currency or "").upper()
                     priced = [
                         r
                         for r in rows
-                        if r.get("p") is not None and (r.get("cur") or args.currency) == args.currency
+                        if r.get("p") is not None
+                        and str(r.get("cur") or args.currency or "").upper() == target_currency
                     ]
                     priced.sort(key=lambda r: r["p"])  # stable: ties keep original order
                     top_rows = [
@@ -2188,7 +2414,12 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_purge(args: argparse.Namespace) -> int:
-    db = CacheDB(Path(args.cache_db))
+    path = Path(args.cache_db)
+    if not path.exists():
+        # Never create an empty DB just to report 0 deleted rows.
+        print(json.dumps({"deleted_expired": 0, "missing": True}))
+        return EXIT_OK
+    db = CacheDB(path)
     try:
         deleted = db.purge_expired()
         print(json.dumps({"deleted_expired": deleted}))
@@ -2299,11 +2530,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    _drain_pending_warnings()  # drop warnings left over from earlier in-process CacheDB use
     try:
-        return args.func(args)
+        rc = args.func(args)
     except ToolError as e:
-        print(json.dumps(e.to_dict(), ensure_ascii=False), file=sys.stderr)
+        print(json.dumps(_merge_pending_warnings(e.to_dict()), ensure_ascii=False), file=sys.stderr)
         return e.exit_code
+    pending = _drain_pending_warnings()
+    if pending:
+        print(json.dumps({"warnings": pending}, ensure_ascii=False), file=sys.stderr)
+    return rc
 
 
 if __name__ == "__main__":

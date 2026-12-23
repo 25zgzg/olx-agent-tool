@@ -1051,3 +1051,84 @@ def test_cli_detail_bad_int_is_json_error(monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().err.strip())
     assert payload["error_code"] == "INVALID_INPUT"
     assert "offer_id" in payload["message"]
+
+
+# --------------------------------------------------------------------------- #
+# Review round 2: currency-aware dedup and price bounds
+# --------------------------------------------------------------------------- #
+def test_apply_dedup_currency_change_is_not_a_drop(tmp_path):
+    conn = init_db(tmp_path / "cache.db")
+    try:
+        first = apply_dedup(conn, [make_offer(id=1, price=10000, currency="UAH")], only_new=False)
+        assert [o.status for o in first] == ["new"]
+
+        switched = apply_dedup(conn, [make_offer(id=1, price=500, currency="USD")], only_new=False)
+        assert [o.status for o in switched] == ["seen"]
+        row = conn.execute("SELECT last_price, currency FROM seen_offers WHERE id = 1").fetchone()
+        assert row == (500, "USD")
+
+        dropped = apply_dedup(conn, [make_offer(id=1, price=450, currency="usd")], only_new=False)
+        assert [o.status for o in dropped] == ["drop(500->450)"]
+    finally:
+        conn.close()
+
+
+def test_apply_dedup_currency_change_is_seen_for_only_new(tmp_path):
+    conn = init_db(tmp_path / "cache.db")
+    try:
+        apply_dedup(conn, [make_offer(id=1, price=10000, currency="UAH")], only_new=False)
+        assert apply_dedup(conn, [make_offer(id=1, price=500, currency="USD")], only_new=True) == []
+        assert apply_dedup(conn, [make_offer(id=1, price=400, currency="USD")], only_new=True)[0].status == "drop(500->400)"
+    finally:
+        conn.close()
+
+
+def test_filter_offers_price_bounds_only_match_requested_currency():
+    offers = [
+        make_offer(id=1, price=100, currency="UAH"),
+        make_offer(id=2, price=1500, currency="uah"),
+        make_offer(id=3, price=3000, currency="UAH"),
+        make_offer(id=4, price=500, currency="USD"),
+        make_offer(id=5, price=None, currency="UAH"),
+    ]
+    kept = filter_offers(
+        offers,
+        None,
+        None,
+        skip_promoted=False,
+        max_price=2000,
+        min_price=1000,
+        currency="UAH",
+    )
+    assert [o.id for o in kept] == [2, 4, 5]
+
+
+def test_filter_offers_dedup_does_not_burn_id_on_filtered_first_row():
+    promoted_first = [make_offer(id=1, promoted=True), make_offer(id=1)]
+    assert [o.id for o in filter_offers(promoted_first, None, None, skip_promoted=True)] == [1]
+
+    excluded_first = [make_offer(id=2, title="Кулер"), make_offer(id=2, title="RTX 3090 24GB")]
+    kept = filter_offers(excluded_first, DEFAULT_BLACKLIST_RE, None, skip_promoted=False)
+    assert [o.id for o in kept] == [2]
+
+
+def test_cli_search_local_min_max_currency_aware(monkeypatch, capsys):
+    def fake_json(url, **kwargs):
+        return {
+            "data": [
+                api_item(offer_id="1", price=100, currency="UAH"),
+                api_item(offer_id="2", price=1500, currency="UAH"),
+                api_item(offer_id="3", price=500, currency="USD"),
+            ]
+        }
+
+    monkeypatch.setattr(olx_agent_tool, "http_get_json", fake_json)
+    assert (
+        run_main(
+            monkeypatch,
+            ["search", "gpu", "--min-price", "1000", "--max-price", "2000", "--currency", "UAH", "--format", "json"],
+        )
+        == 0
+    )
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["id"] for r in rows] == [2, 3]

@@ -13,6 +13,7 @@ single-line JSON error object on stderr.
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -444,3 +446,197 @@ def test_cli_redirect_loop_exit_1(start_server):
     assert proc.returncode == wat.EXIT_ERROR
     err = single_json_line(proc.stderr)
     assert err["error_code"] == "REDIRECT_LOOP"
+
+
+# ---------------------------------------------------------------------------
+# Regression: decompression, BOM handling, non-http redirect schemes
+# ---------------------------------------------------------------------------
+
+def _raw_deflate(data: bytes) -> bytes:
+    comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    return comp.compress(data) + comp.flush()
+
+
+@pytest.mark.parametrize(
+    "encoding,compress",
+    [
+        ("gzip", gzip.compress),
+        ("x-gzip", gzip.compress),
+        ("deflate", zlib.compress),
+        ("deflate", _raw_deflate),
+    ],
+    ids=["gzip", "x-gzip", "deflate-zlib", "deflate-raw"],
+)
+def test_content_encodings_are_decompressed(start_server, encoding, compress):
+    body = b"<html><head><title>Encoded Page</title></head><body><main><p>decoded body</p></main></body></html>"
+    base = start_server({
+        "/enc": RouteSpec(
+            body=compress(body),
+            headers={"Content-Type": "text/html", "Content-Encoding": encoding},
+        ),
+    })
+
+    resp = wat.fetch_url(f"{base}/enc", allow_private=True, retries=0)
+
+    assert resp.body == body
+    assert resp.content_type == "text/html"
+
+
+def test_gzip_page_reaches_cli_title_and_text(start_server):
+    html_body = b"<html><head><title>Gzip Page</title></head><body><main><p>hello gzip</p></main></body></html>"
+    base = start_server({
+        "/gz": RouteSpec(
+            body=gzip.compress(html_body),
+            headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
+        ),
+    })
+
+    proc = run_cli("fetch", f"{base}/gz", "--allow-private", "--format", "json")
+
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["data"]["title"] == "Gzip Page"
+    assert "hello gzip" in payload["data"]["text"]
+
+
+def test_multimember_gzip_body_is_fully_decompressed(start_server):
+    part1 = b"<html><main><p>" + b"first-" * 100
+    part2 = b"second-" * 100 + b"</p></main></html>"
+    base = start_server({
+        "/multi": RouteSpec(
+            body=gzip.compress(part1) + gzip.compress(part2),
+            headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
+        ),
+    })
+
+    resp = wat.fetch_url(f"{base}/multi", allow_private=True, retries=0)
+
+    assert resp.body == part1 + part2
+
+
+def test_content_encoding_gzip_with_chunked_token_is_decompressed(start_server):
+    body = b"<html><main><p>gzip then chunked token</p></main></html>"
+    base = start_server({
+        "/gzchunk": RouteSpec(
+            body=gzip.compress(body),
+            headers={"Content-Type": "text/html", "Content-Encoding": "gzip, chunked"},
+        ),
+    })
+
+    resp = wat.fetch_url(f"{base}/gzchunk", allow_private=True, retries=0)
+
+    assert resp.body == body
+
+
+def test_truncated_gzip_body_raises_tool_error(start_server):
+    compressed = gzip.compress(b"<html><main><p>" + b"x" * 500 + b"</p></main></html>")[:-8]
+    base = start_server({
+        "/trunc": RouteSpec(
+            body=compressed,
+            headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
+        ),
+    })
+
+    with pytest.raises(wat.ToolError) as excinfo:
+        wat.fetch_url(f"{base}/trunc", allow_private=True, retries=0)
+
+    assert excinfo.value.code == "NETWORK_ERROR"
+
+
+def test_empty_gzip_body_returns_empty_response(start_server):
+    base = start_server({
+        "/emptygz": RouteSpec(
+            body=b"",
+            headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+        ),
+    })
+
+    resp = wat.fetch_url(f"{base}/emptygz", allow_private=True, retries=0)
+
+    assert resp.status == 200
+    assert resp.body == b""
+
+
+def test_gzip_bomb_hits_decompressed_max_bytes(start_server):
+    bomb = gzip.compress(b"A" * 200_000)
+    assert len(bomb) < 1000  # raw compressed body passes the wire cap, decompressed body must not
+    base = start_server({
+        "/bomb": RouteSpec(
+            body=bomb,
+            headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+        ),
+    })
+
+    with pytest.raises(wat.ToolError) as excinfo:
+        wat.fetch_url(f"{base}/bomb", allow_private=True, retries=0, max_bytes=1000)
+
+    assert excinfo.value.code == "RESPONSE_TOO_LARGE"
+
+
+def test_corrupt_gzip_body_raises_tool_error(start_server):
+    base = start_server({
+        "/badgz": RouteSpec(
+            body=b"\x1f\x8b\x08\x00not really gzip data",
+            headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+        ),
+    })
+
+    with pytest.raises(wat.ToolError) as excinfo:
+        wat.fetch_url(f"{base}/badgz", allow_private=True, retries=0)
+    assert excinfo.value.code == "NETWORK_ERROR"
+
+    proc = run_cli("fetch", f"{base}/badgz", "--allow-private")
+    assert proc.returncode == wat.EXIT_ERROR
+    err = single_json_line(proc.stderr)
+    assert err["error_code"] == "NETWORK_ERROR"
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["file:///etc/passwd", "data:text/html,x", "javascript:alert(1)", "gopher://example.com/"],
+)
+def test_redirect_non_http_scheme_is_invalid_scheme(start_server, location):
+    base = start_server({"/redir": RouteSpec(302, location=location)})
+
+    with pytest.raises(wat.ToolError) as excinfo:
+        wat.fetch_url(f"{base}/redir", allow_private=True, retries=0)
+
+    assert excinfo.value.code == "INVALID_SCHEME"
+    assert excinfo.value.exit_code == wat.EXIT_BLOCKED_INPUT
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_redirect_all_30x_codes_validate_location_scheme(start_server, code):
+    base = start_server({"/r": RouteSpec(code, location="file:///etc/passwd")})
+
+    with pytest.raises(wat.ToolError) as excinfo:
+        wat.fetch_url(f"{base}/r", allow_private=True, retries=0)
+
+    assert excinfo.value.code == "INVALID_SCHEME"
+    assert excinfo.value.exit_code == wat.EXIT_BLOCKED_INPUT
+
+
+def test_cli_redirect_to_file_scheme_exit_2(start_server):
+    base = start_server({"/redir-file": RouteSpec(302, location="file:///etc/passwd")})
+
+    proc = run_cli("fetch", f"{base}/redir-file", "--allow-private")
+
+    assert proc.returncode == wat.EXIT_BLOCKED_INPUT
+    err = single_json_line(proc.stderr)
+    assert err["error_code"] == "INVALID_SCHEME"
+
+
+def test_bom_prefixed_json_response_parsed(start_server):
+    base = start_server({
+        "/bom": RouteSpec(
+            body=b'\xef\xbb\xbf{"a": 1}',
+            headers={"Content-Type": "application/json"},
+        ),
+    })
+
+    proc = run_cli("fetch", f"{base}/bom", "--allow-private", "--format", "json")
+
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["data"]["type"] == "json"
+    assert payload["data"]["data"] == {"a": 1}

@@ -947,10 +947,6 @@ def test_fuzz_parse_olx_html_detail_invariants():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: _decode_body raises ValueError('embedded null character') when declared charset contains NUL",
-)
 def test_fuzz_decode_body_never_raises():
     rng = _rng()
     n = 0

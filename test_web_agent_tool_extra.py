@@ -1327,3 +1327,352 @@ def test_review_legacy_blacklist_blocks_bare_8gb():
     assert not legacy.DEFAULT_BLACKLIST_RE.search("8ГБ/с")
     assert not legacy.DEFAULT_BLACKLIST_RE.search("8 ГБ / сек")
     assert not legacy.DEFAULT_BLACKLIST_RE.search("8 GB/s")
+
+
+# ---------------------------------------------------------------------------
+# 9. Second review round regression tests (bugs 1, 3, 4, 5, 6, 8, 9)
+# ---------------------------------------------------------------------------
+
+def _process_kwargs(url: str, cache_db=None, ttl: int = 0) -> dict:
+    return dict(
+        url=url,
+        method="GET",
+        body_bytes=None,
+        timeout=5.0,
+        retries=0,
+        max_bytes=1024 * 1024,
+        max_chars=4000,
+        fields=None,
+        cache_db=cache_db,
+        ttl=ttl,
+        allow_private=False,
+    )
+
+
+def test_bug_decode_body_nul_charset_falls_back():
+    assert wat._decode_body("Привіт".encode("utf-8"), "utf\x00-8") == "Привіт"
+    body = '<meta charset="windows-1251"><p>Привіт</p>'.encode("windows-1251")
+    assert "Привіт" in wat._decode_body(body, "utf\x00-8")
+
+
+def test_bug_track_item_currency_change_is_not_a_drop(tmp_path):
+    db = wat.CacheDB(tmp_path / "c.db")
+    try:
+        assert db.track_item("olx:1", "olx.ua", "GPU", 10000, "UAH", "u") == "new"
+        assert db.track_item("olx:1", "olx.ua", "GPU", 500, "USD", "u") == "seen"
+        row = db.conn.execute("SELECT last_price, currency FROM seen_items WHERE id = 'olx:1'").fetchone()
+        assert row == (500, "USD")
+        # Same currency after the switch: a real drop is still reported against the new baseline.
+        assert db.track_item("olx:1", "olx.ua", "GPU", 450, "usd", "u") == "drop(500->450)"
+
+        # A missing price must not rewrite the currency baseline either.
+        assert db.track_item("olx:2", "olx.ua", "GPU", 10000, "UAH", "u") == "new"
+        assert db.track_item("olx:2", "olx.ua", "GPU", None, "USD", "u") == "seen"
+        row2 = db.conn.execute("SELECT last_price, currency FROM seen_items WHERE id = 'olx:2'").fetchone()
+        assert row2 == (10000, "UAH")
+    finally:
+        db.close()
+
+
+def test_bug_search_olx_seen_ids_added_after_filters(monkeypatch, capsys):
+    q1 = [
+        _olx_item(1, title="Promo duplicate", promo=True),
+        _olx_item(2, title="Overpriced duplicate", price=9999),
+        _olx_item(3, title="EXCLUDE duplicate", price=1000),
+    ]
+    q2 = [
+        _olx_item(1, title="Organic 1", price=100),
+        _olx_item(2, title="Organic 2", price=100),
+        _olx_item(3, title="Organic 3", price=100),
+    ]
+
+    def fake(url, **kw):
+        items = q1 if "query=first" in url else q2
+        return _fetch_resp(json.dumps({"data": items}), "application/json", url=url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, _ = _run_wat(
+        monkeypatch, capsys,
+        ["search-olx", "first", "second", "--skip-promoted", "--max-price", "5000", "--exclude", "exclude", "--format", "json"],
+    )
+    assert rc == 0
+    rows = json.loads(out)
+    assert [r["id"] for r in rows] == [1, 2, 3]
+    assert all(r["query"] == "second" for r in rows)
+    assert [r["t"] for r in rows] == ["Organic 1", "Organic 2", "Organic 3"]
+
+
+def test_bug_search_olx_local_min_max_currency_aware(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="UAH 100", price=100, currency="UAH"),
+        _olx_item(2, title="UAH 900", price=900, currency="UAH"),
+        _olx_item(3, title="UAH 1500", price=1500, currency="uah"),
+        _olx_item(4, title="UAH 3000", price=3000, currency="UAH"),
+        _olx_item(5, title="USD 500", price=500, currency="USD"),
+        _olx_item(6, title="No price", price=None),
+    ]
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp(json.dumps({"data": items}), "application/json", url=u))
+
+    rc, out, _ = _run_wat(
+        monkeypatch, capsys,
+        ["search-olx", "gpu", "--min-price", "1000", "--max-price", "2000", "--currency", "UAH", "--format", "json"],
+    )
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)] == [3, 5, 6]
+
+    # With --currency USD the UAH rows are untouched, while the USD row is bounded locally.
+    rc, out, _ = _run_wat(
+        monkeypatch, capsys,
+        ["search-olx", "gpu", "--min-price", "1000", "--max-price", "2000", "--currency", "USD", "--format", "json"],
+    )
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)] == [1, 2, 3, 4, 6]
+
+
+@pytest.mark.parametrize(
+    "ctype,body",
+    [
+        ("text/plain", "[WARN] server started"),
+        ("text/html", "{not json prose}"),
+    ],
+)
+def test_bug_process_one_url_non_json_bracket_body_falls_back_to_html(monkeypatch, ctype, body):
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp(body, ctype, url=u))
+    result = wat.process_one_url(**_process_kwargs("https://example.com/log"))
+    assert result["data"]["type"] == "html"
+    token = "WARN" if "WARN" in body else "not json prose"
+    assert token in result["data"]["text"]
+
+
+def test_bug_process_one_url_bom_and_suffix_content_types(monkeypatch):
+    cases = [
+        (b'\xef\xbb\xbf{"a": 1}', "application/json", "json"),
+        (b'\xef\xbb\xbf{"a": 1}', "application/ld+json", "json"),
+        (b'\xef\xbb\xbf{"a": 1}', "application/problem+json", "json"),
+        (b'\xef\xbb\xbf<?xml version="1.0"?><root/>', "text/plain", "xml"),
+        (b"<root><a>1</a></root>", "application/atom+xml", "xml"),
+    ]
+    for body, ctype, expected in cases:
+        monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp(body, ctype, url=u))
+        result = wat.process_one_url(**_process_kwargs("https://example.com/doc"))
+        assert result["data"]["type"] == expected, (ctype, result["data"])
+
+
+def test_bug_process_one_url_invalid_json_ctype_still_raises(monkeypatch):
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp("{not json", "application/json", url=u))
+    with pytest.raises(wat.ToolError) as ei:
+        wat.process_one_url(**_process_kwargs("https://example.com/bad"))
+    assert ei.value.code == "INVALID_JSON"
+
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp("{not json", "application/ld+json", url=u))
+    with pytest.raises(wat.ToolError) as ei2:
+        wat.process_one_url(**_process_kwargs("https://example.com/bad2"))
+    assert ei2.value.code == "INVALID_JSON"
+
+
+def test_bug_process_one_url_cache_key_normalizes_url(monkeypatch, tmp_path):
+    calls: list[str] = []
+
+    def fake(u, **kw):
+        calls.append(u)
+        return _fetch_resp("<main><p>body</p></main>", url=u)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    db = wat.CacheDB(tmp_path / "cache.db")
+    try:
+        first = wat.process_one_url(**_process_kwargs("https://Example.COM:443/p#frag1", cache_db=db, ttl=60))
+        assert first["cached"] is False
+        same = wat.process_one_url(**_process_kwargs("https://example.com/p#frag2", cache_db=db, ttl=60))
+        assert same["cached"] is True
+        assert len(calls) == 1
+
+        query = wat.process_one_url(**_process_kwargs("https://example.com/p?x=1", cache_db=db, ttl=60))
+        path = wat.process_one_url(**_process_kwargs("https://example.com/other", cache_db=db, ttl=60))
+        assert query["cached"] is False and path["cached"] is False
+        assert len(calls) == 3
+    finally:
+        db.close()
+
+
+def test_bug_cache_db_creates_missing_parent_directory(tmp_path):
+    path = tmp_path / "data" / "nested" / "cache.db"
+    assert not path.parent.exists()
+    db = wat.CacheDB(path)
+    try:
+        assert db.track_item("olx:1", "olx.ua", "T", 100, "UAH", "u") == "new"
+        assert path.exists()
+    finally:
+        db.close()
+
+
+def test_bug_cache_db_unusable_path_raises_tool_error(tmp_path):
+    path = tmp_path / "is_a_directory"
+    path.mkdir()
+    with pytest.raises(wat.ToolError) as ei:
+        wat.CacheDB(path)
+    assert ei.value.code == "CACHE_ERROR"
+    assert ei.value.exit_code == wat.EXIT_ERROR
+
+
+def test_bug_cli_unusable_cache_db_is_json_error(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "dbdir"
+    path.mkdir()
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp("<main><p>x</p></main>", url=u))
+    rc, out, err = _run_wat(
+        monkeypatch, capsys,
+        ["fetch", "https://example.com/", "--cache-db", str(path), "--ttl", "60"],
+    )
+    assert rc == wat.EXIT_ERROR
+    assert out == ""
+    assert json.loads(err)["error_code"] == "CACHE_ERROR"
+
+
+def test_bug_cache_purge_missing_path_reports_and_creates_nothing(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "data" / "missing.db"
+    rc, out, err = _run_wat(monkeypatch, capsys, ["cache-purge", "--cache-db", str(path)])
+    assert rc == 0
+    assert err == ""
+    assert json.loads(out) == {"deleted_expired": 0, "missing": True}
+    assert not path.exists()
+    assert not path.parent.exists()
+
+
+def test_bug_cache_corruption_keeps_backup_and_defers_warning(tmp_path, capsys):
+    path = tmp_path / "broken.db"
+    path.write_bytes(b"not a sqlite database file")
+    db = wat.CacheDB(path)
+    try:
+        assert db.track_item("olx:1", "olx.ua", "T", 100, "UAH", "u") == "new"
+    finally:
+        db.close()
+    first_backups = set(tmp_path.glob("broken.db.corrupt.*"))
+    assert len(first_backups) == 1
+    assert next(iter(first_backups)).read_bytes() == b"not a sqlite database file"
+    assert capsys.readouterr().err == ""  # warning is deferred to the single stderr emitter
+
+    # A second recovery in the same second must not overwrite the first backup.
+    path.write_bytes(b"still not a sqlite database")
+    db2 = wat.CacheDB(path)
+    db2.close()
+    all_backups = set(tmp_path.glob("broken.db.corrupt.*"))
+    assert len(all_backups) == 2
+    assert first_backups < all_backups
+    assert next(iter(first_backups)).read_bytes() == b"not a sqlite database file"
+
+    warnings = wat._drain_pending_warnings()
+    assert len(warnings) == 2
+    assert all("corrupt" in w for w in warnings)
+
+
+def test_bug_cli_corrupt_cache_and_fetch_error_share_one_stderr_line(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "broken.db"
+    path.write_bytes(b"not a sqlite database file")
+    rc, out, err = _run_wat(
+        monkeypatch, capsys,
+        ["fetch", "http://127.0.0.1:1/", "--cache-db", str(path), "--ttl", "60"],
+    )
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert payload["error_code"] == "SSRF_BLOCKED"
+    assert any("corrupt" in w for w in payload["warnings"])
+
+
+def test_bug_cli_corrupt_cache_and_search_fallback_warning_share_one_line(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "broken.db"
+    path.write_bytes(b"not a sqlite database file")
+    html = '<html><body><a href="https://www.olx.ua/d/uk/obyavlenie/card-ID11Aa.html">Card</a></body></html>'
+
+    def fake(u, **kw):
+        if "/api/v1/offers/" in u:
+            raise wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
+        return _fetch_resp(html, "text/html", url=u)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_wat(
+        monkeypatch, capsys,
+        ["search-olx", "card", "--format", "json", "--cache-db", str(path)],
+    )
+    assert rc == 0
+    assert json.loads(out)
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert "errors" not in payload
+    assert wat._LINKS_FALLBACK_WARNING in payload["warnings"]
+    assert any("corrupt" in w for w in payload["warnings"])
+
+
+def test_bug_stats_currency_comparison_is_case_insensitive(monkeypatch, capsys):
+    items = [
+        _olx_item(1, title="Lower UAH", price=100, currency="uah"),
+        _olx_item(2, title="Upper UAH", price=500, currency="UAH"),
+        _olx_item(3, title="Lower USD", price=300, currency="usd"),
+    ]
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp(json.dumps({"data": items}), "application/json", url=u))
+    rc, out, _ = _run_wat(
+        monkeypatch, capsys,
+        ["search-olx", "gpu", "--summary", "--currency", "UAH", "--format", "json"],
+    )
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["count"] == 3
+    assert payload["priced"] == 2
+    assert payload["min"] == 100 and payload["max"] == 500
+    assert [r["id"] for r in payload["top"]] == [1, 2]
+
+
+def test_bug_process_one_url_non_json_body_only_downgrades_invalid_json(monkeypatch):
+    def raise_other(*a, **k):
+        raise wat.ToolError("EMPTY_JSON", "not a JSON decode failure")
+
+    monkeypatch.setattr(wat, "fetch_url", lambda u, **kw: _fetch_resp("[WARN] x", "text/plain", url=u))
+    monkeypatch.setattr(wat, "parse_json_doc", raise_other)
+    with pytest.raises(wat.ToolError) as ei:
+        wat.process_one_url(**_process_kwargs("https://example.com/x"))
+    assert ei.value.code == "EMPTY_JSON"
+
+
+def test_bug_search_olx_track_item_uses_requested_currency_for_null_cur(monkeypatch, capsys, tmp_path):
+    row = {
+        "id": 1,
+        "t": "Null currency",
+        "p": 100,
+        "cur": None,
+        "c": "",
+        "cat_id": None,
+        "cond": "",
+        "promo": False,
+        "biz": False,
+        "d": "",
+        "u": "https://www.olx.ua/uk/obyavlenie/x-ID1.html",
+        "code": "",
+        "search_url": "",
+    }
+    monkeypatch.setattr(wat, "_fetch_single_olx_query", lambda q, args: [dict(row)])
+    db_path = tmp_path / "c.db"
+    rc, out, _ = _run_wat(
+        monkeypatch, capsys,
+        ["search-olx", "gpu", "--currency", "USD", "--cache-db", str(db_path), "--format", "json"],
+    )
+    assert rc == 0
+    assert len(json.loads(out)) == 1
+    con = sqlite3.connect(str(db_path))
+    try:
+        assert con.execute("SELECT currency FROM seen_items WHERE id = 'olx:1'").fetchone()[0] == "USD"
+    finally:
+        con.close()
+
+
+def test_bug_cli_corrupt_cache_purge_warns_in_one_stderr_line(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "broken.db"
+    path.write_bytes(b"not a sqlite database file")
+    rc, out, err = _run_wat(monkeypatch, capsys, ["cache-purge", "--cache-db", str(path)])
+    assert rc == 0
+    assert json.loads(out) == {"deleted_expired": 0}
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert any("corrupt" in w for w in payload["warnings"])
