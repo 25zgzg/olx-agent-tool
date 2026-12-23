@@ -3,7 +3,7 @@
 Оновлено: 2026-12-23
 
 ## Де зупинились
-Гілка `feature/olx-tests-hardening` (від `dev` = `96a6862`), **не запушено, не змерджено**;
+Гілку `feature/olx-tests-hardening` (від `dev` = `96a6862`) змерджено ff у `dev` і запушено в `origin/dev` (`0dd2416`); локальна feature-гілка збережена;
 6 комітів: `7dc9cb7` (Крок A — прогалини покриття) → `15e80c2` (Крок 2 — `__PRERENDERED_STATE__`)
 → `f1a4ea5` (Крок 1 — 9 багів рев'ю) → Крок 2b — доки/скрипти (README, STATUS,
 `-Quick` 22 smoke, `legacy/`) → `8958872` (pre-merge: прибрано хардкод `HTTP 403` з тексту
@@ -129,7 +129,7 @@ olx 122 · web 240 · batch 48 · extra 181 · fixes 19 · fuzz 11 · http 41 ·
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
-- Гілка `feature/olx-tests-hardening` не запушена й не змерджена в `dev` — чекає рішення Nazar.
+- Гілку `feature/olx-tests-hardening` змерджено ff у `dev` і запушено в `origin/dev` (`0dd2416`); локальна feature-гілка не видалена.
 - Rust PoC повертає `INVALID_INPUT` замість `INVALID_SCHEME` (Python уже `INVALID_SCHEME`/exit 2).
 - `_url_is_promoted` — неоднозначність роздільника `-` (Крок 3).
 - Legacy-блеклист: `(?<![\d.,])` не ловить десяткові ємності (`"3.5 GB"`, `"1,5 ГБ"`) —
