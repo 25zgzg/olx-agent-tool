@@ -1345,6 +1345,20 @@ def _extract_prerendered_state(raw_html: str) -> dict[str, Any] | None:
     return state if isinstance(state, dict) else None
 
 
+def _prerendered_listing_meta(raw_html: str) -> tuple[int | None, int | None]:
+    """(`totalElements`, `totalPages`) of the embedded listing; None for each field that is absent/unusable."""
+    state = _extract_prerendered_state(raw_html)
+    listing = state.get("listing") if isinstance(state, dict) else None
+    listing = listing.get("listing") if isinstance(listing, dict) else None
+    if not isinstance(listing, dict):
+        return None, None
+    out: list[int | None] = []
+    for key in ("totalElements", "totalPages"):
+        value = listing.get(key)
+        out.append(value if isinstance(value, int) and not isinstance(value, bool) else None)
+    return out[0], out[1]
+
+
 def _prerendered_ad_to_olx_item(ad: dict[str, Any], base_url: str = "") -> dict[str, Any]:
     """Map one `__PRERENDERED_STATE__` ad dict onto the OLX API offer shape `_parse_olx_item` consumes."""
     price = ad.get("price") if isinstance(ad.get("price"), dict) else {}
@@ -1434,6 +1448,14 @@ def parse_olx_prerendered_state(
     return rows
 
 
+def _olx_api_total(metadata: Any) -> int | None:
+    """Total offer count from an OLX API `metadata` block (only `total_elements`; `total` is page-scoped)."""
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("total_elements")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def fetch_olx_raw(
     query: str,
     limit: int = 20,
@@ -1445,6 +1467,7 @@ def fetch_olx_raw(
     sort_by: str = "created_at:desc",
     allow_private: bool = False,
     timeout: float = 15.0,
+    _meta: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     params: dict[str, Any] = {
         "query": query,
@@ -1463,6 +1486,10 @@ def fetch_olx_raw(
     resp = fetch_url(url, allow_private=allow_private, timeout=timeout)
     parsed = parse_json_doc(resp.body.decode("utf-8", errors="replace"))
     data = parsed.get("data") or {}
+    if _meta is not None and isinstance(data, dict):
+        total = _olx_api_total(data.get("metadata"))
+        if total is not None:
+            _meta["total_available"] = total
     items = data.get("data") if isinstance(data, dict) else None
     return list(items) if isinstance(items, list) else []
 
@@ -2176,27 +2203,64 @@ def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[s
     needs_desc_for_filter = bool(getattr(args, "exclude", None) or getattr(args, "must_match", None))
     fetch_desc = include_desc or needs_desc_for_filter
     parse_desc_chars = desc_chars if include_desc else 0
+    # --limit is per page; --pages is capped by --max-pages so a typo cannot turn into a request burst.
+    limit_eff = min(max(args.limit, 1), 50)
+    pages = max(1, min(int(getattr(args, "pages", 1) or 1), int(getattr(args, "max_pages", 10) or 10)))
+    delay = float(getattr(args, "delay", 0.0) or 0.0)
+    recorder = getattr(args, "_olx_meta_recorder", None)
+
+    def _report(total_available: int | None, fetched: int, pages_fetched: int) -> None:
+        if callable(recorder):
+            recorder(query, {"total_available": total_available, "fetched": fetched, "pages_fetched": pages_fetched})
+
     try:
-        raw = fetch_olx_raw(
-            query=query,
-            limit=args.limit,
-            offset=args.offset,
-            category_id=args.category_id,
-            min_price=args.min_price,
-            max_price=args.max_price,
-            currency=args.currency,
-            sort_by=args.sort,
-            allow_private=args.allow_private,
-            timeout=args.timeout,
-        )
         rows: list[dict[str, Any]] = []
-        for it in raw:
+        seen_ids: set[Any] = set()
+        start_offset = max(args.offset, 0)
+        total_available: int | None = None
+        pages_fetched = 0
+        for page_idx in range(pages):
+            if page_idx > 0 and delay > 0:
+                time.sleep(delay)
+            offset = start_offset + page_idx * limit_eff
+            page_meta: dict[str, Any] = {}
             try:
-                row = _parse_olx_item(it, max_desc_chars=parse_desc_chars, include_desc=fetch_desc)
+                raw = fetch_olx_raw(
+                    query=query,
+                    limit=limit_eff,
+                    offset=offset,
+                    category_id=args.category_id,
+                    min_price=args.min_price,
+                    max_price=args.max_price,
+                    currency=args.currency,
+                    sort_by=args.sort,
+                    allow_private=args.allow_private,
+                    timeout=args.timeout,
+                    _meta=page_meta,
+                )
+            except ToolError as e:
+                if page_idx == 0:
+                    raise  # page 1 keeps today's behaviour: 403 -> HTML fallback, 500 -> error
+                _record_pending_warning(f"pagination stopped at page {page_idx + 1}: {e.code}")
+                break  # a later page failed: keep the rows already collected
+            pages_fetched += 1
+            if total_available is None:
+                total_available = page_meta.get("total_available")
+            new_ids = 0
+            for it in raw:
+                try:
+                    row = _parse_olx_item(it, max_desc_chars=parse_desc_chars, include_desc=fetch_desc)
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+                if row["id"] in seen_ids:
+                    continue
+                seen_ids.add(row["id"])
                 row["query"] = query
                 rows.append(row)
-            except (KeyError, TypeError, ValueError, AttributeError):
-                continue
+                new_ids += 1
+            if not raw or new_ids == 0 or (total_available is not None and offset + limit_eff >= total_available):
+                break
+        _report(total_available, len(rows), pages_fetched)
         return rows
     except ToolError as e:
         if e.status == 403 or e.code in ("HTTP_403", "BOT_BLOCKED"):
@@ -2206,19 +2270,74 @@ def _fetch_single_olx_query(query: str, args: argparse.Namespace) -> list[dict[s
                 qparams["search[filter_float_price:from]"] = args.min_price
             if args.max_price is not None:
                 qparams["search[filter_float_price:to]"] = args.max_price
-            html_url = f"{OLX_HTML_SEARCH_BASE}/q-{slug}/"
-            if qparams:
-                html_url += "?" + urllib.parse.urlencode(qparams)
-            hresp = fetch_url(html_url, allow_private=args.allow_private, timeout=args.timeout)
-            rows = parse_olx_html_search(
-                _decode_body(hresp.body, getattr(hresp, "charset", "")),
-                base_url=hresp.final_url,
-                max_desc_chars=parse_desc_chars,
-                include_desc=fetch_desc,
-                skip_promoted=bool(getattr(args, "skip_promoted", False)),
-            )[: min(max(args.limit, 1), 50)]
-            for r in rows:
-                r["query"] = query
+            # The HTML listing ignores the API's offset/limit/currency defaults: only pass non-default values.
+            if args.sort is not None and args.sort != "created_at:desc":
+                qparams["search[order]"] = args.sort
+            if args.currency and args.currency != "UAH":
+                qparams["currency"] = args.currency
+            rows = []
+            row_index: dict[Any, int] = {}
+            total_available = None
+            total_pages: int | None = None
+            pages_fetched = 0
+            row_cap = limit_eff * pages
+            for page_no in range(1, pages + 1):
+                if page_no > 1 and delay > 0:
+                    time.sleep(delay)
+                page_qparams = dict(qparams)
+                if page_no > 1:
+                    page_qparams["page"] = page_no  # HTML pages by ?page=<n>; page 1 keeps today's exact URL
+                html_url = f"{OLX_HTML_SEARCH_BASE}/q-{slug}/"
+                if page_qparams:
+                    html_url += "?" + urllib.parse.urlencode(page_qparams)
+                try:
+                    hresp = fetch_url(html_url, allow_private=args.allow_private, timeout=args.timeout)
+                except ToolError as e:
+                    if page_no == 1:
+                        raise  # page 1 failures keep bubbling to the caller
+                    _record_pending_warning(f"pagination stopped at page {page_no}: {e.code}")
+                    break  # a later page failed: keep the rows already collected
+                page_html = _decode_body(hresp.body, getattr(hresp, "charset", ""))
+                pages_fetched += 1
+                # Fill the totals from the first page that carries them (usually page 1) and keep them.
+                if total_available is None or total_pages is None:
+                    page_total_elements, page_total_pages = _prerendered_listing_meta(page_html)
+                    if total_available is None:
+                        total_available = page_total_elements
+                    if total_pages is None:
+                        total_pages = page_total_pages
+                # No per-page slice: OLX repeats promoted rows at the top of every page, so slicing
+                # before the cross-page dedup would drop real offers. The total is capped below instead.
+                page_rows = parse_olx_html_search(
+                    page_html,
+                    base_url=hresp.final_url,
+                    max_desc_chars=parse_desc_chars,
+                    include_desc=fetch_desc,
+                    skip_promoted=bool(getattr(args, "skip_promoted", False)),
+                )
+                new_ids = 0
+                for r in page_rows:
+                    rid = r.get("id")
+                    seen_at = row_index.get(rid)
+                    if seen_at is not None:
+                        # A promoted copy seen first is replaced in place by the organic copy from a later page.
+                        if rows[seen_at].get("promo") and not r.get("promo"):
+                            r["query"] = query
+                            rows[seen_at] = r
+                        continue
+                    row_index[rid] = len(rows)
+                    r["query"] = query
+                    rows.append(r)
+                    new_ids += 1
+                if not page_rows or new_ids == 0 or (total_pages is not None and page_no >= total_pages) or len(rows) >= row_cap:
+                    break
+            rows = rows[:row_cap]
+            if args.category_id is not None:
+                # The HTML listing has no category query param (OLX answers 404), so filter locally by cat_id.
+                want_cat = str(args.category_id)
+                rows = [r for r in rows if r.get("cat_id") is None or str(r.get("cat_id")) == want_cat]
+            fetched = len(rows)
+            _report(total_available, fetched, pages_fetched)
             return rows
         raise
 
@@ -2230,6 +2349,23 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
 
     # Deduplicate identical queries while keeping order
     uniq_queries = _dedup_keep_order(queries)
+    # --pages is capped by --max-pages so a typo cannot turn into a request burst.
+    requested_pages = int(getattr(args, "pages", 1) or 1)
+    max_pages = int(getattr(args, "max_pages", 10) or 10)
+    pages = max(1, min(requested_pages, max_pages))
+    if requested_pages > max_pages:
+        _record_pending_warning(f"--pages {requested_pages} clamped to --max-pages {max_pages}")
+    args.pages = pages
+
+    # Per-query pagination metadata: queries run in worker threads, so guard the dict with a lock.
+    meta_by_query: dict[str, dict[str, Any]] = {}
+    meta_lock = threading.Lock()
+
+    def _record_olx_meta(query: str, meta: dict[str, Any]) -> None:
+        with meta_lock:
+            meta_by_query[query] = dict(meta)
+
+    args._olx_meta_recorder = _record_olx_meta
     try:
         exc_re = re.compile(args.exclude, re.IGNORECASE) if args.exclude else None
         must_re = re.compile(args.must_match, re.IGNORECASE) if args.must_match else None
@@ -2309,7 +2445,27 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
         for r in out:
             r.pop("desc", None)
 
-    def _emit_diagnostics() -> None:
+    def _pagination_for(q: str | None = None) -> dict[str, Any]:
+        """Aggregated pagination counters for one query, or across all queries when `q` is None."""
+        metas = (
+            [meta_by_query.get(q) or {}]
+            if q is not None
+            else [meta_by_query.get(name) or {} for name in uniq_queries]
+        )
+        totals = [m["total_available"] for m in metas if isinstance(m.get("total_available"), int)]
+        return {
+            "total_available": sum(totals) if totals else None,
+            "fetched": sum(int(m.get("fetched") or 0) for m in metas),
+            "pages_fetched": sum(int(m.get("pages_fetched") or 0) for m in metas),
+        }
+
+    pagination = _pagination_for()
+    # Stats/summary carry the metadata as soon as paging happened or any total is known; single-page
+    # listing output stays byte-identical, so stderr only gets the counters when several pages were asked for.
+    pagination_on = args.pages > 1 or pagination["total_available"] is not None
+    pagination_diag_on = args.pages > 1
+
+    def _emit_diagnostics(*, with_pagination: bool = True) -> None:
         """One stderr JSON line for everything the model must not miss (stdout stays pure TSV/JSON)."""
         diag: dict[str, Any] = {}
         warnings: list[str] = []
@@ -2321,6 +2477,8 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
             diag["warnings"] = warnings
         if errors:
             diag["errors"] = errors
+        if with_pagination and pagination_diag_on:
+            diag["pagination"] = dict(pagination)
         if diag:
             print(json.dumps(diag, ensure_ascii=False), file=sys.stderr)
 
@@ -2328,7 +2486,7 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
     if summary_mode or getattr(args, "stats_only", False):
         summary_top = int(getattr(args, "summary_top", 5) or 0) if summary_mode else 0
 
-        def _stats_or_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        def _stats_or_summary(rows: list[dict[str, Any]], q: str | None = None) -> dict[str, Any]:
             result = compute_price_stats(rows, currency=args.currency)
             if summary_mode:
                 top_rows: list[dict[str, Any]] = []
@@ -2354,11 +2512,13 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
                         for r in priced[:summary_top]
                     ]
                 result["top"] = top_rows
+            if pagination_on:
+                result.update(_pagination_for(q))
             return result
 
         stats_all = _stats_or_summary(out)
         if len(uniq_queries) > 1:
-            per_q = {q: _stats_or_summary([r for r in out if r.get("query") == q]) for q in uniq_queries}
+            per_q = {q: _stats_or_summary([r for r in out if r.get("query") == q], q) for q in uniq_queries}
             stats_payload: dict[str, Any] = {"total": stats_all, "by_query": per_q}
         else:
             stats_payload = stats_all
@@ -2366,6 +2526,9 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
             s = stats_all
             mr = f"{s['mid_range'][0]}-{s['mid_range'][1]}" if "mid_range" in s else "n/a"
             line = f"count={s['count']} priced={s['priced']} cur={s['cur']} min={s.get('min','n/a')} max={s.get('max','n/a')} avg={s.get('avg','n/a')} median={s.get('median','n/a')} p25-p75={mr} cats={s['cats']}"
+            if pagination_on:
+                total_seen = s.get("total_available")
+                line += f" total_available={total_seen if total_seen is not None else 'n/a'} fetched={s.get('fetched', 0)} pages_fetched={s.get('pages_fetched', 0)}"
             if summary_mode:
                 # ':' / ';' inside titles would break the id:price:title;... structure -> spaces
                 top_str = ";".join(
@@ -2377,7 +2540,8 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
             print(json.dumps(stats_payload, ensure_ascii=False, indent=2))
         else:
             print(json.dumps(stats_payload, ensure_ascii=False, separators=(",", ":")))
-        _emit_diagnostics()
+        # Stats/summary already carry the pagination counters on stdout -> keep stderr free of them.
+        _emit_diagnostics(with_pagination=False)
         return EXIT_ERROR if errors and not out else EXIT_OK
 
     multi = len(uniq_queries) > 1
@@ -2444,6 +2608,14 @@ def _non_negative_int(value: str) -> int:
     return int(s)
 
 
+def _positive_int(value: str) -> int:
+    """argparse type: ASCII digits only, >= 1 (page counts; 0 pages makes no sense)."""
+    s = value.strip()
+    if not (s.isascii() and s.isdigit()) or int(s) < 1:
+        raise argparse.ArgumentTypeError(f"invalid positive int value: {value!r}")
+    return int(s)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _JsonArgumentParser(prog="web_agent_tool", description="Autonomous token-efficient web parser CLI for AI agents.")
     sub = p.add_subparsers(dest="cmd", required=True, parser_class=_JsonArgumentParser)
@@ -2482,15 +2654,26 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "When the OLX API is blocked (HTTP 403, or a bot/CAPTCHA challenge), search-olx falls back to the search HTML page: first the embedded "
             "page state (window.__PRERENDERED_STATE__), then JSON-LD, then anchor links. JSON rows name the path used "
-            "in 'source'; 'html_links_fallback' rows carry no prices and print one warning line to stderr."
+            "in 'source'; 'html_links_fallback' rows carry no prices and print one warning line to stderr. "
+            "Use --pages N (capped by --max-pages, default 10) to walk several result pages per query; --delay is also slept between pages "
+            "of the same query. The API path pages with offset/limit, so --offset applies there and --limit is the per-page size and offset step. "
+            "The HTML fallback ignores --offset, pages with ?page=<p>, forwards search[order]/currency only when --sort/--currency differ from "
+            "the defaults, and caps the total rows at --limit * --pages before filtering --category-id locally instead of passing it to the "
+            "HTML URL (fallback rows without a category id are kept), so a filtered result can be shorter than the cap. On the HTML fallback "
+            "total_available is the unfiltered listing.listing.totalElements value. --stats-only/--summary report total_available, fetched and "
+            "pages_fetched: fetched counts the rows collected for the query before CLI-level filters (price/regex/promote/only-new), so it can "
+            "exceed count, and multi-query total_available is the sum across queries. In listing mode the stderr pagination key appears only "
+            "when effective --pages > 1."
         ),
     )
     so.add_argument("queries", nargs="+", help="One or more queries, inline JSON array, or '-' for stdin.")
     so.add_argument("--concurrency", type=int, default=3, help="Max parallel query workers (default: 3).")
-    so.add_argument("--delay", type=float, default=0.0, help="Optional delay between queries when --concurrency=1.")
-    so.add_argument("--limit", type=int, default=20)
-    so.add_argument("--offset", type=int, default=0)
-    so.add_argument("--category-id", type=int, default=None)
+    so.add_argument("--delay", type=float, default=0.0, help="Optional delay between queries when --concurrency=1 (also slept between pages of the same query when > 0).")
+    so.add_argument("--limit", type=int, default=20, help="Rows per page on the API path (clamped 1..50); on the HTML fallback it caps --limit * --pages rows in total (default: 20).")
+    so.add_argument("--pages", type=_positive_int, default=1, help="Result pages to fetch per query (default: 1; capped by --max-pages).")
+    so.add_argument("--max-pages", type=_positive_int, default=10, help="Safety ceiling for --pages (default: 10).")
+    so.add_argument("--offset", type=int, default=0, help="Result offset on the API path only (the HTML fallback ignores it).")
+    so.add_argument("--category-id", type=int, default=None, help="Filter by OLX category id. The HTML fallback filters locally (OLX HTML has no category query param); fallback rows without a category id are kept.")
     so.add_argument("--min-price", type=int, default=None)
     so.add_argument("--max-price", type=int, default=None)
     so.add_argument("--currency", default="UAH")
