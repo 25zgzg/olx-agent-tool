@@ -915,6 +915,11 @@ _STYLE_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.IGNORECASE | re.DOTALL)
 _ATTR_RE = re.compile(r"""([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
 _OLX_LOCALE_PATH_RE = re.compile(r"^/d/([A-Za-z]{2})/obyavlenie(/.*)?$", re.IGNORECASE)
+# OLX HTML listing pages embed the search payload as a JS string literal: window.__PRERENDERED_STATE__ = "<escaped JSON>";
+_PRERENDERED_STATE_RE = re.compile(
+    r"""window\.__PRERENDERED_STATE__\s*=\s*"(?P<blob>(?:[^"\\]|\\.)*)"\s*;?""",
+    re.DOTALL,
+)
 _TRACKING_PARAMS = {
     "utm_source",
     "utm_medium",
@@ -1133,6 +1138,110 @@ def _parse_olx_item(item: dict[str, Any], max_desc_chars: int = 0, include_desc:
     return out
 
 
+def _extract_prerendered_state(raw_html: str) -> dict[str, Any] | None:
+    """Decode the double-escaped `window.__PRERENDERED_STATE__ = "..."` blob; None when absent or corrupt."""
+    m = _PRERENDERED_STATE_RE.search(raw_html or "")
+    if not m:
+        return None
+    try:
+        inner = json.loads('"' + m.group("blob") + '"')
+        if not isinstance(inner, str):
+            return None
+        state = json.loads(inner)
+    except (ValueError, RecursionError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _prerendered_ad_to_olx_item(ad: dict[str, Any], base_url: str = "") -> dict[str, Any]:
+    """Map one `__PRERENDERED_STATE__` ad dict onto the OLX API offer shape `_parse_olx_item` consumes."""
+    price = ad.get("price") if isinstance(ad.get("price"), dict) else {}
+    regular = price.get("regularPrice") if isinstance(price.get("regularPrice"), dict) else {}
+    price_val = regular.get("value")
+    if isinstance(price_val, str) and price_val.strip().isascii() and price_val.strip().isdigit():
+        price_val = int(price_val.strip())
+    params: list[dict[str, Any]] = []
+    if price_val is not None:
+        params.append({"key": "price", "value": {"value": price_val, "currency": regular.get("currencyCode")}})
+    for p in ad.get("params") or []:
+        if isinstance(p, dict) and p.get("key") == "state" and p.get("value"):
+            state_val = p["value"]
+            if isinstance(state_val, dict):
+                # API shape: {"label": "Вживане"} (or {"key": ...}).
+                state_label = state_val.get("label") or state_val.get("key") or ""
+            else:
+                # Real prerendered pages send a plain string.
+                state_label = str(state_val)
+            params.append({"key": "state", "value": {"label": str(state_label)}})
+            break
+    loc = ad.get("location") if isinstance(ad.get("location"), dict) else {}
+    cat = ad.get("category") if isinstance(ad.get("category"), dict) else {}
+    raw_url = ad.get("url") or ad.get("externalUrl") or ""
+    # Resolve relative URLs against the search page, like the JSON-LD path does.
+    url = _safe_normalize_url(str(raw_url), base_url or None) if raw_url else ""
+    # Keep the whole promotion block (highlighted/top_ad/urgent); isPromoted is the summary flag and always wins.
+    promotion = dict(ad["promotion"]) if isinstance(ad.get("promotion"), dict) else {}
+    if ad.get("isPromoted"):
+        promotion["highlighted"] = True
+    return {
+        "id": ad.get("id"),
+        "title": ad.get("title"),
+        "description": ad.get("description"),
+        "url": url,
+        "params": params,
+        "location": {"city": {"name": loc.get("cityName")}, "region": {"name": loc.get("regionName")}},
+        "category": {"id": cat.get("id")},
+        "promotion": promotion,
+        "business": bool(ad.get("isBusiness")),
+        "last_refresh_time": ad.get("lastRefreshTime") or "",
+        "created_time": ad.get("createdTime") or "",
+    }
+
+
+def parse_olx_prerendered_state(
+    raw_html: str,
+    base_url: str,
+    max_desc_chars: int = 0,
+    include_desc: bool = True,
+    skip_promoted: bool = False,
+) -> list[dict[str, Any]]:
+    """Extract search rows from OLX's embedded `window.__PRERENDERED_STATE__` (`listing.listing.ads`)."""
+    state = _extract_prerendered_state(raw_html)
+    if state is None:
+        return []
+    listing = state.get("listing")
+    listing = listing.get("listing") if isinstance(listing, dict) else None
+    ads = listing.get("ads") if isinstance(listing, dict) else None
+    if not isinstance(ads, list):
+        return []
+    base_norm = clean_olx_url(normalize_olx_url(normalize_url(base_url)))
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[Any] = set()
+    seen_urls: set[str] = set()
+    for ad in ads:
+        if not isinstance(ad, dict):
+            continue
+        try:
+            row = _parse_olx_item(
+                _prerendered_ad_to_olx_item(ad, base_url), max_desc_chars=max_desc_chars, include_desc=include_desc
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        u = row["u"]
+        if (
+            skip_promoted and row["promo"]
+        ) or not u.lower().startswith(("http://", "https://")) or row["id"] in seen_ids or (
+            u != base_norm and u in seen_urls
+        ):
+            continue
+        seen_ids.add(row["id"])
+        if u != base_norm:
+            seen_urls.add(u)
+        row["source"] = "html_prerendered_state"
+        rows.append(row)
+    return rows
+
+
 def fetch_olx_raw(
     query: str,
     limit: int = 20,
@@ -1167,6 +1276,11 @@ def fetch_olx_raw(
 
 
 OLX_HTML_SEARCH_BASE = "https://www.olx.ua/uk/list"
+# Single stderr notice for rows that carry no price/city data at all (anchor-link fallback only).
+_LINKS_FALLBACK_WARNING = (
+    "search-olx fell back to anchor links (OLX API blocked, HTTP 403): prices/city unavailable; "
+    "use 'web_agent_tool.py detail-olx <url>' for per-offer prices"
+)
 
 
 def _extract_json_ld_objects(raw_html: str) -> list[dict[str, Any]]:
@@ -1278,11 +1392,22 @@ def parse_olx_html_search(
     include_desc: bool = True,
     skip_promoted: bool = False,
 ) -> list[dict[str, Any]]:
-    """Extract compact search results from an OLX HTML listing page (JSON-LD ItemList/@graph/Product or link cards)."""
+    """Extract compact search results from an OLX HTML listing page (embedded page state -> JSON-LD -> link cards)."""
     rows: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     seen_urls: set[str] = set()
     base_norm = clean_olx_url(normalize_olx_url(normalize_url(base_url)))
+
+    # Real OLX search pages carry the full offer payload in window.__PRERENDERED_STATE__ (prices/city/params).
+    prerendered = parse_olx_prerendered_state(
+        raw_html,
+        base_url,
+        max_desc_chars=max_desc_chars,
+        include_desc=include_desc,
+        skip_promoted=skip_promoted,
+    )
+    if prerendered:
+        return prerendered
 
     def _dedup_key(oid: Any, url: str, title: str, price: Any) -> str:
         if oid is not None and str(oid).strip():
@@ -1964,6 +2089,17 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
         for r in out:
             r.pop("desc", None)
 
+    def _emit_diagnostics() -> None:
+        """One stderr JSON line for everything the model must not miss (stdout stays pure TSV/JSON)."""
+        diag: dict[str, Any] = {}
+        # Anchor-link fallback rows carry no price/city at all.
+        if any(r.get("source") == "html_links_fallback" for r in out):
+            diag["warnings"] = [_LINKS_FALLBACK_WARNING]
+        if errors:
+            diag["errors"] = errors
+        if diag:
+            print(json.dumps(diag, ensure_ascii=False), file=sys.stderr)
+
     summary_mode = bool(getattr(args, "summary", False))
     if summary_mode or getattr(args, "stats_only", False):
         summary_top = int(getattr(args, "summary_top", 5) or 0) if summary_mode else 0
@@ -2015,10 +2151,8 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
             print(json.dumps(stats_payload, ensure_ascii=False, indent=2))
         else:
             print(json.dumps(stats_payload, ensure_ascii=False, separators=(",", ":")))
-        if errors:
-            print(json.dumps({"errors": errors}, ensure_ascii=False), file=sys.stderr)
-            return EXIT_ERROR if not out else EXIT_OK
-        return EXIT_OK
+        _emit_diagnostics()
+        return EXIT_ERROR if errors and not out else EXIT_OK
 
     multi = len(uniq_queries) > 1
     if args.format == "tsv":
@@ -2049,10 +2183,8 @@ def cmd_search_olx(args: argparse.Namespace) -> int:
         payload = {"results": out, "errors": errors} if (errors and multi) else out
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
-    if errors:
-        print(json.dumps({"errors": errors}, ensure_ascii=False), file=sys.stderr)
-        return EXIT_ERROR if not out else EXIT_OK
-    return EXIT_OK
+    _emit_diagnostics()
+    return EXIT_ERROR if errors and not out else EXIT_OK
 
 
 def cmd_cache_purge(args: argparse.Namespace) -> int:
@@ -2113,7 +2245,15 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument("--allow-private", action="store_true", help=argparse.SUPPRESS)
     fo.set_defaults(func=cmd_facets_olx)
 
-    so = sub.add_parser("search-olx", help="Generic OLX.ua parallel batch search (one or more queries, JSON array, or '-' from stdin).")
+    so = sub.add_parser(
+        "search-olx",
+        help="Generic OLX.ua parallel batch search (one or more queries, JSON array, or '-' from stdin).",
+        epilog=(
+            "When the OLX API answers HTTP 403, search-olx falls back to the search HTML page: first the embedded "
+            "page state (window.__PRERENDERED_STATE__), then JSON-LD, then anchor links. JSON rows name the path used "
+            "in 'source'; 'html_links_fallback' rows carry no prices and print one warning line to stderr."
+        ),
+    )
     so.add_argument("queries", nargs="+", help="One or more queries, inline JSON array, or '-' for stdin.")
     so.add_argument("--concurrency", type=int, default=3, help="Max parallel query workers (default: 3).")
     so.add_argument("--delay", type=float, default=0.0, help="Optional delay between queries when --concurrency=1.")
