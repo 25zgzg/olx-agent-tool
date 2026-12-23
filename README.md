@@ -6,7 +6,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea043)
-![Tests](https://img.shields.io/badge/tests-531%20passed-2ea043)
+![Tests](https://img.shields.io/badge/tests-714%20passed-2ea043)
 ![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20DNS-1f6feb)
 ![Status](https://img.shields.io/badge/status-active-brightgreen)
 
@@ -21,16 +21,16 @@ machine-parseable output (TSV / JSON) that costs AI agents as few tokens as poss
 
 | Tool | Purpose |
 | --- | --- |
-| **`web_agent_tool.py`** | General-purpose web parser: fetch & clean any URL, OLX API + HTML JSON-LD fallback, parallel batch search, SQLite cache, SSRF guard. Independent of any GPU-specific logic. |
+| **`web_agent_tool.py`** | General-purpose web parser: fetch & clean any URL, OLX API + HTML fallback chain (`__PRERENDERED_STATE__` → JSON-LD → anchor links), parallel batch search, SQLite cache, SSRF guard. Independent of any GPU-specific logic. |
 | **`olx_agent_tool.py`** | GPU-focused OLX.ua watcher: GPU blacklist/tier classifier, `search` / `detail` / `gpu-watch`, dedup & price-drop tracking. |
 
 ## 🚀 Why it's different
 
 - **Zero dependencies** — Python 3.10+ stdlib only; drop the scripts anywhere and run.
 - **Token-cheap output** — TSV by default for listings, compact JSON for structured data, with token estimates.
-- **Resilient scraping** — retries with backoff on 429/5xx, bot-challenge detection, and a 403 fallback to HTML JSON-LD.
+- **Resilient scraping** — retries with backoff on 429/5xx, bot-challenge detection, and a 403 fallback chain: embedded page state (`__PRERENDERED_STATE__`) → HTML JSON-LD → anchor links.
 - **Agent-safe** — blocks private/local addresses (SSRF), flags prompt-injection hints, strips scripts/styles/ads.
-- **Offline test suite** — 531 tests with mocked HTTP, DNS and sleep; the network is never touched.
+- **Offline test suite** — 714 tests; HTTP is mocked (or hits a local `ThreadingHTTPServer` fixture), DNS and `time.sleep` are patched.
 
 ## ⚡ Quick start
 
@@ -68,6 +68,10 @@ Descriptions are included by default (full text, no truncation); pass `--no-desc
 
 `code` is the OLX short ID from the listing URL (`-ID11UZjS.html` → `ID11UZjS`, empty when absent); JSON rows keep the compact `u` key (unchanged contract, now tracking-cleaned) and add `code` and `search_url` (`https://www.olx.ua/uk/list/q-<code>/`, empty when no short ID). Offer URLs are cleaned of tracking params (`utm_*`, `search_reason`, `ref`, `fbclid`, `gclid`, …) while meaningful params (`page`, `sort`, …) are preserved. In TSV, rows without any price data (`html_links_fallback`) get an empty price cell instead of `n/a`. When the HTML fallback has no JSON-LD, anchor-link rows take titles from link text, then `aria-label`, `title`, URL slug, short ID; `--skip-promoted` drops links whose URL carries `search_reason=search|promoted` / `search_reason=promoted`.
 
+When the API answers 403, `search-olx` falls back to the search HTML page in this order: `window.__PRERENDERED_STATE__` → JSON-LD → anchor links. Real OLX pages embed the listing payload as `window.__PRERENDERED_STATE__`; rows parsed from it get `source="html_prerendered_state"` and carry real price/currency, city, condition, category and promotion data (relative URLs resolved, non-http(s) links and duplicate ids/urls dropped), so `--max-price`/`--min-price`/`--stats-only`/`--summary` work on the fallback path too. JSON-LD rows are `source="html_jsonld_fallback"`, anchor-link rows `html_links_fallback`.
+
+Diagnostics never pollute stdout: when an anchor-link fallback happened and/or some queries failed, `search-olx` prints ONE JSON line to stderr — `{"warnings": [...], "errors": [...]}` (empty keys omitted) — while stdout stays pure TSV/JSON. `search-olx --help` documents the fallback chain and the `source` values.
+
 `--stats-only` replaces listings with price/category statistics (`count`, `priced`, `cur`, `min`, `max`, `avg`, `median`, `mid_range`/`p25-p75`, `cats`). When no offers carry a price (`priced == 0`), only `count`, `priced`, `cur` and `cats` are present — `min`/`max`/`avg`/`median`/`mid_range` are omitted. Multi-query JSON returns `{"total": ..., "by_query": {query: stats}}`; multi-query `--format tsv --stats-only` prints only the `total` line.
 
 `--summary` prints the same statistics plus `top`: up to `--summary-top` (default `5`; `0` = none; negative = usage error; only with `--summary`) cheapest priced offers in the selected `--currency` sorted by price, each `{"id", "t", "p", "cur", "c", "u", "code"}`. It wins over `--stats-only` when both are passed and respects the same filters/dedup pipeline. Batch JSON returns `{"total": ..., "by_query": {query: summary}}`; TSV stays one line and appends ` top=<id>:<price>:<title>;<id>:<price>:<title>` (empty after `top=` when there are no priced offers; `:` and `;` inside titles are replaced with spaces so the `;`-joined entries stay parseable).
@@ -91,9 +95,9 @@ HTML output keeps at most `--links-limit` links (default `30`) and `--images-lim
               ┌──────────▼─────┐  ┌─────▼──────────┐
               │  HTTP layer    │  │  SQLite cache  │
               │  SSRF guard    │  │  dedup / TTL   │
-              │  retry+backoff │  │  price history │
+              │  retry+backoff │  │  last_price    │
               └──────────┬─────┘  └────────────────┘
-                         │ 403 → HTML JSON-LD fallback
+                         │ 403 → page state → JSON-LD → links
                          ▼
                    OLX.ua API / HTML
 
@@ -110,13 +114,18 @@ HTML output keeps at most `--links-limit` links (default `30`) and `--images-lim
 web_agent_tool.py            universal web/OLX parser CLI
 olx_agent_tool.py            GPU-focused OLX watcher CLI
 test_web_agent_tool.py       240 tests: HTTP layer, parsing, OLX, CLI
-test_olx_agent_tool.py       117 tests: parser, filters, dedup, CLI
+test_olx_agent_tool.py       122 tests: parser, filters, dedup, CLI
 test_web_agent_tool_batch.py  48 tests: batch search, parallelism, dedup
+test_web_agent_tool_extra.py 181 tests: edge cases + regression tests for the audit/review bug fixes
+test_web_agent_tool_http.py   41 tests: real local HTTP server + subprocess CLI (redirects, retries, exit codes)
+test_web_agent_tool_fuzz.py   11 tests: deterministic stdlib fuzzer for parser helpers
 test_web_agent_tool_fixes.py  19 tests: fallback anchor titles, short ID/code, URL cleanup, TSV contract
-test_web_agent_tool_extra.py 107 tests: edge cases + regression tests for the audit bug fixes
+tests/test_web_agent_tool_prerendered.py  52 tests: `__PRERENDERED_STATE__` fallback, single-line stderr diagnostics
+tests/fixtures/              olx_search_state.html, olx_search_links_only.html
 conftest.py                  shared fixtures & offline HTTP/DNS mocks (params-shaped make_offer, URL-fragment OLXRouter routes)
-pytest.ini                   pytest config: whitelists the five suites above
-run_tests.sh / run_tests.ps1 convenience test runners
+pytest.ini                   pytest config: whitelists the eight suites above
+legacy/                      old draft `test_olx_agent_tool (2).py`, kept but not collected (outside the whitelist)
+run_tests.sh / run_tests.ps1 convenience test runners (`-Quick` = 22 smoke tests)
 test_plan.md                 test plan & coverage map
 STATUS.md                    handoff: current state, next steps, repo snapshot
 test.md                      original task notes / checklist
@@ -125,18 +134,22 @@ test.md                      original task notes / checklist
 ## 🧪 Tests
 
 ```bash
-python -m pytest -q                                 # 531 passed (all five suites)
-python -m pytest test_web_agent_tool.py -q          # 240 passed
-python -m pytest test_olx_agent_tool.py -q          # 117 passed
-python -m pytest test_web_agent_tool_batch.py -q    # 48 passed
-python -m pytest test_web_agent_tool_fixes.py -q    # 19 passed
-python -m pytest test_web_agent_tool_extra.py -q    # 107 passed
+python -m pytest -q                                         # 714 passed (all eight suites)
+python -m pytest test_web_agent_tool.py -q                  # 240 passed
+python -m pytest test_olx_agent_tool.py -q                  # 122 passed
+python -m pytest test_web_agent_tool_batch.py -q            # 48 passed
+python -m pytest test_web_agent_tool_extra.py -q            # 181 passed
+python -m pytest test_web_agent_tool_fixes.py -q            # 19 passed
+python -m pytest test_web_agent_tool_http.py -q             # 41 passed
+python -m pytest test_web_agent_tool_fuzz.py -q             # 11 passed
+python -m pytest tests/test_web_agent_tool_prerendered.py -q # 52 passed
 ```
 
-All 531 tests run **offline** (~5 s) — HTTP, DNS and `time.sleep` are patched.
+All 714 tests run **offline** — real sockets only go to a local `ThreadingHTTPServer`
+fixture; DNS, `urllib.request.urlopen` and `time.sleep` are patched. No `xfail` markers left.
 
-> `pytest.ini` whitelists exactly these five files, so bare `pytest` skips the legacy
-> `test_olx_agent_tool (2).py` draft kept in the repo root.
+> `pytest.ini` whitelists exactly these eight files, so bare `pytest` collects them and
+> skips the old `test_olx_agent_tool (2).py` draft, which now lives in `legacy/`.
 
 ## 🛡️ Safety notes
 

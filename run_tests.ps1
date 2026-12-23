@@ -58,7 +58,7 @@ $report = ".test_report.txt"
 if ($Quick) {
     Write-Host ""
     Write-Host "─── SMOKE (5 сек) ───" -ForegroundColor Yellow
-    & $py -m pytest -q -x -k "help or blacklist_rejects"
+    & $py -m pytest -q -x -k "help or test_cli_fetch_single_url_json or test_search_olx_single_query_tsv or blacklist_rejects"
     exit $LASTEXITCODE
 }
 

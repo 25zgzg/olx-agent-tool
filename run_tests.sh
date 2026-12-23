@@ -20,7 +20,7 @@ fi
 
 # 2. Швидкий smoke-тест (5 сек) — раптом щось зламано базово
 echo "─── SMOKE ───"
-python3 -m pytest -q -x -k "help or blacklist_rejects" 2>/dev/null || true
+python3 -m pytest -q -x -k "help or test_cli_fetch_single_url_json or test_search_olx_single_query_tsv or blacklist_rejects" 2>/dev/null || true
 
 # 3. Повний прогін із покроковим виводом
 echo
