@@ -4,9 +4,10 @@
 
 ## Де зупинились
 Гілка `feature/olx-tests-hardening` (від `dev` = `96a6862`), **не запушено, не змерджено**;
-4 коміти: `7dc9cb7` (Крок A — прогалини покриття) → `15e80c2` (Крок 2 — `__PRERENDERED_STATE__`)
+6 комітів: `7dc9cb7` (Крок A — прогалини покриття) → `15e80c2` (Крок 2 — `__PRERENDERED_STATE__`)
 → `f1a4ea5` (Крок 1 — 9 багів рев'ю) → Крок 2b — доки/скрипти (README, STATUS,
-`-Quick` 22 smoke, `legacy/`, HEAD гілки). Робоче дерево чисте (лише untracked `rust_poc/`,
+`-Quick` 22 smoke, `legacy/`) → `8958872` (pre-merge: прибрано хардкод `HTTP 403` з тексту
+`_LINKS_FALLBACK_WARNING`, epilog, README) → цей STATUS-коміт (HEAD гілки). Робоче дерево чисте (лише untracked `rust_poc/`,
 `tests/test_parity_py_vs_rust.py`). Повний прогін `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`
 → **714 passed, 0 xfailed**; 8 файлів за `pytest.ini` (збірка `--collect-only`:
 olx 122 · web 240 · batch 48 · extra 181 · fixes 19 · fuzz 11 · http 41 · prerendered 52).
