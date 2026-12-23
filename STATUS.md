@@ -150,10 +150,11 @@ olx 122 · web 240 · batch 48 · extra 181 · fixes 19 · fuzz 11 · http 41 ·
 - Rust PoC: `powershell -ExecutionPolicy Bypass -File rust_poc\run_poc.ps1`.
 
 ## Знімок репо
-- Гілка `feature/olx-tests-hardening` (від `dev` = `96a6862`): `7dc9cb7` → `15e80c2` → `f1a4ea5`;
-  НЕ запушено, у `dev` не змерджено. Робоче дерево: staged rename у `legacy/`, змінені
-  `run_tests.ps1`/`run_tests.sh`, untracked `rust_poc/`, `tests/test_parity_py_vs_rust.py`.
-- Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний), `origin/dev` = `96a6862`.
+- `feature/olx-tests-hardening` змерджено ff у `dev` (`96a6862` → `0dd2416`) і запушено; шість
+  комітів: `7dc9cb7` → `15e80c2` → `f1a4ea5` → `5f8e19d` → `8958872` → `0dd2416`. Робоче дерево
+  чисте, untracked `rust_poc/`, `tests/test_parity_py_vs_rust.py`.
+- Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний), `origin/dev` = `50633be`
+  (мерж-коміт `0dd2416` + STATUS-коміти поверх).
 - Локальні гілки (не видалені): `feature/olx-parser-core-fixes`, `feature/web-agent-tool`,
   `feature/olx-jsonld-stats-desc`, `feature/olx-live-fixes`, `chore/repo-presentation`,
   `feature/pasted-olx-compatibility`, `feature/olx-plan-day1`, `feature/olx-plan-day2`,
