@@ -1470,7 +1470,7 @@ def fetch_olx_raw(
 OLX_HTML_SEARCH_BASE = "https://www.olx.ua/uk/list"
 # Single stderr notice for rows that carry no price/city data at all (anchor-link fallback only).
 _LINKS_FALLBACK_WARNING = (
-    "search-olx fell back to anchor links (OLX API blocked, HTTP 403): prices/city unavailable; "
+    "search-olx fell back to anchor links (OLX API blocked or bot-challenged): prices/city unavailable; "
     "use 'web_agent_tool.py detail-olx <url>' for per-offer prices"
 )
 
@@ -2480,7 +2480,7 @@ def build_parser() -> argparse.ArgumentParser:
         "search-olx",
         help="Generic OLX.ua parallel batch search (one or more queries, JSON array, or '-' from stdin).",
         epilog=(
-            "When the OLX API answers HTTP 403, search-olx falls back to the search HTML page: first the embedded "
+            "When the OLX API is blocked (HTTP 403, or a bot/CAPTCHA challenge), search-olx falls back to the search HTML page: first the embedded "
             "page state (window.__PRERENDERED_STATE__), then JSON-LD, then anchor links. JSON rows name the path used "
             "in 'source'; 'html_links_fallback' rows carry no prices and print one warning line to stderr."
         ),
