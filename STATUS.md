@@ -153,7 +153,7 @@ olx 122 · web 240 · batch 48 · extra 181 · fixes 19 · fuzz 11 · http 41 ·
 - `feature/olx-tests-hardening` змерджено ff у `dev` (`96a6862` → `0dd2416`) і запушено; шість
   комітів: `7dc9cb7` → `15e80c2` → `f1a4ea5` → `5f8e19d` → `8958872` → `0dd2416`. Робоче дерево
   чисте, untracked `rust_poc/`, `tests/test_parity_py_vs_rust.py`.
-- Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний), `origin/dev` = `50633be`
+- Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний); `dev` = `origin/dev` = HEAD
   (мерж-коміт `0dd2416` + STATUS-коміти поверх).
 - Локальні гілки (не видалені): `feature/olx-parser-core-fixes`, `feature/web-agent-tool`,
   `feature/olx-jsonld-stats-desc`, `feature/olx-live-fixes`, `chore/repo-presentation`,
