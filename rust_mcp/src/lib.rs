@@ -4,6 +4,7 @@
 
 pub mod fetch;
 pub mod html;
+pub mod html_entities;
 pub mod urls;
 pub mod olx;
 pub mod rpc;

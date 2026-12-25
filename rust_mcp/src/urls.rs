@@ -88,6 +88,7 @@ pub fn extract_short_id(url: &str) -> Option<String> {
 
 /// _SLUG_RE: /([a-z0-9][a-z0-9\-]+?)-ID[A-Za-z0-9]+\.html, case-insensitive.
 /// Returns the slug with '-' replaced by spaces, stripped.
+/// The slug needs at least 2 chars (Python's `[a-z0-9][a-z0-9\-]+?` group).
 pub fn slug_from_olx_url(url: &str) -> String {
     let lower = url.to_ascii_lowercase();
     let b = lower.as_bytes();
@@ -100,7 +101,7 @@ pub fn slug_from_olx_url(url: &str) -> String {
             while k + 3 <= b.len() {
                 if b[k] == b'-' && b[k + 1] == b'i' && b[k + 2] == b'd' {
                     let between = &lower[i + 1..k];
-                    if between.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !between.is_empty() {
+                    if between.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && between.len() >= 2 {
                         // after -id: [A-Za-z0-9]+ then ".html"
                         let mut run = k + 3;
                         while run < b.len() && b[run].is_ascii_alphanumeric() {
@@ -159,11 +160,17 @@ pub fn normalize_olx_url(url: &str) -> String {
         return url.to_string();
     }
     let after_locale = &rest[2..];
-    if !after_locale.starts_with("/obyavlenie") {
+    // "/obyavlenie" must be case-insensitive AND a path boundary (Python regex (/.*))
+    match after_locale.get(..11) {
+        Some(seg) if seg.eq_ignore_ascii_case("/obyavlenie") => {}
+        _ => return url.to_string(),
+    }
+    let tail = &after_locale[11..];
+    if !tail.is_empty() && !tail.starts_with('/') {
         return url.to_string();
     }
     let locale = rest[..2].to_ascii_lowercase();
-    let new_path = format!("/{}/obyavlenie{}", locale, &after_locale["/obyavlenie".len()..]);
+    let new_path = format!("/{}/obyavlenie{}", locale, tail);
     parts.set_path(&new_path);
     parts.as_str().to_string()
 }
@@ -274,6 +281,13 @@ mod tests {
     fn slug_extract() {
         assert_eq!(slug_from_olx_url("https://www.olx.ua/uk/obyavlenie/laptop-dell-xps-13-ID11UZjS.html"), "laptop dell xps 13");
         assert_eq!(slug_from_olx_url("https://example.com/nope"), "");
+        // slug needs >= 2 chars (Python [a-z0-9][a-z0-9\-]+?); single char and empty don't match
+        assert_eq!(slug_from_olx_url("https://www.olx.ua/uk/obyavlenie/a-ID123.html"), "");
+        assert_eq!(slug_from_olx_url("https://www.olx.ua/uk/obyavlenie/-ID123.html"), "");
+        assert_eq!(slug_from_olx_url("https://www.olx.ua/uk/obyavlenie/ab-ID123.html"), "ab");
+        // case-insensitive "-id", original slug case preserved
+        assert_eq!(slug_from_olx_url("https://www.olx.ua/uk/obyavlenie/LAPTOP-ID123.html"), "LAPTOP");
+        assert_eq!(slug_from_olx_url("https://www.olx.ua/uk/obyavlenie/laptop-id123.html"), "laptop");
     }
 
     #[test]
@@ -281,6 +295,36 @@ mod tests {
         assert_eq!(
             normalize_olx_url("https://www.olx.ua/d/uk/obyavlenie/laptop-ID123.html"),
             "https://www.olx.ua/uk/obyavlenie/laptop-ID123.html"
+        );
+        // case-insensitive "/d" and "/obyavlenie" (Python re.IGNORECASE)
+        assert_eq!(
+            normalize_olx_url("https://www.olx.ua/D/UK/OBYAVLENIE/laptop-ID123.html"),
+            "https://www.olx.ua/uk/obyavlenie/laptop-ID123.html"
+        );
+        // "/obyavlenie" must be a path segment boundary, not a prefix
+        assert_eq!(
+            normalize_olx_url("https://www.olx.ua/d/uk/obyavlenieX/ID123.html"),
+            "https://www.olx.ua/d/uk/obyavlenieX/ID123.html"
+        );
+        // bare "/obyavlenie" (no trailing segment) still normalizes
+        assert_eq!(
+            normalize_olx_url("https://www.olx.ua/d/uk/obyavlenie"),
+            "https://www.olx.ua/uk/obyavlenie"
+        );
+        // 3-letter locale is not a locale → untouched
+        assert_eq!(
+            normalize_olx_url("https://www.olx.ua/d/ukx/obyavlenie/x-ID1.html"),
+            "https://www.olx.ua/d/ukx/obyavlenie/x-ID1.html"
+        );
+        // typo'd segment untouched
+        assert_eq!(
+            normalize_olx_url("https://www.olx.ua/d/uk/obavlenie/x-ID1.html"),
+            "https://www.olx.ua/d/uk/obavlenie/x-ID1.html"
+        );
+        // query preserved
+        assert_eq!(
+            normalize_olx_url("https://www.olx.ua/d/uk/obyavlenie/x-ID1.html?utm_source=y"),
+            "https://www.olx.ua/uk/obyavlenie/x-ID1.html?utm_source=y"
         );
         // non-olx host untouched
         assert_eq!(normalize_olx_url("https://example.com/d/uk/obyavlenie/x-ID1.html"), "https://example.com/d/uk/obyavlenie/x-ID1.html");

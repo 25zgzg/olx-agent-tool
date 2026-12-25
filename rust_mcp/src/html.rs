@@ -11,14 +11,84 @@
 //   id match needed).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
+use crate::html_entities::{HTML5_ENTITIES, INVALID_CHARREFS, INVALID_CODEPOINTS};
 use crate::urls::normalize_url;
 
 // ---------------------------------------------------------------------------
 // Entities & text cleaning
 // ---------------------------------------------------------------------------
 
-/// html.unescape: named entities + numeric refs (decimal & hex, with surrogate pairs
-/// folded to replacement like Python's html.unescape does for lone surrogates).
+fn entity_table() -> &'static HashMap<&'static str, &'static str> {
+    static TABLE: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    TABLE.get_or_init(|| HTML5_ENTITIES.iter().copied().collect())
+}
+
+fn charref_table() -> &'static HashMap<u32, char> {
+    static TABLE: OnceLock<HashMap<u32, char>> = OnceLock::new();
+    TABLE.get_or_init(|| INVALID_CHARREFS.iter().map(|(cp, s)| (*cp, s.chars().next().unwrap())).collect())
+}
+
+fn invalid_codepoints() -> &'static std::collections::HashSet<u32> {
+    static SET: OnceLock<std::collections::HashSet<u32>> = OnceLock::new();
+    SET.get_or_init(|| INVALID_CODEPOINTS.iter().copied().collect())
+}
+
+/// Decode a numeric character reference body (digits after '#', optionally
+/// after an x/X prefix) like Python's html.unescape: bare refs (no ';') are
+/// decoded too; lone surrogates and >0x10FFFF (and u64 overflow) become U+FFFD;
+/// _invalid_charrefs / _invalid_codepoints tables are honoured.
+fn decode_numeric(digits: &[u8], radix: u32) -> String {
+    let mut v: u64 = 0;
+    let mut overflow = false;
+    for &c in digits {
+        let d = match char::from(c).to_digit(radix) {
+            Some(d) => d,
+            None => {
+                overflow = true;
+                break;
+            }
+        };
+        let mul = v.checked_mul(radix as u64);
+        let Some(mul) = mul else {
+            overflow = true;
+            break;
+        };
+        let add = mul.checked_add(d as u64);
+        match add {
+            Some(x) => v = x,
+            None => {
+                overflow = true;
+                break;
+            }
+        }
+    }
+    if overflow {
+        return "\u{FFFD}".to_string();
+    }
+    if v > 0x10FFFF {
+        return "\u{FFFD}".to_string();
+    }
+    if let Some(ch) = charref_table().get(&(v as u32)) {
+        return ch.to_string();
+    }
+    if v >= 0xD800 && v <= 0xDFFF {
+        // lone surrogate: U+FFFD (Python does NOT fold surrogate pairs here)
+        return "\u{FFFD}".to_string();
+    }
+    if invalid_codepoints().contains(&(v as u32)) {
+        return String::new();
+    }
+    match char::from_u32(v as u32) {
+        Some(ch) => ch.to_string(),
+        None => "\u{FFFD}".to_string(),
+    }
+}
+
+/// html.unescape: named entities (case-sensitive exact lookup of the full
+/// captured name, then longest 2..=len-1 prefix fallback) + numeric refs
+/// (decimal & hex, with or without the trailing ';'). Regex equivalent:
+/// &(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?).
 pub fn unescape_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
@@ -28,104 +98,77 @@ pub fn unescape_entities(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'&' {
-            out.push(bytes[i] as char);
-            i += 1;
+            let c = s[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
             continue;
         }
-        // find the ';' within 32 chars; Python requires a trailing ';' for named refs,
-        // but also accepts bare '&name' without ';' for a few — keep it strict-ish:
         let mut j = i + 1;
-        while j < bytes.len() && j - i < 32 && bytes[j] != b';' && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'#') {
-            j += 1;
-        }
-        let has_semi = j < bytes.len() && bytes[j] == b';';
-        let end = if has_semi { j + 1 } else { i + 1 }; // bare '&text' stays literal (conservative)
-        let body = &s[i + 1..end];
-        match body.strip_suffix(';') {
-            Some(inner) => {
-                if let Some(rep) = decode_entity(inner) {
-                    out.push_str(&rep);
-                } else {
-                    out.push('&');
-                    out.push_str(inner);
-                    out.push(';');
+        let mut end: Option<usize> = None;
+        let mut replacement: Option<String> = None;
+        if j < bytes.len() && bytes[j] == b'#' {
+            // numeric reference: #[0-9]+;? or #[xX][0-9a-fA-F]+;?
+            let mut k = j + 1;
+            let mut radix: u32 = 10;
+            if k < bytes.len() && (bytes[k] == b'x' || bytes[k] == b'X') {
+                radix = 16;
+                k += 1;
+            }
+            let start = k;
+            while k < bytes.len() && char::from(bytes[k]).to_digit(radix).is_some() {
+                k += 1;
+            }
+            if k > start {
+                let digits = &bytes[start..k];
+                if k < bytes.len() && bytes[k] == b';' {
+                    k += 1;
                 }
+                end = Some(k);
+                replacement = Some(decode_numeric(digits, radix));
             }
-            None if body.starts_with('#') => {
-                // bare numeric reference without ';': Python still decodes it
-                match decode_entity(body) {
-                    Some(rep) => out.push_str(&rep),
-                    None => out.push('&'),
-                }
-            }
-            None => {
-                // bare '&name' (e.g. "AT&T"): Python unescapes a fixed list only; leave as-is
-                out.push('&');
-            }
-        }
-        i = end;
-    }
-    out
-}
-
-fn decode_entity(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    match name {
-        "amp" => return Some("&".to_string()),
-        "lt" => return Some("<".to_string()),
-        "gt" => return Some(">".to_string()),
-        "quot" => return Some("\"".to_string()),
-        "apos" => return Some("'".to_string()),
-        "nbsp" => return Some("\u{A0}".to_string()),
-        "copy" => return Some("\u{A9}".to_string()),
-        "reg" => return Some("\u{AE}".to_string()),
-        "trade" => return Some("\u{2122}".to_string()),
-        _ => {}
-    }
-    if name.starts_with("#x") || name.starts_with("#X") {
-        let hex = &name[2..];
-        if hex.is_empty() {
-            return None;
-        }
-        // surrogate pair handling: combine pairs of D800-DBFF + DC00-DFFF
-        let mut cps: Vec<u32> = Vec::new();
-        let mut k = 0;
-        while k < hex.len() {
-            let mut j = k;
-            while j < hex.len() && hex.as_bytes()[j].is_ascii_hexdigit() {
+        } else {
+            // named reference: [^\t\n\f <&#;]{1,32};?
+            let start = j;
+            while j < bytes.len() && j - start < 32 && !matches!(bytes[j], b'\t' | b'\n' | b'\x0c' | b' ' | b'<' | b'&' | b'#' | b';') {
                 j += 1;
             }
-            let v = u32::from_str_radix(&hex[k..j], 16).ok()?;
-            cps.push(v);
-            k = j;
-        }
-        let mut s = String::new();
-        let mut idx = 0;
-        while idx < cps.len() {
-            let c = cps[idx];
-            if c >= 0xD800 && c <= 0xDBFF && idx + 1 < cps.len() && cps[idx + 1] >= 0xDC00 && cps[idx + 1] <= 0xDFFF {
-                let ch = char::from_u32(0x10000 + (c - 0xD800) * 0x100 + (cps[idx + 1] - 0xDC00));
-                match ch {
-                    Some(ch) => s.push(ch),
-                    None => s.push('\u{FFFD}'),
+            if j > start {
+                if j < bytes.len() && bytes[j] == b';' {
+                    j += 1;
                 }
-                idx += 2;
-            } else {
-                match char::from_u32(c) {
-                    Some(ch) => s.push(ch),
-                    None => s.push('\u{FFFD}'),
+                let captured = &s[start..j];
+                let table = entity_table();
+                if let Some(rep) = table.get(captured) {
+                    end = Some(j);
+                    replacement = Some((*rep).to_string());
+                } else {
+                    // longest prefix of length len-1..=2 in the table
+                    let mut hit = None;
+                    let mut plen = captured.len().saturating_sub(1);
+                    while plen >= 2 && hit.is_none() {
+                        if let Some(rep) = table.get(&captured[..plen]) {
+                            hit = Some((*rep).to_string() + &captured[plen..]);
+                        }
+                        plen -= 1;
+                    }
+                    end = Some(j);
+                    // no table hit at any prefix: Python returns '&' + captured
+                    replacement = Some(hit.unwrap_or_else(|| format!("&{}", captured)));
                 }
-                idx += 1;
             }
         }
-        return Some(s);
+        match (end, replacement) {
+            (Some(e), Some(rep)) => {
+                out.push_str(&rep);
+                i = e;
+            }
+            _ => {
+                out.push('&');
+                i += 1;
+            }
+        }
     }
-    if let Some(dec) = name.strip_prefix('#') {
-        let v: u32 = dec.parse().ok()?;
-        return Some(char::from_u32(v).map(|c| c.to_string()).unwrap_or_else(|| "\u{FFFD}".to_string()));
-    }
-    let _ = lower;
-    None
+    out
 }
 
 /// _clean_text: re.sub(r"\s+", " ", html.unescape(s)).strip()
@@ -224,16 +267,20 @@ pub fn html_attr(attrs: &str, name: &str) -> String {
         if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
             let q = b[i];
             i += 1;
+            let val_start = i;
             while i < b.len() && b[i] != q {
-                val.push(b[i] as char);
                 i += 1;
             }
-            i += 1; // closing quote (or EOF)
+            val.push_str(&attrs[val_start..i]);
+            if i < b.len() {
+                i += 1; // closing quote (or EOF)
+            }
         } else {
+            let val_start = i;
             while i < b.len() && !(b[i].is_ascii_whitespace() || b[i] == b'"' || b[i] == b'\'') {
-                val.push(b[i] as char);
                 i += 1;
             }
+            val.push_str(&attrs[val_start..i]);
         }
         if fname.to_ascii_lowercase() == target {
             return unescape_entities(&val);
@@ -300,15 +347,15 @@ fn find_ci(hay: &str, from: usize, needle: &[u8]) -> Option<usize> {
 fn find_tag_close(hay: &str, start: usize, tag: &[u8]) -> Option<usize> {
     // skip to the '>' that ends the open tag (respecting quotes)
     let mut i = start;
-    let mut in_quote = false;
+    let mut quote: Option<u8> = None;
     while i < hay.len() {
         let c = hay.as_bytes()[i];
-        if in_quote {
-            if c == b'"' || c == b'\'' {
-                in_quote = false;
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
             }
         } else if c == b'"' || c == b'\'' {
-            in_quote = true;
+            quote = Some(c);
         } else if c == b'>' {
             i += 1;
             break;
@@ -938,27 +985,31 @@ pub fn parse_html(raw_html: &str, base_url: &str, max_chars: usize) -> ParsedHtm
     doc
 }
 /// Split a tag body (text between '<' and '>') into a lowercase tag name
-/// and the attribute string.
+/// and the attribute string. Tag name is [a-zA-Z][a-zA-Z0-9]* (HTML spec):
+/// the old scan stopped at the first non-letter, so "<h1>" parsed as tag "h".
 fn split_tag(tag_body: &str) -> (String, String) {
     let tb = tag_body.as_bytes();
     let mut name_end = 0;
-    while name_end < tb.len() && tb[name_end].is_ascii_alphabetic() {
-        name_end += 1;
+    if tb.first().map_or(false, |b| b.is_ascii_alphabetic()) {
+        name_end = 1;
+        while name_end < tb.len() && tb[name_end].is_ascii_alphanumeric() {
+            name_end += 1;
+        }
     }
     (tag_body[..name_end].to_ascii_lowercase(), tag_body[name_end..].to_string())
 }
 /// Find the index just past the '>' that closes the open tag starting at `start` (quote-aware).
 fn find_open_tag_end(hay: &str, start: usize) -> Option<usize> {
     let mut i = start;
-    let mut in_quote = false;
+    let mut quote: Option<u8> = None;
     while i < hay.len() {
         let c = hay.as_bytes()[i];
-        if in_quote {
-            if c == b'"' || c == b'\'' {
-                in_quote = false;
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
             }
         } else if c == b'"' || c == b'\'' {
-            in_quote = true;
+            quote = Some(c);
         } else if c == b'>' {
             return Some(i + 1);
         }
@@ -1149,5 +1200,79 @@ mod tests {
         assert_eq!(find_ci("Привіт", 2, "ри".as_bytes()), Some(2));
         assert!(starts_with_ci("Привіт", 0, "Пр".as_bytes()));
         assert!(!starts_with_ci("Привіт", 0, "прив".as_bytes()));
+    }
+
+    #[test]
+    fn unescape_multibyte_text_is_not_mojibake() {
+        // Regression: bytes[i] as char used to push each UTF-8 byte as a
+        // Latin-1 char, corrupting non-ASCII text around entities.
+        assert_eq!(unescape_entities("&amp;Привіт світ"), "&Привіт світ");
+        assert_eq!(unescape_entities("Ціна &amp; 100 ₴"), "Ціна & 100 ₴");
+        assert_eq!(clean_text("&nbsp;Привіт&nbsp;"), "Привіт");
+        // plain text untouched
+        assert_eq!(unescape_entities("Привіт світ 123"), "Привіт світ 123");
+    }
+
+    #[test]
+    fn unescape_named_refs_match_python() {
+        // fixtures verified against python3 html.unescape
+        assert_eq!(unescape_entities("&amp;"), "&");
+        assert_eq!(unescape_entities("&amp"), "&"); // bare, no ';'
+        assert_eq!(unescape_entities("&gt"), ">");
+        assert_eq!(unescape_entities("&gtx;"), ">x;"); // longest-prefix fallback
+        assert_eq!(unescape_entities("&notanentity;"), "\u{AC}anentity;");
+        assert_eq!(unescape_entities("&NotAnEntity;"), "&NotAnEntity;"); // case-sensitive
+        assert_eq!(unescape_entities("&a;"), "&a;"); // unknown short ref stays literal
+        assert_eq!(unescape_entities("&copy;"), "\u{A9}");
+        assert_eq!(unescape_entities("&nbsp;"), "\u{A0}");
+        assert_eq!(unescape_entities("AT&T"), "AT&T");
+        assert_eq!(unescape_entities("&AT&T;"), "&AT&T;");
+    }
+
+    #[test]
+    fn unescape_numeric_refs_match_python() {
+        assert_eq!(unescape_entities("&#38;"), "&");
+        assert_eq!(unescape_entities("&#38"), "&"); // bare decimal decodes too
+        assert_eq!(unescape_entities("&#x26;"), "&");
+        assert_eq!(unescape_entities("&#x1F600;"), "\u{1F600}");
+        assert_eq!(unescape_entities("&#xD83D;"), "\u{FFFD}"); // lone surrogate → U+FFFD, no folding
+        assert_eq!(unescape_entities("&#0;"), "\u{FFFD}");
+        assert_eq!(unescape_entities("&#13;"), "\r"); // _invalid_charrefs
+        assert_eq!(unescape_entities("&#128;"), "\u{20AC}"); // _invalid_charrefs (windows-1252)
+        assert_eq!(unescape_entities("&#5;"), ""); // _invalid_codepoints → empty
+        assert_eq!(unescape_entities("&#x110000;"), "\u{FFFD}"); // > 0x10FFFF
+        assert_eq!(unescape_entities("&#x10FFFF;"), ""); // in _invalid_codepoints
+        assert_eq!(unescape_entities("&#99999999999999999999;"), "\u{FFFD}"); // u64 overflow
+        assert_eq!(unescape_entities("&#38;abc"), "&abc");
+    }
+
+    #[test]
+    fn html_attr_multibyte_and_quotes() {
+        // Regression: quoted values used to be byte-pushed (mojibake).
+        assert_eq!(html_attr("href='Привіт' lang=\"en\"", "href"), "Привіт");
+        assert_eq!(html_attr("title=\"it's > ok\" class=\"x\"", "title"), "it's > ok");
+        assert_eq!(html_attr("data-x=Привіт", "data-x"), "Привіт");
+        assert_eq!(html_attr("", "missing"), "");
+    }
+
+    #[test]
+    fn split_tag_matches_html_name_pattern() {
+        // Regression: "<h1>" used to parse as tag "h" with attrs "1".
+        assert_eq!(split_tag("h1"), ("h1".to_string(), String::new()));
+        assert_eq!(split_tag("h6 class=\"x\""), ("h6".to_string(), " class=\"x\"".to_string()));
+        assert_eq!(split_tag("div"), ("div".to_string(), String::new()));
+        assert_eq!(split_tag("img1 src=\"a.png\""), ("img1".to_string(), " src=\"a.png\"".to_string()));
+    }
+
+    #[test]
+    fn open_tag_end_respects_quoted_gt() {
+        // Regression: "<a title=\"it's > ok\">" used to end at the '>' inside
+        // the quoted value (quote toggling instead of tracking the opener).
+        let html = "<a title=\"it's > ok\">link</a>";
+        let end = find_open_tag_end(html, 0).expect("open tag end");
+        assert_eq!(&html[..end], "<a title=\"it's > ok\">");
+        let html2 = "<div data-html='<b>bold > me</b>'>x</div>";
+        let end2 = find_open_tag_end(html2, 0).expect("open tag end");
+        assert_eq!(&html2[..end2], "<div data-html='<b>bold > me</b>'>");
     }
 }

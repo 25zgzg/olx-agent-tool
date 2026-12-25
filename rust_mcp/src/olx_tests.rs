@@ -4,9 +4,9 @@
 use serde_json::{json, Value};
 
 use crate::olx::{
-    olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
-    parse_olx_prerendered_state, pick_offer_item, synthetic_id, truncate_desc, DEFAULT_CURRENCY,
-    DEFAULT_SORT,
+    ensure_listing_data, olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search,
+    parse_olx_item, parse_olx_prerendered_state, pick_offer_item, synthetic_id, truncate_desc,
+    DEFAULT_CURRENCY, DEFAULT_SORT,
 };
 
 // ---------------------------------------------------------------------------
@@ -494,4 +494,23 @@ fn synthetic_id_stable_and_positive() {
 fn defaults_match_python_cli() {
     assert_eq!(DEFAULT_CURRENCY, "UAH");
     assert_eq!(DEFAULT_SORT, "created_at:desc");
+}
+
+#[test]
+fn ensure_listing_data_rejects_markerless_page() {
+    // A page with no JSON-LD product, no price and no title parses into an empty row;
+    // detail_olx must fail with NO_LISTING_DATA instead of returning it.
+    let html = "<html><body><p>access denied</p></body></html>";
+    let row = parse_olx_html_detail(html, "https://www.olx.ua/uk/obyavlenie/x-ID1.html", 800);
+    assert!(row.t.is_empty() && row.p.is_none() && row.id.is_null());
+    let err = ensure_listing_data(&row).expect_err("markerless page must be rejected");
+    assert_eq!(err.code, "NO_LISTING_DATA");
+
+    // A row with any listing marker passes
+    let ok = parse_olx_html_detail(
+        r#"<html><head><title>Laptop Dell</title></head><body></body></html>"#,
+        "https://www.olx.ua/uk/obyavlenie/x-ID1.html",
+        800,
+    );
+    assert!(ensure_listing_data(&ok).is_ok());
 }

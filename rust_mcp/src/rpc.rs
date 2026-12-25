@@ -399,11 +399,7 @@ fn dispatch_tools_call(params: &Value, req_id: &Value) -> Result<Value, Value> {
             Ok(payload) => Ok(tool_ok_result(&payload)),
             Err(msg) => Ok(tool_error_result(&msg)),
         },
-        _ => Err(rpc_error(
-            req_id.clone(),
-            INVALID_PARAMS,
-            &format!("Unknown tool: {}", name),
-        )),
+        _ => Ok(tool_error_result(&format!("Unknown tool: {}", name))),
     }
 }
 
@@ -472,14 +468,17 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tool_gives_invalid_params() {
+    fn unknown_tool_gives_tool_error() {
         let resp = handle_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
         )
         .expect("response");
         let v = parse(&resp);
-        assert_eq!(v["error"]["code"], json!(INVALID_PARAMS));
-        assert!(v["error"]["message"].as_str().unwrap().contains("nope"));
+        // unknown tools are a tool-level error (isError result), not a JSON-RPC error
+        assert!(v.get("error").is_none(), "no JSON-RPC error: {}", resp);
+        assert_eq!(v["result"]["isError"], json!(true));
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("nope"), "message mentions tool name: {}", text);
     }
 
     #[test]

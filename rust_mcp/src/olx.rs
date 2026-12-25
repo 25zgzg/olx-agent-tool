@@ -446,17 +446,18 @@ fn strip_tags_to_spaces(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            // find the closing '>' (quote-aware like a browser would)
+            // find the closing '>' (quote-aware: track which quote opened the
+            // value, so a '>' inside a quoted attr value does not end the tag)
             let mut j = i;
-            let mut in_quote = false;
+            let mut quote: Option<u8> = None;
             while j < bytes.len() {
                 let c = bytes[j];
-                if in_quote {
-                    if c == b'"' || c == b'\'' {
-                        in_quote = false;
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
                     }
                 } else if c == b'"' || c == b'\'' {
-                    in_quote = true;
+                    quote = Some(c);
                 } else if c == b'>' {
                     break;
                 }
@@ -570,15 +571,15 @@ fn starts_anchor(hay: &str, pos: usize) -> bool {
 
 fn find_open_tag_end_local(hay: &str, start: usize) -> Option<usize> {
     let mut i = start;
-    let mut in_quote = false;
+    let mut quote: Option<u8> = None;
     while i < hay.len() {
         let c = hay.as_bytes()[i];
-        if in_quote {
-            if c == b'"' || c == b'\'' {
-                in_quote = false;
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
             }
         } else if c == b'"' || c == b'\'' {
-            in_quote = true;
+            quote = Some(c);
         } else if c == b'>' {
             return Some(i + 1);
         }
@@ -1388,6 +1389,19 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
     Ok(SearchOutcome { total_available, fetched, pages_fetched, rows })
 }
 
+/// Blocker: a parsed HTML page with no listing markers at all (no JSON-LD
+/// product node applied, no price, no title) is not a listing — fail with
+/// NO_LISTING_DATA instead of returning an empty row.
+pub(crate) fn ensure_listing_data(row: &Row) -> Result<(), OlxError> {
+    if row.t.is_empty() && row.p.is_none() && row.id.is_null() {
+        return Err(OlxError::new(
+            "NO_LISTING_DATA",
+            "Parsed page contains no listing data (no JSON-LD product, price or title)",
+        ));
+    }
+    Ok(())
+}
+
 /// Detail one offer: by id via the API, falling back to HTML when the API bot-blocks and a url is given.
 pub fn detail_olx(
     id: Option<i64>,
@@ -1417,6 +1431,7 @@ pub fn detail_olx(
                     .map_err(OlxError::from_fetch)?;
                 let mut row = parse_olx_html_detail(&resp.body, &resp.final_url, max_desc_chars);
                 row.api_fallback_reason = Some(e.code);
+                ensure_listing_data(&row)?;
                 return Ok(row);
             }
             Err(e) => return Err(e),
@@ -1425,5 +1440,7 @@ pub fn detail_olx(
     // url-only path: HTML listing page -> JSON-LD / meta fallback
     let target = url.unwrap_or("");
     let resp = fetch_url(target, timeout, DEFAULT_RETRIES, MAX_BYTES).map_err(OlxError::from_fetch)?;
-    Ok(parse_olx_html_detail(&resp.body, &resp.final_url, max_desc_chars))
+    let row = parse_olx_html_detail(&resp.body, &resp.final_url, max_desc_chars);
+    ensure_listing_data(&row)?;
+    Ok(row)
 }

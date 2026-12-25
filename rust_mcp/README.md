@@ -5,7 +5,7 @@ A stdio JSON-RPC 2.0 server (MCP protocol `2024-11-05`) exposing two tools:
 in the parent project's `web_agent_tool.py`, built to run under a local model
 with a small memory footprint.
 
-- **Binary:** `target/release/olx-mcp` (~1.8 MB, stripped)
+- **Binary:** `target/release/olx-mcp` (~2.0 MB, stripped)
 - **Deps:** `ureq` 2 (json), `serde_json`, `url`, `urlencoding` — nothing else
 - **Release profile:** `strip = true`, `opt-level = "z"`, `lto = true`,
   `codegen-units = 1`, `panic = "abort"`
@@ -56,7 +56,7 @@ JSON-LD → anchor links).
 | `max_price` | integer | ≥0 | — | upper price bound (UAH) |
 | `category_id` | integer | — | — | OLX category filter |
 | `sort` | string | — | `created_at:desc` | e.g. `price:asc` |
-| `skip_promoted` | boolean | — | false | drop promoted offers |
+| `skip_promoted` | boolean | — | false | drop promoted offers (HTML fallback only; the JSON API path ignores it) |
 
 Returns:
 
@@ -80,7 +80,7 @@ Search items never carry descriptions (matches the Python `--no-desc` behaviour)
 Fetch one offer's details. Provide the listing **URL and/or the offer id**
 (at least one). URLs are validated: only `http`/`https` on `olx.ua` or
 `*.olx.ua` are accepted; anything else is rejected. Fetch strategy: offer API
-first, then listing HTML with JSON-LD / `__PRERENDERED_STATE__` extraction.
+first, then listing HTML (JSON-LD → `og:` meta / text extraction).
 
 | Argument | Type | Range | Notes |
 |---|---|---|---|
@@ -89,30 +89,36 @@ first, then listing HTML with JSON-LD / `__PRERENDERED_STATE__` extraction.
 
 Returns `{id, title, price, currency, city, date, url, description}` with real
 values from the page — no placeholders. `description` is truncated to 800
-characters (matches the Python `detail-olx` default `--max-chars`).
+characters (matches the Python `detail-olx` default `--max-chars`). If the
+parsed page has no title, no price and no offer id (no JSON-LD product, no
+`og:` meta), the call fails with `NO_LISTING_DATA` instead of returning an
+empty row.
 
 ## Tests
 
 ```bash
-cargo test        # 47 passed, 0 failed
+cargo test --offline   # 62 passed, 0 failed
 ```
 
-All tests use inline fixtures and call the pure parsing functions only — no
-network access. Fixture names and coverage live in `src/olx_tests.rs` plus
-inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`.
+All tests use inline fixtures and call the pure parsing/validation functions
+only — no network access (host validation is tested without DNS resolution).
+Fixture names and coverage live in `src/olx_tests.rs` plus inline
+`#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`,
+`src/fetch.rs`.
 
-## Measured footprint (live, 2026-12-25)
+## Measured footprint (live, 2026-12-26)
 
-`/usr/bin/time -v` over a stdio session (initialize + tools/call):
+`/usr/bin/time -v` over a stdio session (initialize + tools/call), two runs
+each:
 
 | Scenario | Max RSS | Elapsed |
 |---|---|---|
-| idle (startup only) | 2.8 MB | ~0.00 s |
-| `olx_search` "i7-3632qm" limit 5 | 4.8 MB | 0.33 s |
-| `olx_detail` (real listing URL) | 7.7 MB | 0.82 s |
+| idle (startup only) | 2.9 MB | ~0.00 s |
+| `olx_search` "i7-3632qm" limit 5 | 4.8 MB | 0.17–0.22 s |
+| `olx_detail` (real listing URL) | 7.6–7.9 MB | 0.67–0.77 s |
 
-All well under the ~15 MB target. The peak is dominated by the large
-pre-rendered OLX HTML body held transiently during fallback parsing.
+All well under the ~15 MB target. Peaks come from transiently buffered HTTP
+response bodies and the parsed document strings.
 
 ## MCP client configuration
 
@@ -136,13 +142,19 @@ pre-rendered OLX HTML body held transiently during fallback parsing.
   HTTP 403 to plain clients, so the tool falls back to listing HTML, which does
   not carry a publication date. The Python `detail-olx` behaves the same way
   (its output has no date key). Search results do carry dates.
-- **Synthetic ids in the anchor-only fallback tier.** When a page exposes only
-  bare anchor links, ids are derived with FNV-1a over the URL (Python uses
-  md5 there). They are stable within a run but differ from Python's values.
-- **Bot-block detection is status-driven.** On HTTP 403 the server switches to
-  the HTML fallback; Python additionally inspects body signatures.
-- **Entity unescaping runs once** per text run (Python unescapes twice; only
-  double-escaped entities would differ, which does not occur on OLX pages).
+- **Synthetic ids in fallback tiers without a real id.** When neither the API
+  payload nor JSON-LD/prerendered state carries an id, the seed is the listing
+  URL (or `title|price` when the URL equals the base URL) and ids are derived
+  with FNV-1a; Python uses md5[:8] over the same seeds. They are stable within
+  a run but differ from Python's values.
+- **Bot-block detection matches Python.** On HTTP 403 the server switches to
+  the HTML fallback; responses that look like a challenge page are also
+  detected from body/header signatures (known bot tokens, `cf-mitigated`,
+  captcha hints) and surface as `BOT_BLOCKED`.
+- **Entity unescaping runs once** per text run (Python additionally
+  double-unescapes `title`/`aria-label` attributes — `_html_attr` then
+  `_clean_text`; only double-escaped entities would differ, which does not
+  occur on OLX pages).
 - **No descriptions in `olx_search`** — by design, to keep responses compact.
 
 ## API shape note
