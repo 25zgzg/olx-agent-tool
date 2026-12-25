@@ -121,6 +121,20 @@ HTML output keeps at most `--links-limit` links (default `30`) and `--images-lim
                  └──────────────────────────────┘
 ```
 
+## 🦀 Rust MCP server (`rust_mcp/`)
+A low-memory **stdio MCP server** (JSON-RPC 2.0, protocol `2024-11-05`) exposing two tools —
+`olx_search` and `olx_detail` — as a Rust port of the OLX search/detail logic from
+`web_agent_tool.py`, built for running under a local model. Minimal deps
+(`ureq` 2, `serde_json`, `url`, `urlencoding`); release binary ~1.8 MB with
+`opt-level="z"` / LTO / strip. Measured Max RSS: idle 2.8 MB, search 4.8 MB,
+detail 7.7 MB (target ≤ ~15 MB).
+```bash
+cd rust_mcp && cargo build --release   # → target/release/olx-mcp
+cd rust_mcp && cargo test              # 47 passed (offline fixtures, no network)
+```
+Tool arguments, return shapes, MCP client configuration and honest limitations:
+[`rust_mcp/README.md`](rust_mcp/README.md).
+
 ## 🗂️ Repository layout
 
 ```
@@ -142,6 +156,7 @@ run_tests.sh / run_tests.ps1 convenience test runners (`-Quick` = 22 smoke tests
 test_plan.md                 test plan & coverage map
 STATUS.md                    handoff: current state, next steps, repo snapshot
 test.md                      original task notes / checklist
+rust_mcp/                    Rust MCP server (olx-mcp): stdio JSON-RPC 2.0, tools olx_search / olx_detail
 ```
 
 ## 🧪 Tests
@@ -178,10 +193,11 @@ fixture; DNS, `urllib.request.urlopen` and `time.sleep` are patched. No `xfail` 
 - [x] `search-olx` pagination (`--pages` / `--max-pages`) with `total_available` / `fetched` / `pages_fetched` metadata
 - [x] Private GitHub repository (`25zgzg/olx-agent-tool`)
 - [ ] Approve TZ → create `PLAN.md`
-- [ ] Port to Rust
+- [ ] Port to Rust — stage 1 done: `rust_mcp/olx-mcp` stdio MCP server (tools `olx_search` / `olx_detail`)
 
 ## 📄 Docs
 
 - [`STATUS.md`](STATUS.md) — what was done, what's next, repo snapshot
+- [`rust_mcp/README.md`](rust_mcp/README.md) — Rust MCP server: build, run, tools, tests, measured RSS, MCP config
 - [`test_plan.md`](test_plan.md) — test categories and contracts
 - `tz.md` — draft TZ (local, outside the repo)

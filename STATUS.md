@@ -1,17 +1,41 @@
 # olx_agent_tool — статус
 
-Оновлено: 2026-12-23
+Оновлено: 2026-12-25
 
 ## Де зупинились
-Гілка `feature/search-olx-pagination` (від `dev` = `3c86aea`, `dev` = `origin/dev`): один код-коміт
-`4866553` — пагінація `search-olx` (`--pages`/`--max-pages`, метадані `total_available`/`fetched`/
-`pages_fetched`; `web_agent_tool.py`, `tests/test_web_agent_tool_prerendered.py`). Не запушено,
-у `dev` не змерджено. Робоче дерево чисте (лише untracked `rust_poc/`, `tests/test_parity_py_vs_rust.py`).
-Повний прогін `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` → **749 passed, 0 xfailed**
-(базова лінія 714); 8 файлів за `pytest.ini` (збірка `--collect-only`: olx 122 · web 240 · batch 48 ·
-extra 181 · fixes 19 · fuzz 11 · http 41 · prerendered 87 = 749).
-Попередня гілка: `feature/olx-tests-hardening` змерджено ff у `dev` (`96a6862` → `0dd2416`) і запушено,
-далі STATUS-коміти `50633be`, `d2f56a5`, `3c86aea`; локальну feature-гілку збережено.
+Гілка `feature/local-qwen-rust-mcp` (від `36dbb1d`; історія містить `feature/search-olx-pagination`
+до `4866553` включно): код-коміт `c4ee828` — Rust MCP-сервер `olx-mcp` у `rust_mcp/` (stdio
+JSON-RPC 2.0, інструменти `olx_search`/`olx_detail`; порт логіки пошуку/деталей з
+`web_agent_tool.py`). Не запушено, у `dev` не змерджено. `cargo test` → **47 passed, 0 failed**;
+жива перевірка проти Python-CLI збігається (id/ціни/порядок; detail — description байт-у-байт).
+Max RSS: idle 2.8 МБ, search 4.8 МБ, detail 7.7 МБ (ціль ≤ ~15 МБ). Робоче дерево чисте.
+Попередня гілка: `feature/search-olx-pagination` (коміт `4866553`, пагінація `search-olx`, 749
+passed) — історію збережено; `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` → 749 passed.
+
+## Rust MCP-сервер `olx-mcp` (`c4ee828`, 2026-12-25; гілка `feature/local-qwen-rust-mcp`)
+- Новий крейт `rust_mcp/` (бінарник `olx-mcp`): stdio JSON-RPC 2.0, MCP protocol `2024-11-05`;
+  методи `initialize`/`notifications/initialized`/`ping`/`tools/list`/`tools/call`; некоректний
+  JSON → відповідь з помилкою (-32700), невідомий метод → -32601; збій інструмента → MCP
+  `isError:true` з `{code,message,status?}`; діагностика лише у stderr.
+- Залежності: ureq 2 (json), serde_json, url, urlencoding. Release-профіль: strip, opt-level="z",
+  lto, codegen-units=1, panic="abort". Бінарник ~1.8 МБ.
+- `olx_search`: API `https://www.olx.ua/api/v1/offers/` (query/limit/offset/currency/sort_by) +
+  HTML-фолбек (`__PRERENDERED_STATE__` → JSON-LD → anchor); аргументи query/limit(1..50)/
+  pages(1..10)/min_price/max_price/category_id/sort/skip_promoted; повертає
+  total_available/fetched/pages_fetched/items (без описів — як `--no-desc`).
+- `olx_detail`: API оголошення + HTML/JSON-LD фолбек; валідація URL (лише http/https,
+  olx.ua/*.olx.ua); опис обрізається до 800 символів; `date` зазвичай порожній (API деталей
+  повертає 403 → HTML-фолбек без дати; так само у Python `detail-olx`).
+- Виправлено плоску форму живого API: `{"data":[...],"metadata":{...}}` (раніше очікувалась
+  вкладена `data.data`/`data.metadata`; Python бачив цю форму через конверт `parse_json_doc`).
+- Виправлено панику на багатобайтових (кириличних) HTML: байтові case-insensitive пошуки в
+  `html.rs`/`olx.rs` замість нарізання `&str` на довільних зміщеннях; регресійний тест додано.
+- Тести: 47 офлайн unit-тестів (інлайн-фікстури, без мережі): `src/olx_tests.rs` + модулі в
+  `html.rs`/`urls.rs`/`rpc.rs`.
+- Документація: `rust_mcp/README.md` (білд/ран/інструменти/тести/RSS/MCP-конфіг/обмеження);
+  розділ у `README.md`; roadmap «Port to Rust» — перший ступінь виконано.
+- Обмеження (чесно): синтетичні id у anchor-фолбеку (FNV-1a замість md5 у Python); бот-блок
+  визначається за HTTP 403 (у Python ще за сигнатурою тіла); entity unescape один раз.
 
 ## Пагінація `search-olx` (`4866553`, 2026-12-23; гілка `feature/search-olx-pagination`)
 - Флаги: `--pages N` (деф. 1; лише ASCII-цифри ≥ 1, інакше JSON `INVALID_INPUT`, exit 2),
@@ -165,8 +189,10 @@ extra 181 · fixes 19 · fuzz 11 · http 41 · prerendered 87 = 749).
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
+- Гілку `feature/local-qwen-rust-mcp` (`c4ee828`, від `36dbb1d`; містить `4866553`) не запушено й
+  не змерджено — рішення за користувачем.
 - Гілку `feature/search-olx-pagination` (`4866553`, від `dev` = `3c86aea`) не запушено й не змерджено —
-  рішення за користувачем.
+  рішення за користувачем (її історію тепер містить `feature/local-qwen-rust-mcp`).
 - `rust_poc/ref_web_agent_tool.py` (2546 рядків) відстає від `web_agent_tool.py` (2729) після пагінації.
 - Гілку `feature/olx-tests-hardening` змерджено ff у `dev` і запушено в `origin/dev` (`0dd2416`); локальна feature-гілка не видалена.
 - Rust PoC повертає `INVALID_INPUT` замість `INVALID_SCHEME` (Python уже `INVALID_SCHEME`/exit 2).
@@ -184,6 +210,8 @@ extra 181 · fixes 19 · fuzz 11 · http 41 · prerendered 87 = 749).
 - `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` → 749 passed, 0 xfailed (через `pytest.ini`).
 - `.venv\Scripts\python.exe web_agent_tool.py --help` (`fetch`, `search-olx`, `facets-olx`,
   `detail-olx`, `cache-purge`); `olx_agent_tool.py --help` (`search`, `detail`, `gpu-watch`).
+- Rust MCP-сервер (`rust_mcp/`): `cargo build --release` → `target/release/olx-mcp`;
+  `cargo test` → 47 passed. Запуск: stdio JSON-RPC (деталі в `rust_mcp/README.md`).
 - `powershell -ExecutionPolicy Bypass -File run_tests.ps1 -Quick` → 22 passed (smoke; фільтр
   `help or test_cli_fetch_single_url_json or test_search_olx_single_query_tsv or blacklist_rejects`).
 - Rust PoC: `powershell -ExecutionPolicy Bypass -File rust_poc\run_poc.ps1`.
@@ -191,10 +219,16 @@ extra 181 · fixes 19 · fuzz 11 · http 41 · prerendered 87 = 749).
 ## Знімок репо
 - `dev` = `origin/dev` = `3c86aea`: `feature/olx-tests-hardening` змерджено ff (`96a6862` → `0dd2416`)
   і запушено; поверх — STATUS-коміти `50633be`, `d2f56a5`, `3c86aea`.
+- Робоча гілка `feature/local-qwen-rust-mcp` (від `36dbb1d`, що містить `feature/search-olx-pagination`
+  до `4866553` включно): коміт `c4ee828` (Rust MCP-сервер `rust_mcp/`) + docs-коміт поверх нього
+  (`README.md`, `STATUS.md`, `rust_mcp/README.md`);
+  не запушено, у `dev` не змерджено. Untracked: `rust_poc/`, `tests/test_parity_py_vs_rust.py`
+  (не додавати без рішення).
 - Робоча гілка `feature/search-olx-pagination` (від `dev` = `3c86aea`): коміт `4866553` (код + тести),
-  не запушено, у `dev` не змерджено. Робоче дерево чисте, untracked `rust_poc/`, `tests/test_parity_py_vs_rust.py`.
+  не запушено, у `dev` не змерджено.
 - Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний).
 - Локальні гілки (не видалені): `feature/olx-parser-core-fixes`, `feature/web-agent-tool`,
   `feature/olx-jsonld-stats-desc`, `feature/olx-live-fixes`, `chore/repo-presentation`,
   `feature/pasted-olx-compatibility`, `feature/olx-plan-day1`, `feature/olx-plan-day2`,
-  `feature/olx-risk-spec-tests`, `feature/olx-tests-hardening`, `feature/search-olx-pagination`.
+  `feature/olx-risk-spec-tests`, `feature/olx-tests-hardening`, `feature/search-olx-pagination`,
+  `feature/local-qwen-rust-mcp`.
