@@ -1,0 +1,497 @@
+// ---------------------------------------------------------------------------
+// olx_tests.rs — offline fixture tests for search/detail parsing (no network).
+// ---------------------------------------------------------------------------
+use serde_json::{json, Value};
+
+use crate::olx::{
+    olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
+    parse_olx_prerendered_state, pick_offer_item, synthetic_id, truncate_desc, DEFAULT_CURRENCY,
+    DEFAULT_SORT,
+};
+
+// ---------------------------------------------------------------------------
+// parse_olx_item — API item parsing
+// ---------------------------------------------------------------------------
+
+fn api_item() -> Value {
+    json!({
+        "id": 1122334455,
+        "url": "https://www.olx.ua/d/uk/obyavlenie/laptop-dell-xps-13-ID11UZjS.html?utm_source=feed",
+        "title": "Laptop Dell XPS 13 i7",
+        "description": "<p>Excellent laptop, 16 GB RAM.</p>",
+        "params": [
+            {"key": "price", "value": {"value": 25000, "currency": "UAH"}},
+            {"key": "state", "value": {"label": "Used", "key": "used_"}}
+        ],
+        "location": {"city": {"name": "Kyiv"}, "region": {"name": "Kyiv Oblast"}},
+        "category": {"id": 456},
+        "promotion": {"top_ad": true},
+        "business": false,
+        "last_refresh_time": "2026-12-20T10:00:00+02:00",
+        "created_time": "2026-12-19T08:00:00+02:00"
+    })
+}
+
+#[test]
+fn api_item_full_parse() {
+    let row = parse_olx_item(&api_item(), 800, false).expect("parse ok");
+    assert_eq!(row.id, json!(1122334455));
+    assert_eq!(row.t, "Laptop Dell XPS 13 i7");
+    assert_eq!(row.p, Some(25000));
+    assert_eq!(row.cur, "UAH");
+    assert_eq!(row.c, "Kyiv");
+    assert_eq!(row.cond, "Used");
+    assert!(row.promo, "top_ad marks the offer promoted");
+    assert_eq!(row.d, "2026-12-20", "date truncated to first 10 chars");
+    // /d/uk/ -> /uk/ and utm_source dropped
+    assert_eq!(
+        row.u,
+        "https://www.olx.ua/uk/obyavlenie/laptop-dell-xps-13-ID11UZjS.html"
+    );
+    assert_eq!(row.code, "ID11UZjS");
+    assert_eq!(row.search_url, "https://www.olx.ua/uk/list/q-ID11UZjS/");
+    assert!(row.desc.is_none(), "no description when include_desc=false");
+}
+
+#[test]
+fn api_item_description_parsed_when_requested() {
+    let row = parse_olx_item(&api_item(), 800, true).expect("parse ok");
+    let desc = row.desc.as_deref().unwrap();
+    assert!(desc.contains("Excellent laptop"), "desc: {}", desc);
+    assert!(desc.contains("16 GB RAM"));
+}
+
+#[test]
+fn api_item_price_float_truncates() {
+    let mut item = api_item();
+    item["params"][0]["value"]["value"] = json!(24999.75);
+    let row = parse_olx_item(&item, 800, false).expect("parse ok");
+    assert_eq!(row.p, Some(24999), "Python int() truncates toward zero");
+}
+
+#[test]
+fn api_item_missing_id_is_error() {
+    let item = json!({"title": "no id"});
+    assert!(parse_olx_item(&item, 800, false).is_err());
+}
+
+#[test]
+fn api_item_string_id_parsed() {
+    let mut item = api_item();
+    item["id"] = json!("1122334455");
+    let row = parse_olx_item(&item, 800, false).expect("parse ok");
+    assert_eq!(row.id, json!(1122334455));
+}
+
+#[test]
+fn api_item_city_falls_back_to_region() {
+    let mut item = api_item();
+    item["location"] = json!({"region": {"name": "Lviv Oblast"}});
+    let row = parse_olx_item(&item, 800, false).expect("parse ok");
+    assert_eq!(row.c, "Lviv Oblast");
+}
+
+#[test]
+fn api_item_promotion_flags() {
+    let mut item = api_item();
+    item["promotion"] = json!({"urgent": true});
+    let row = parse_olx_item(&item, 800, false).expect("parse ok");
+    assert!(row.promo);
+    item["promotion"] = json!({"top_ad": false, "urgent": false});
+    let row = parse_olx_item(&item, 800, false).expect("parse ok");
+    assert!(!row.promo);
+}
+
+#[test]
+fn api_item_mcp_json_compact() {
+    let row = parse_olx_item(&api_item(), 800, false).expect("parse ok");
+    let v = row.to_mcp_json(false);
+    assert_eq!(v["id"], json!(1122334455));
+    assert_eq!(v["title"], json!("Laptop Dell XPS 13 i7"));
+    assert_eq!(v["price"], json!(25000));
+    assert_eq!(v["currency"], json!("UAH"));
+    assert_eq!(v["city"], json!("Kyiv"));
+    assert_eq!(v["date"], json!("2026-12-20"));
+    assert!(v.get("description").is_none());
+    assert_eq!(v.as_object().unwrap().len(), 7);
+}
+
+// ---------------------------------------------------------------------------
+// parse_olx_prerendered_state — tier 1 HTML search
+// ---------------------------------------------------------------------------
+
+/// Build HTML with a JS-escaped `window.__PRERENDERED_STATE__ = "<json>";` blob.
+fn prerendered_html(state: &Value) -> String {
+    let state_json = serde_json::to_string(state).unwrap();
+    let blob_escaped = serde_json::to_string(&state_json).unwrap();
+    format!(
+        "<html><body><script>window.__PRERENDERED_STATE__ = {};</script></body></html>",
+        blob_escaped
+    )
+}
+
+fn prerendered_ad(id: i64, title: &str, slug_url: &str) -> Value {
+    json!({
+        "id": id,
+        "title": title,
+        "url": slug_url,
+        "price": {"regularPrice": {"value": "5000", "currencyCode": "UAH"}},
+        "location": {"cityName": "Lviv", "regionName": "Lviv Oblast"},
+        "isPromoted": false,
+        "createdTime": "2026-12-19T09:00:00+02:00",
+        "lastRefreshTime": "2026-12-22T09:00:00+02:00"
+    })
+}
+
+#[test]
+fn prerendered_state_parses_ads() {
+    let state = json!({
+        "listing": {"listing": {"ads": [
+            prerendered_ad(111, "Test ad one", "/uk/obyavlenie/test-ad-one-ID111aaaa.html"),
+            prerendered_ad(222, "Test ad two", "/uk/obyavlenie/test-ad-two-ID222bbbb.html")
+        ]}}
+    });
+    let html = prerendered_html(&state);
+    let rows =
+        parse_olx_prerendered_state(&html, "https://www.olx.ua/uk/list/q-test", 800, false, false)
+            .expect("parse ok");
+    assert_eq!(rows.len(), 2);
+    let row = &rows[0];
+    assert_eq!(row.id, json!(111));
+    assert_eq!(row.t, "Test ad one");
+    assert_eq!(row.p, Some(5000), "string price digits coerced");
+    assert_eq!(row.cur, "UAH");
+    assert_eq!(row.c, "Lviv");
+    assert_eq!(row.d, "2026-12-22");
+    assert_eq!(
+        row.u,
+        "https://www.olx.ua/uk/obyavlenie/test-ad-one-ID111aaaa.html"
+    );
+    assert_eq!(rows[1].id, json!(222));
+    for r in &rows {
+        assert_eq!(r.source.as_deref(), Some("html_prerendered_state"));
+    }
+}
+
+#[test]
+fn prerendered_state_skips_promoted_when_requested() {
+    let mut promoted = prerendered_ad(333, "Promoted ad", "/uk/obyavlenie/promo-ID333cccc.html");
+    promoted["isPromoted"] = json!(true);
+    let state = json!({"listing": {"listing": {"ads": [
+        prerendered_ad(444, "Normal ad", "/uk/obyavlenie/normal-ID444dddd.html"),
+        promoted
+    ]}}});
+    let html = prerendered_html(&state);
+    let base = "https://www.olx.ua/uk/list/q-test";
+    let rows = parse_olx_prerendered_state(&html, base, 800, false, false).expect("ok");
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].promo);
+    let rows = parse_olx_prerendered_state(&html, base, 800, false, true).expect("ok");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, json!(444));
+}
+
+#[test]
+fn prerendered_state_missing_blob_returns_empty() {
+    let rows = parse_olx_prerendered_state(
+        "<html><body>no state here</body></html>",
+        "https://www.olx.ua/uk/list/q-test",
+        800,
+        false,
+        false,
+    )
+    .expect("ok");
+    assert!(rows.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// parse_olx_html_search — tier 2 (JSON-LD) and tier 3 (anchor links)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn html_search_jsonld_itemlist() {
+    let ld = json!({
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "position": 1, "item": {
+                "@type": "Product",
+                "name": "CPU i7-3632qm",
+                "sku": "1122334455",
+                "offers": {
+                    "price": "1200",
+                    "priceCurrency": "UAH",
+                    "url": "https://www.olx.ua/uk/obyavlenie/cpu-i7-ID999zzz.html"
+                }
+            }}
+        ]
+    });
+    let html = format!(
+        "<html><body><script type=\"application/ld+json\">{}</script></body></html>",
+        serde_json::to_string(&ld).unwrap()
+    );
+    let rows = parse_olx_html_search(&html, "https://www.olx.ua/uk/list/q-cpu", 800, false, false)
+        .expect("parse ok");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.id, json!(1122334455), "numeric sku string becomes int");
+    assert_eq!(row.t, "CPU i7-3632qm");
+    assert_eq!(row.p, Some(1200));
+    assert_eq!(row.cur, "UAH");
+    assert_eq!(
+        row.u,
+        "https://www.olx.ua/uk/obyavlenie/cpu-i7-ID999zzz.html"
+    );
+    assert_eq!(row.code, "ID999zzz");
+    assert_eq!(row.source.as_deref(), Some("html_jsonld_fallback"));
+}
+
+#[test]
+fn html_search_jsonld_itemlist_synthetic_id_without_sku() {
+    let ld = json!({
+        "@type": "ItemList",
+        "itemListElement": [
+            {"item": {"name": "No sku item", "offers": {"price": "10"}}}
+        ]
+    });
+    let html = format!(
+        "<html><body><script type=\"application/ld+json\">{}</script></body></html>",
+        serde_json::to_string(&ld).unwrap()
+    );
+    let rows = parse_olx_html_search(&html, "https://www.olx.ua/uk/list/q-x", 800, false, false)
+        .expect("parse ok");
+    assert_eq!(rows.len(), 1);
+    // no URL -> id synthesized from title|price
+    assert!(rows[0].id.is_number());
+    assert!(rows[0].id.as_i64().unwrap() > 0);
+}
+
+#[test]
+fn html_search_anchor_links_tier3() {
+    let html = r#"<html><body>
+<div><a href="https://www.olx.ua/uk/obyavlenie/laptop-asus-ID555xyz.html">Laptop Asus</a></div>
+<div><a href="https://www.olx.ua/uk/obyavlenie/phone-galaxy-ID666uvw.html?search_reason=promoted">Phone Galaxy</a></div>
+</body></html>"#;
+    let rows = parse_olx_html_search(html, "https://www.olx.ua/uk/list/q-x", 800, false, false)
+        .expect("parse ok");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].t, "Laptop Asus");
+    assert!(!rows[0].promo);
+    assert_eq!(rows[1].t, "Phone Galaxy");
+    assert!(rows[1].promo, "search_reason=promoted detected");
+    // tracking param stripped from stored URL
+    assert_eq!(
+        rows[1].u,
+        "https://www.olx.ua/uk/obyavlenie/phone-galaxy-ID666uvw.html"
+    );
+    for r in &rows {
+        assert_eq!(r.source.as_deref(), Some("html_links_fallback"));
+        assert!(r.p.is_none(), "anchor tier has no price");
+    }
+    // skip_promoted drops the promoted one
+    let rows = parse_olx_html_search(html, "https://www.olx.ua/uk/list/q-x", 800, false, true)
+        .expect("parse ok");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].t, "Laptop Asus");
+}
+
+#[test]
+fn html_search_dedups_same_offer_twice() {
+    let url = "https://www.olx.ua/uk/obyavlenie/dup-item-ID777eeee.html";
+    let html = format!(
+        "<html><body>\
+         <a href=\"{}\">Dup</a><a href=\"{}\">Dup again</a>\
+         </body></html>",
+        url, url
+    );
+    let rows = parse_olx_html_search(&html, "https://www.olx.ua/uk/list/q-x", 800, false, false)
+        .expect("parse ok");
+    assert_eq!(rows.len(), 1, "same short id deduplicated");
+}
+
+#[test]
+fn html_search_prerendered_beats_jsonld() {
+    // Tier 1 present AND tier 2 present -> only tier 1 rows returned.
+    let state = json!({"listing": {"listing": {"ads": [
+        prerendered_ad(111, "From state", "/uk/obyavlenie/state-ad-ID111aaaa.html")
+    ]}}});
+    let ld = json!({
+        "@type": "ItemList",
+        "itemListElement": [
+            {"item": {"name": "From jsonld", "offers": {"price": "1"}}}
+        ]
+    });
+    let html = format!(
+        "<html><body>\
+         <script>window.__PRERENDERED_STATE__ = {};</script>\
+         <script type=\"application/ld+json\">{}</script>\
+         </body></html>",
+        serde_json::to_string(&serde_json::to_string(&state).unwrap()).unwrap(),
+        serde_json::to_string(&ld).unwrap()
+    );
+    let rows = parse_olx_html_search(&html, "https://www.olx.ua/uk/list/q-x", 800, false, false)
+        .expect("parse ok");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].t, "From state");
+    assert_eq!(rows[0].source.as_deref(), Some("html_prerendered_state"));
+}
+
+#[test]
+fn html_search_garbage_html_returns_empty() {
+    let rows =
+        parse_olx_html_search("<html><body>nothing useful</body></html>", "https://www.olx.ua/uk/list/q-x", 800, false, false)
+            .expect("parse ok");
+    assert!(rows.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// parse_olx_html_detail — JSON-LD product and HTML fallback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn html_detail_jsonld_product() {
+    let ld = json!({
+        "@type": "Product",
+        "name": "Dell XPS 13",
+        "sku": "1122334455",
+        "description": "<p>16 GB RAM, i7 processor</p>",
+        "offers": {
+            "price": "25000",
+            "priceCurrency": "UAH",
+            "areaServed": {"name": "Kyiv"},
+            "url": "https://www.olx.ua/uk/obyavlenie/dell-xps-ID11UZjS.html"
+        }
+    });
+    let html = format!(
+        "<html><body><script type=\"application/ld+json\">{}</script></body></html>",
+        serde_json::to_string(&ld).unwrap()
+    );
+    let row = parse_olx_html_detail(
+        &html,
+        "https://www.olx.ua/uk/obyavlenie/dell-xps-ID11UZjS.html",
+        800,
+    );
+    assert_eq!(row.id, json!(1122334455));
+    assert_eq!(row.t, "Dell XPS 13");
+    assert_eq!(row.p, Some(25000));
+    assert_eq!(row.cur, "UAH");
+    assert_eq!(row.c, "Kyiv");
+    let desc = row.desc.as_deref().unwrap();
+    assert!(desc.contains("16 GB RAM"), "desc: {}", desc);
+    assert_eq!(row.code, "ID11UZjS");
+    assert_eq!(row.search_url, "https://www.olx.ua/uk/list/q-ID11UZjS/");
+}
+
+#[test]
+fn html_detail_html_fallback_title_and_meta_desc() {
+    let html = r#"<html><head>
+<title>Laptop Dell XPS 13 - OLX</title>
+<meta property="og:description" content="Good laptop for work">
+</head><body><div>Some other text</div></body></html>"#;
+    let row = parse_olx_html_detail(html, "https://www.olx.ua/uk/obyavlenie/x-ID9aaaab.html", 800);
+    assert_eq!(row.t, "Laptop Dell XPS 13 - OLX");
+    assert_eq!(row.desc.as_deref(), Some("Good laptop for work"));
+    assert!(row.p.is_none());
+    assert_eq!(row.cur, DEFAULT_CURRENCY);
+    assert_eq!(row.source.as_deref(), Some("html_jsonld_fallback"));
+    // desc fell back to page text when no meta
+    let row2 = parse_olx_html_detail(
+        "<html><head><title>T</title></head><body><p>Fallback body text</p></body></html>",
+        "https://www.olx.ua/uk/obyavlenie/x-ID9aaaab.html",
+        800,
+    );
+    assert!(row2.desc.as_deref().unwrap().contains("Fallback body text"));
+}
+
+#[test]
+fn html_detail_description_truncated() {
+    let long_desc: String = (0..2000).map(|i| format!("word{}", i)).collect();
+    let row = parse_olx_html_detail(
+        &format!(
+            "<html><body><p>{}</p></body></html>",
+            long_desc
+        ),
+        "https://www.olx.ua/uk/obyavlenie/x-ID9aaaab.html",
+        100,
+    );
+    let desc = row.desc.as_deref().unwrap();
+    assert!(desc.chars().count() <= 100, "desc len: {}", desc.chars().count());
+    assert!(desc.ends_with('…') || desc.ends_with("..."), "truncation marker: {}", &desc[desc.len().saturating_sub(3)..]);
+}
+
+// ---------------------------------------------------------------------------
+// misc helpers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn olx_api_total_only_numeric() {
+    assert_eq!(olx_api_total(&json!({"total_elements": 1234})), Some(1234));
+    assert_eq!(olx_api_total(&json!({"total_elements": "1234"})), None);
+    assert_eq!(olx_api_total(&json!({"total_elements": true})), None);
+    assert_eq!(olx_api_total(&json!({})), None);
+    assert_eq!(olx_api_total(&json!(1234)), None);
+}
+
+#[test]
+fn parse_api_page_flat_live_shape() {
+    // Live OLX shape: metadata and the items array are top-level siblings.
+    // Python reaches this via parse_json_doc's envelope + .get("data") unwrap.
+    let parsed = json!({
+        "data": [
+            {"id": 1, "title": "A"},
+            {"id": 2, "title": "B"}
+        ],
+        "metadata": {"total_elements": 42},
+        "links": {}
+    });
+    let page = parse_api_page(&parsed);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.total_available, Some(42));
+}
+
+#[test]
+fn parse_api_page_degenerate_shapes() {
+    // No metadata / no data -> empty page, no total (matches Python returning []).
+    let page = parse_api_page(&json!({"links": {}}));
+    assert!(page.items.is_empty());
+    assert_eq!(page.total_available, None);
+    // data present but not an array -> no items
+    let page2 = parse_api_page(&json!({"data": {"x": 1}, "metadata": {"total_elements": 5}}));
+    assert!(page2.items.is_empty());
+    assert_eq!(page2.total_available, Some(5));
+}
+
+#[test]
+fn pick_offer_item_nested_and_flat() {
+    // Nested body: data holds the offer dict
+    let nested = json!({"data": {"id": 7, "title": "T"}});
+    assert_eq!(pick_offer_item(&nested), json!({"id": 7, "title": "T"}));
+    // Flat body: the body itself is the offer
+    let flat = json!({"id": 7, "title": "T"});
+    assert_eq!(pick_offer_item(&flat), flat);
+    // data present but not an object -> body itself
+    let arr = json!({"data": [1, 2]});
+    assert_eq!(pick_offer_item(&arr), arr);
+}
+
+#[test]
+fn truncate_desc_variants() {
+    assert_eq!(truncate_desc("short", 0), "short");
+    assert_eq!(truncate_desc("short", 10), "short");
+    let long: String = "a".repeat(500);
+    let t = truncate_desc(&long, 100);
+    assert!(t.chars().count() <= 100);
+    assert!(t.starts_with(&"a".repeat(99)));
+}
+
+#[test]
+fn synthetic_id_stable_and_positive() {
+    assert_eq!(synthetic_id("seed"), synthetic_id("seed"));
+    assert_ne!(synthetic_id("seed"), synthetic_id("other"));
+    assert!(synthetic_id("seed") > 0);
+}
+
+#[test]
+fn defaults_match_python_cli() {
+    assert_eq!(DEFAULT_CURRENCY, "UAH");
+    assert_eq!(DEFAULT_SORT, "created_at:desc");
+}

@@ -1,0 +1,18 @@
+[package]
+name = "olx-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Low-memory Rust MCP server (stdio JSON-RPC 2.0) for OLX.ua search and detail"
+
+[dependencies]
+ureq = { version = "2", features = ["json"] }
+serde_json = "1"
+url = "2"
+urlencoding = "2"
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

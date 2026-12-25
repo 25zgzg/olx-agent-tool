@@ -20,3 +20,6 @@ olx_cache.db
 # Generated test reports
 .test_report.txt
 riski.md
+
+# Rust build artifacts
+rust_mcp/target/

@@ -1,0 +1,1429 @@
+// OLX.ua domain logic: API client, item mapping, HTML search/detail parsing
+// and the search/detail orchestration. Ports web_agent_tool.py sections:
+// _parse_olx_item, _prerendered_ad_to_olx_item, parse_olx_prerendered_state,
+// parse_olx_html_search (3 tiers), _extract/_apply_jsonld_detail,
+// parse_olx_html_detail, extract_offers_from_html_links, fetch_olx_raw,
+// _fetch_single_olx_query (API + HTML-fallback orchestration), cmd_detail_olx.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{Map, Value, json};
+
+use crate::fetch::{FetchError, fetch_url};
+use crate::html::{
+    clean_text, extract_json_ld_objects, extract_prerendered_state, parse_html,
+    prerendered_listing_meta, strip_scripts_styles_comments,
+};
+use crate::urls::{
+    clean_olx_url, extract_short_id, normalize_olx_url, normalize_url,
+    short_id_search_url, slug_from_olx_url, url_is_promoted,
+};
+
+pub const OLX_API_BASE: &str = "https://www.olx.ua/api/v1/offers";
+pub const OLX_HTML_SEARCH_BASE: &str = "https://www.olx.ua/uk/list";
+pub const DEFAULT_CURRENCY: &str = "UAH";
+pub const DEFAULT_SORT: &str = "created_at:desc";
+pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
+pub const MAX_BYTES: usize = 5 * 1024 * 1024; // 5 MB, same as Python
+pub const DEFAULT_RETRIES: i32 = 2;
+
+// ---------------------------------------------------------------------------
+// JSON value helpers (Python str()/bool()/int() semantics)
+// ---------------------------------------------------------------------------
+
+/// Python str(v) for JSON values: null -> "", true/false -> "true"/"false".
+pub fn val_to_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Python truthiness for JSON values: false/null/0/""/[]/{} are falsy, everything else truthy.
+pub fn is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0 && !f.is_nan()).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+/// Python int(x): truncation toward zero for floats; None on NaN/inf/out-of-range.
+pub fn py_int(x: f64) -> Option<i64> {
+    if x.is_nan() || x.is_infinite() {
+        return None;
+    }
+    let t = x.trunc();
+    if t < i64::MIN as f64 || t > i64::MAX as f64 {
+        return None;
+    }
+    Some(t as i64)
+}
+
+/// Parse a JSON value the way Python int() would: i64 numbers pass through,
+/// floats truncate, strings must be a clean integer literal, bool/null rejected.
+pub fn parse_int_id(v: &Value) -> Option<i64> {
+    match v {
+        Value::Null | Value::Bool(_) => None,
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i)
+            } else {
+                py_int(n.as_f64()?)
+            }
+        }
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// FNV-1a (32-bit) synthetic row id for HTML-fallback tiers.
+/// Python uses md5(seed)[:8] -> int; ids are not compared across languages,
+/// so a stable 32-bit hash is equivalent (documented in rust_mcp/README.md).
+pub fn synthetic_id(seed: &str) -> i64 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in seed.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h as i64
+}
+
+/// _truncate_desc: max_chars <= 0 means unlimited; otherwise cut and add the ellipsis.
+pub fn truncate_desc(s: &str, max_desc_chars: usize) -> String {
+    if max_desc_chars > 0 && s.chars().count() > max_desc_chars {
+        let trimmed: String = s.chars().take(max_desc_chars - 1).collect();
+        format!("{}…", trimmed.trim_end())
+    } else {
+        s.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row — one compact OLX offer (Python's search/detail row dict)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub id: Value, // i64 number or synthetic/sku string
+    pub t: String,
+    pub p: Option<i64>,
+    pub cur: String,
+    pub c: String,
+    pub cat_id: Option<Value>, // kept as Value (number or null), like Python's cat.get("id")
+    pub cond: String,
+    pub promo: bool,
+    pub biz: bool,
+    pub d: String,
+    pub u: String,
+    pub code: String,
+    pub search_url: String,
+    pub desc: Option<String>, // present only when include_desc
+    pub source: Option<String>,
+    pub api_fallback_reason: Option<String>,
+}
+
+impl Row {
+    /// Serialize to a JSON object with Python's key presence rules:
+    /// always id/t/p/cur/c/cat_id/cond/promo/biz/d/u/code/search_url;
+    /// desc only when set; source/api_fallback_reason only when set.
+    pub fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("id".into(), self.id.clone());
+        m.insert("t".into(), json!(self.t));
+        if let Some(p) = &self.p {
+            m.insert("p".into(), json!(p));
+        } else {
+            m.insert("p".into(), Value::Null);
+        }
+        m.insert("cur".into(), json!(self.cur));
+        m.insert("c".into(), json!(self.c));
+        if let Some(v) = &self.cat_id {
+            m.insert("cat_id".into(), v.clone());
+        } else {
+            m.insert("cat_id".into(), Value::Null);
+        }
+        m.insert("cond".into(), json!(self.cond));
+        m.insert("promo".into(), json!(self.promo));
+        m.insert("biz".into(), json!(self.biz));
+        m.insert("d".into(), json!(self.d));
+        m.insert("u".into(), json!(self.u));
+        m.insert("code".into(), json!(self.code));
+        m.insert("search_url".into(), json!(self.search_url));
+        if let Some(desc) = &self.desc {
+            m.insert("desc".into(), json!(desc));
+        }
+        if let Some(src) = &self.source {
+            m.insert("source".into(), json!(src));
+        }
+        if let Some(r) = &self.api_fallback_reason {
+            m.insert("api_fallback_reason".into(), json!(r));
+        }
+        Value::Object(m)
+    }
+
+    /// MCP-facing compact view: {id,title,price,currency,city,date,url[,description]}.
+    pub fn to_mcp_json(&self, with_desc: bool) -> Value {
+        let mut m = Map::new();
+        m.insert("id".into(), self.id.clone());
+        m.insert("title".into(), json!(self.t));
+        if let Some(p) = &self.p {
+            m.insert("price".into(), json!(p));
+        } else {
+            m.insert("price".into(), Value::Null);
+        }
+        m.insert("currency".into(), json!(self.cur));
+        m.insert("city".into(), json!(self.c));
+        m.insert("date".into(), json!(self.d));
+        m.insert("url".into(), json!(self.u));
+        if with_desc {
+            m.insert("description".into(), json!(self.desc.as_deref().unwrap_or("")));
+        }
+        Value::Object(m)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// _parse_olx_item — map one API offer onto the compact row
+// ---------------------------------------------------------------------------
+
+pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -> Result<Row, String> {
+    let obj = item.as_object().ok_or_else(|| "Missing 'id'".to_string())?;
+    let raw_id = obj.get("id").ok_or_else(|| "Missing 'id'".to_string())?;
+    let oid = parse_int_id(raw_id).ok_or_else(|| "Invalid 'id'".to_string())?;
+
+    let mut price_val: Option<i64> = None;
+    let mut currency = DEFAULT_CURRENCY.to_string();
+    let mut condition = String::new();
+    if let Some(params) = obj.get("params").and_then(|p| p.as_array()) {
+        for p in params {
+            let po = match p.as_object() {
+                Some(o) => o,
+                None => continue,
+            };
+            // p.get("value") or {} — falsy or non-dict values collapse to an empty map
+            let val = match po.get("value") {
+                Some(v) if v.is_object() => v,
+                _ => &Value::Null,
+            };
+            let val_obj = match val {
+                Value::Object(m) => m,
+                _ => &Map::new(),
+            };
+            let key = po.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            if key == "price" {
+                if let Some(rv) = val_obj.get("value") {
+                    if rv.is_number() && !rv.is_boolean() {
+                        if let Some(f) = rv.as_f64() {
+                            price_val = py_int(f);
+                        }
+                    }
+                }
+                if let Some(cur) = val_obj.get("currency").and_then(|c| c.as_str()) {
+                    if !cur.is_empty() {
+                        currency = cur.to_string();
+                    }
+                }
+            } else if key == "state" {
+                let label = val_obj.get("label").filter(|v| is_truthy(v));
+                let key2 = val_obj.get("key").filter(|v| is_truthy(v));
+                let s = match label.or(key2) {
+                    Some(v) => val_to_string(v),
+                    None => String::new(),
+                };
+                condition = s.trim().to_string();
+            }
+        }
+    }
+
+    let loc = obj.get("location").and_then(|l| l.as_object());
+    let city_node = loc.and_then(|l| l.get("city")).and_then(|c| c.as_object());
+    let region_node = loc.and_then(|l| l.get("region")).and_then(|r| r.as_object());
+    let city_name = |node: Option<&Map<String, Value>>| -> Option<String> {
+        node.and_then(|n| n.get("name")).filter(|v| is_truthy(v)).map(val_to_string)
+    };
+    let city = city_name(city_node)
+        .or_else(|| city_name(region_node))
+        .unwrap_or_default();
+
+    let cat = obj.get("category").and_then(|c| c.as_object());
+    let cat_id = cat.and_then(|c| c.get("id")).cloned();
+
+    let promo = obj.get("promotion").and_then(|p| p.as_object());
+    let promo_flag = |k: &str| -> bool {
+        promo.map(|p| p.get(k).is_some_and(is_truthy)).unwrap_or(false)
+    };
+    let promo = promo_flag("highlighted") || promo_flag("top_ad") || promo_flag("urgent");
+
+    let biz = obj.get("business").is_some_and(is_truthy);
+
+    let d_raw = obj
+        .get("last_refresh_time")
+        .filter(|v| is_truthy(v))
+        .or_else(|| obj.get("created_time").filter(|v| is_truthy(v)))
+        .map(val_to_string)
+        .unwrap_or_default();
+    let d: String = d_raw.chars().take(10).collect();
+
+    let url_raw = obj.get("url").filter(|v| is_truthy(v)).map(val_to_string).unwrap_or_default();
+    let u = clean_olx_url(&normalize_olx_url(url_raw.trim()));
+    let code = extract_short_id(&u).unwrap_or_default();
+    let search_url = if code.is_empty() { String::new() } else { short_id_search_url(&code) };
+
+    let mut desc: Option<String> = None;
+    if include_desc {
+        let raw_desc = obj.get("description").filter(|v| is_truthy(v)).map(val_to_string).unwrap_or_default();
+        if !raw_desc.is_empty() {
+            let base = if u.is_empty() { "https://www.olx.ua/".to_string() } else { u.clone() };
+            desc = Some(parse_html(&raw_desc, &base, max_desc_chars).text);
+        } else {
+            desc = Some(String::new());
+        }
+    }
+
+    Ok(Row {
+        id: json!(oid),
+        t: val_to_string(obj.get("title").unwrap_or(&Value::Null)).trim().to_string(),
+        p: price_val,
+        cur: currency,
+        c: city.trim().to_string(),
+        cat_id,
+        cond: condition,
+        promo,
+        biz,
+        d,
+        u,
+        code,
+        search_url,
+        desc,
+        source: None,
+        api_fallback_reason: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// _apply_jsonld_detail / parse_olx_html_detail
+// ---------------------------------------------------------------------------
+
+/// Parse an offers price like Python int(float(str(p).replace(" ","").replace(",","."))).
+fn parse_offers_price(v: &Value) -> Option<i64> {
+    let s = val_to_string(v);
+    let s = s.replace(' ', "").replace(',', ".");
+    let f = s.parse::<f64>().ok()?;
+    py_int(f)
+}
+
+/// _apply_jsonld_detail: fill a row from one JSON-LD object; true when it is a product/offer/vehicle node.
+fn apply_jsonld_detail(out: &mut Row, obj: &Value, url: &str, max_desc_chars: usize) -> bool {
+    let otype = val_to_string(obj.get("@type").unwrap_or(&Value::Null)).to_lowercase();
+    let has_sku = obj.get("sku").is_some();
+    if !(otype == "product" || otype == "offer" || otype == "vehicle" || has_sku) {
+        return false;
+    }
+    if let Some(sku) = obj.get("sku") {
+        let s = val_to_string(sku).trim().to_string();
+        if let Some(i) = parse_int_id(&Value::String(s.clone())) {
+            out.id = json!(i);
+        } else if !s.is_empty() {
+            out.id = json!(s);
+        }
+    }
+    if is_truthy(obj.get("name").unwrap_or(&Value::Null)) && out.t.is_empty() {
+        out.t = clean_text(&val_to_string(obj.get("name").unwrap()));
+    }
+    if is_truthy(obj.get("description").unwrap_or(&Value::Null)) && out.desc.as_deref().unwrap_or("").is_empty() {
+        let parsed = parse_html(&val_to_string(obj.get("description").unwrap()), url, max_desc_chars);
+        out.desc = Some(parsed.text);
+    }
+    let offers = obj.get("offers");
+    let offers = match offers {
+        Some(Value::Array(a)) if !a.is_empty() => Some(&a[0]),
+        Some(v @ Value::Object(_)) => Some(v),
+        _ => None,
+    };
+    if let Some(o) = offers {
+        if let Some(price) = o.get("price") {
+            if !price.is_null() {
+                out.p = parse_offers_price(price);
+            }
+        }
+        if is_truthy(o.get("priceCurrency").unwrap_or(&Value::Null)) {
+            let pc = val_to_string(o.get("priceCurrency").unwrap()).trim().to_string();
+            if !pc.is_empty() {
+                out.cur = pc;
+            }
+        }
+        if is_truthy(o.get("url").unwrap_or(&Value::Null)) {
+            let safe = normalize_url(&val_to_string(o.get("url").unwrap()), Some(url));
+            if !safe.is_empty() {
+                out.u = clean_olx_url(&normalize_olx_url(&safe));
+            }
+        }
+        let area = o.get("areaServed");
+        if let Some(a) = area.and_then(|a| a.as_object()) {
+            if is_truthy(a.get("name").unwrap_or(&Value::Null)) {
+                out.c = clean_text(&val_to_string(a.get("name").unwrap()));
+            }
+        }
+    }
+    true
+}
+
+pub fn parse_olx_html_detail(raw_html: &str, url: &str, max_desc_chars: usize) -> Row {
+    let mut out = Row {
+        id: Value::Null,
+        t: String::new(),
+        p: None,
+        cur: DEFAULT_CURRENCY.to_string(),
+        c: String::new(),
+        cat_id: None,
+        cond: String::new(),
+        promo: false,
+        biz: false,
+        d: String::new(),
+        u: clean_olx_url(&normalize_olx_url(&normalize_url(url, None))),
+        code: String::new(),
+        search_url: String::new(),
+        desc: Some(String::new()),
+        source: Some("html_jsonld_fallback".to_string()),
+        api_fallback_reason: None,
+    };
+    for obj in extract_json_ld_objects(raw_html) {
+        if apply_jsonld_detail(&mut out, &obj, url, max_desc_chars) {
+            break;
+        }
+    }
+
+    if out.t.is_empty() || out.desc.as_deref().unwrap_or("").is_empty() {
+        let parsed = parse_html(raw_html, url, max_desc_chars);
+        if out.t.is_empty() {
+            out.t = if !parsed.title.is_empty() {
+                parsed.title
+            } else {
+                parsed.meta.get("og:title").cloned().unwrap_or_default()
+            };
+        }
+        if out.desc.as_deref().unwrap_or("").is_empty() {
+            let meta_desc = parsed
+                .meta
+                .get("og:description")
+                .or_else(|| parsed.meta.get("description"))
+                .cloned()
+                .unwrap_or_default();
+            let base = if meta_desc.is_empty() { parsed.text.clone() } else { meta_desc };
+            out.desc = Some(truncate_desc(&base, max_desc_chars));
+        }
+    }
+
+    let u = clean_olx_url(&normalize_olx_url(&out.u));
+    let code = extract_short_id(&u).unwrap_or_default();
+    out.u = u;
+    out.search_url = if code.is_empty() { String::new() } else { short_id_search_url(&code) };
+    out.code = code;
+    out
+}
+
+// ---------------------------------------------------------------------------
+// extract_offers_from_html_links — anchor-link fallback tier
+// ---------------------------------------------------------------------------
+
+pub struct OfferLink {
+    pub short_id: String,
+    pub title: String,
+    pub url: String,
+    pub promoted: bool,
+}
+
+/// Replace every <...> tag with a single space (Python re.sub(r"<[^>]+>", " ", s)).
+fn strip_tags_to_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // find the closing '>' (quote-aware like a browser would)
+            let mut j = i;
+            let mut in_quote = false;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if in_quote {
+                    if c == b'"' || c == b'\'' {
+                        in_quote = false;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    in_quote = true;
+                } else if c == b'>' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' {
+                out.push(' ');
+                i = j + 1;
+                continue;
+            }
+        }
+        let c = s[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+pub fn extract_offers_from_html_links(html: &str, base_url: &str, skip_promoted: bool) -> Vec<OfferLink> {
+    let mut offers: Vec<OfferLink> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    // Ignore anchors inside <script>/<style> blocks or HTML comments.
+    let src = strip_scripts_styles_comments(html);
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && starts_anchor(&src, i) {
+            // <a attrs>inner</a>
+            let open_end = match find_open_tag_end_local(&src, i) {
+                Some(e) => e,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let attrs = &src[i + 2..open_end];
+            let close = match find_ci_local(&src, open_end, b"</a") {
+                Some(c) => c,
+                None => {
+                    i = open_end;
+                    continue;
+                }
+            };
+            let inner = &src[open_end..close];
+            let gt = find_ci_local(&src, close, b">");
+            i = if let Some(g) = gt { g + 1 } else { close + 3 };
+
+            let href = crate::html::html_attr(attrs, "href").trim().to_string();
+            if href.is_empty() {
+                continue;
+            }
+            let resolved = normalize_url(&href, Some(base_url));
+            if resolved.is_empty() {
+                continue;
+            }
+            let lower = resolved.to_lowercase();
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                continue;
+            }
+            if !lower.contains("/obyavlenie/") {
+                continue;
+            }
+            let promo = url_is_promoted(&href); // raw href, like Python
+            if skip_promoted && promo {
+                continue;
+            }
+            let short_id = extract_short_id(&resolved).unwrap_or_default();
+            let cleaned = clean_olx_url(&normalize_olx_url(&resolved));
+            let key = if !short_id.is_empty() {
+                format!("id:{}", short_id.to_lowercase())
+            } else {
+                format!("url:{}", cleaned)
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            let mut title = clean_text(&strip_tags_to_spaces(inner));
+            if title.is_empty() {
+                title = clean_text(&crate::html::html_attr(attrs, "aria-label"));
+            }
+            if title.is_empty() {
+                title = clean_text(&crate::html::html_attr(attrs, "title"));
+            }
+            if title.is_empty() {
+                title = slug_from_olx_url(&resolved);
+            }
+            if title.is_empty() {
+                title = short_id.clone();
+            }
+            let title: String = title.chars().take(200).collect();
+            offers.push(OfferLink {
+                short_id,
+                title,
+                url: cleaned,
+                promoted: promo,
+            });
+            continue;
+        }
+        i += 1;
+    }
+    offers
+}
+
+fn starts_anchor(hay: &str, pos: usize) -> bool {
+    hay[pos..].starts_with("<a")
+        && match hay[pos + 2..].chars().next() {
+            None => true,
+            Some(c) => c.is_ascii_whitespace() || c == '>' || c == '/',
+        }
+}
+
+fn find_open_tag_end_local(hay: &str, start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut in_quote = false;
+    while i < hay.len() {
+        let c = hay.as_bytes()[i];
+        if in_quote {
+            if c == b'"' || c == b'\'' {
+                in_quote = false;
+            }
+        } else if c == b'"' || c == b'\'' {
+            in_quote = true;
+        } else if c == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ci_local(hay: &str, from: usize, needle: &[u8]) -> Option<usize> {
+    let nb = needle.len();
+    let bytes = hay.as_bytes();
+    let mut i = from;
+    while i + nb <= bytes.len() {
+        if bytes[i..i + nb].eq_ignore_ascii_case(needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Error type + URL query encoding (Python quote_plus semantics)
+// ---------------------------------------------------------------------------
+
+/// Non-fetch errors surfaced by the OLX layer (parse failures, invalid input).
+#[derive(Debug)]
+pub struct OlxError {
+    pub code: String,
+    pub message: String,
+    pub status: Option<u16>,
+}
+
+impl OlxError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self { code: code.to_string(), message: message.into(), status: None }
+    }
+
+    pub fn is_bot_blocked(&self) -> bool {
+        self.code == "BOT_BLOCKED" || self.status == Some(403)
+    }
+
+    /// Wrap a fetch error so 403/bot-block keeps its status for the fallback decision.
+    pub fn from_fetch(e: FetchError) -> Self {
+        Self { code: e.code, message: e.message, status: e.status }
+    }
+}
+
+/// Percent-encode like Python urllib.parse.quote_plus(s, safe=''):
+/// unreserved [A-Za-z0-9_.-~] pass through, space -> '+', everything else %XX.
+fn url_query_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'~' => out.push(*b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn build_query(pairs: &[(&str, String)]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (k, v) in pairs {
+        parts.push(format!("{}={}", url_query_encode(k), url_query_encode(&v)));
+    }
+    parts.join("&")
+}
+
+// ---------------------------------------------------------------------------
+// _prerendered_ad_to_olx_item / parse_olx_prerendered_state
+// ---------------------------------------------------------------------------
+
+/// Map one __PRERENDERED_STATE__ ad dict onto the API offer shape _parse_olx_item consumes.
+pub fn prerendered_ad_to_olx_item(ad: &Value, base_url: &str) -> Value {
+    let price = ad.get("price").and_then(|p| p.as_object());
+    let regular = price.and_then(|p| p.get("regularPrice")).and_then(|r| r.as_object());
+    let mut price_val = regular.and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null);
+    if let Some(s) = price_val.as_str() {
+        let t = s.trim();
+        if !t.is_empty() && t.is_ascii() && t.chars().all(|c| c.is_ascii_digit()) {
+            price_val = json!(t.parse::<i64>().unwrap_or(0));
+        }
+    }
+
+    let mut params: Vec<Value> = Vec::new();
+    if !price_val.is_null() {
+        let mut val_map = Map::new();
+        val_map.insert("value".into(), price_val.clone());
+        if let Some(cc) = regular.and_then(|r| r.get("currencyCode")) {
+            if !cc.is_null() {
+                val_map.insert("currency".into(), cc.clone());
+            }
+        }
+        params.push(json!({"key": "price", "value": val_map}));
+    }
+    if let Some(ps) = ad.get("params").and_then(|p| p.as_array()) {
+        for p in ps {
+            let po = match p.as_object() {
+                Some(o) => o,
+                None => continue,
+            };
+            if po.get("key").and_then(|k| k.as_str()) == Some("state") && is_truthy(po.get("value").unwrap_or(&Value::Null))
+            {
+                let state_val = po.get("value").unwrap();
+                let state_label = match state_val {
+                    Value::Object(m) => {
+                        let l = m.get("label").filter(|v| is_truthy(v));
+                        let k = m.get("key").filter(|v| is_truthy(v));
+                        l.or(k).map(val_to_string).unwrap_or_default()
+                    }
+                    other => val_to_string(other),
+                };
+                params.push(json!({"key": "state", "value": {"label": state_label}}));
+                break;
+            }
+        }
+    }
+
+    let loc = ad.get("location").and_then(|l| l.as_object());
+    let cat = ad.get("category").and_then(|c| c.as_object());
+    let raw_url = ad
+        .get("url")
+        .filter(|v| is_truthy(v))
+        .or_else(|| ad.get("externalUrl").filter(|v| is_truthy(v)))
+        .map(val_to_string)
+        .unwrap_or_default();
+    let url = if raw_url.is_empty() {
+        String::new()
+    } else {
+        normalize_url(&raw_url, Some(base_url))
+    };
+
+    // Keep the whole promotion block; isPromoted is the summary flag and always wins.
+    let mut promotion = ad.get("promotion").and_then(|p| p.as_object()).cloned().unwrap_or_default();
+    if is_truthy(ad.get("isPromoted").unwrap_or(&Value::Null)) {
+        promotion.insert("highlighted".into(), json!(true));
+    }
+
+    let city_name = loc.and_then(|l| l.get("cityName")).cloned().unwrap_or(Value::Null);
+    let region_name = loc.and_then(|l| l.get("regionName")).cloned().unwrap_or(Value::Null);
+    let cat_id = cat.and_then(|c| c.get("id")).cloned().unwrap_or(Value::Null);
+
+    let mut item = Map::new();
+    item.insert("id".into(), ad.get("id").cloned().unwrap_or(Value::Null));
+    item.insert("title".into(), ad.get("title").cloned().unwrap_or(Value::Null));
+    item.insert("description".into(), ad.get("description").cloned().unwrap_or(Value::Null));
+    item.insert("url".into(), json!(url));
+    item.insert("params".into(), json!(params));
+    item.insert(
+        "location".into(),
+        json!({"city": {"name": city_name}, "region": {"name": region_name}}),
+    );
+    item.insert("category".into(), json!({"id": cat_id}));
+    item.insert("promotion".into(), Value::Object(promotion));
+    item.insert("business".into(), json!(is_truthy(ad.get("isBusiness").unwrap_or(&Value::Null))));
+    item.insert("last_refresh_time".into(), ad.get("lastRefreshTime").filter(|v| is_truthy(v)).cloned().unwrap_or(json!("")));
+    item.insert("created_time".into(), ad.get("createdTime").filter(|v| is_truthy(v)).cloned().unwrap_or(json!("")));
+    Value::Object(item)
+}
+
+pub fn parse_olx_prerendered_state(
+    raw_html: &str,
+    base_url: &str,
+    max_desc_chars: usize,
+    include_desc: bool,
+    skip_promoted: bool,
+) -> Result<Vec<Row>, String> {
+    let state = match extract_prerendered_state(raw_html) {
+        Some(s) => s,
+        None => return Ok(Vec::new()),
+    };
+    let listing = state.get("listing").and_then(|l| l.get("listing"));
+    let ads = match listing.and_then(|l| l.get("ads")).and_then(|a| a.as_array()) {
+        Some(a) => a,
+        None => return Ok(Vec::new()),
+    };
+    let base_norm = clean_olx_url(&normalize_olx_url(&normalize_url(base_url, None)));
+    let mut rows: Vec<Row> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    for ad in ads {
+        if !ad.is_object() {
+            continue;
+        }
+        let item = prerendered_ad_to_olx_item(ad, base_url);
+        let row = match parse_olx_item(&item, max_desc_chars, include_desc) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let u = &row.u;
+        let u_lower = u.to_ascii_lowercase();
+        let id_key = row.id.to_string();
+        if (skip_promoted && row.promo)
+            || !(u_lower.starts_with("http://") || u_lower.starts_with("https://"))
+            || seen_ids.contains(&id_key)
+            || (u != &base_norm && seen_urls.contains(u))
+        {
+            continue;
+        }
+        seen_ids.insert(id_key);
+        if u != &base_norm {
+            seen_urls.insert(u.clone());
+        }
+        let mut row = row;
+        row.source = Some("html_prerendered_state".to_string());
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// API client: search page + single offer by id
+// ---------------------------------------------------------------------------
+
+/// _olx_api_total: only total_elements from metadata.
+pub fn olx_api_total(metadata: &Value) -> Option<i64> {
+    let m = metadata.as_object()?;
+    let v = m.get("total_elements")?;
+    match v {
+        Value::Number(n) if n.is_i64() && !v.is_boolean() => n.as_i64(),
+        _ => None,
+    }
+}
+
+pub struct ApiPage {
+    pub items: Vec<Value>,
+    pub total_available: Option<i64>,
+}
+
+/// fetch_olx_raw: GET the API search page, return items + total.
+pub fn fetch_olx_raw(
+    query: &str,
+    limit: i64,
+    offset: i64,
+    category_id: Option<i64>,
+    min_price: Option<i64>,
+    max_price: Option<i64>,
+    currency: &str,
+    sort_by: &str,
+    timeout: u64,
+) -> Result<ApiPage, OlxError> {
+    let limit_eff = limit.clamp(1, 50);
+    let offset_eff = offset.max(0);
+    let mut pairs: Vec<(&str, String)> = vec![
+        ("query", query.to_string()),
+        ("limit", limit_eff.to_string()),
+        ("offset", offset_eff.to_string()),
+        ("currency", currency.to_string()),
+        ("sort_by", sort_by.to_string()),
+    ];
+    if let Some(c) = category_id {
+        pairs.push(("category_id", c.to_string()));
+    }
+    if let Some(p) = min_price {
+        pairs.push(("filter_float_price:from", p.to_string()));
+    }
+    if let Some(p) = max_price {
+        pairs.push(("filter_float_price:to", p.to_string()));
+    }
+    let url = format!("{}/?{}", OLX_API_BASE, build_query(&pairs));
+    let resp = fetch_url(&url, timeout, DEFAULT_RETRIES, MAX_BYTES)
+        .map_err(OlxError::from_fetch)?;
+    let parsed: Value = serde_json::from_str(&resp.body).map_err(|e| {
+        OlxError::new("INVALID_JSON", format!("Malformed JSON: {}", e))
+    })?;
+    Ok(parse_api_page(&parsed))
+}
+
+/// Unpack the top level of a search API response body.
+///
+/// The live API returns `{"data": [<items>], "metadata": {...}, "links": {...}}` —
+/// `metadata` and the items array are siblings at the top level. Python reaches
+/// this shape because `parse_json_doc` wraps the body in `{"type": "json", "data": BODY}`
+/// and `fetch_olx_raw` unwraps that envelope with `.get("data")`; here we read the
+/// body directly, so no envelope unwrapping happens.
+pub fn parse_api_page(parsed: &Value) -> ApiPage {
+    let mut total_available = None;
+    if let Some(m) = parsed.get("metadata") {
+        total_available = olx_api_total(m);
+    }
+    let items = match parsed.get("data").and_then(|d| d.as_array()) {
+        Some(a) => a.clone(),
+        None => Vec::new(),
+    };
+    ApiPage { items, total_available }
+}
+
+/// GET /api/v1/offers/<id>/ — returns the offer dict (data.data when present else data).
+pub fn fetch_offer_by_id(id: i64, timeout: u64) -> Result<Value, OlxError> {
+    let url = format!("{}/{}/", OLX_API_BASE, id);
+    let resp = fetch_url(&url, timeout, DEFAULT_RETRIES, MAX_BYTES)
+        .map_err(OlxError::from_fetch)?;
+    let parsed: Value = serde_json::from_str(&resp.body).map_err(|e| {
+        OlxError::new("INVALID_JSON", format!("Malformed JSON: {}", e))
+    })?;
+    let item = pick_offer_item(&parsed);
+    if !item.is_object() {
+        return Err(OlxError::new("API_INVALID_RESPONSE", "Malformed OLX API payload: not an object"));
+    }
+    Ok(item)
+}
+
+/// Pick the offer dict out of a detail API response body.
+///
+/// Python: `item = data.get("data") if isinstance(data, dict) and
+/// isinstance(data.get("data"), dict) else data`, where `data` is the response
+/// body after the `parse_json_doc` envelope is unwrapped. So: if the body has a
+/// `data` key holding an object, that is the offer; otherwise the body itself is.
+pub fn pick_offer_item(parsed: &Value) -> Value {
+    match parsed.get("data") {
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => parsed.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parse_olx_html_search — 3 tiers: prerendered state -> JSON-LD -> anchor links
+// ---------------------------------------------------------------------------
+
+fn dedup_key(oid: Option<&Value>, url: &str, title: &str, price: Option<i64>, base_norm: &str) -> String {
+    if let Some(o) = oid {
+        let s = val_to_string(o);
+        if !s.trim().is_empty() {
+            return format!("id:{}", s);
+        }
+    }
+    if !url.is_empty() && url != base_norm {
+        return format!("url:{}", url);
+    }
+    format!("title:{}|{}", title, match price { Some(p) => p.to_string(), None => "None".to_string() })
+}
+
+pub fn parse_olx_html_search(
+    raw_html: &str,
+    base_url: &str,
+    max_desc_chars: usize,
+    include_desc: bool,
+    skip_promoted: bool,
+) -> Result<Vec<Row>, OlxError> {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let base_norm = clean_olx_url(&normalize_olx_url(&normalize_url(base_url, None)));
+
+    // Tier 1: embedded __PRERENDERED_STATE__ (full offer payload incl. prices/city).
+    let prerendered = parse_olx_prerendered_state(raw_html, base_url, max_desc_chars, include_desc, skip_promoted)
+        .map_err(|e| OlxError::new("PRERENDERED_STATE_ERROR", e))?;
+    if !prerendered.is_empty() {
+        return Ok(prerendered);
+    }
+
+    // Tier 2: JSON-LD ItemList / Product.
+    for obj in extract_json_ld_objects(raw_html) {
+        let otype = val_to_string(obj.get("@type").unwrap_or(&Value::Null)).to_lowercase();
+        if otype == "itemlist" {
+            for el in obj.get("itemListElement").and_then(|e| e.as_array()).unwrap_or(&Vec::new()) {
+                let el_obj = match el.as_object() {
+                    Some(o) => o,
+                    None => continue,
+                };
+                let item = match el_obj.get("item") {
+                    Some(v @ Value::Object(_)) => v.clone(),
+                    _ => Value::Object(el_obj.clone()),
+                };
+                let item = match item.as_object() {
+                    Some(o) => o.clone(),
+                    None => continue,
+                };
+                let mut offers = item.get("offers").cloned().unwrap_or(Value::Null);
+                if let Value::Array(a) = &offers {
+                    if let Some(first) = a.first() {
+                        offers = first.clone();
+                    }
+                }
+                let offers = match offers.as_object() {
+                    Some(o) => o,
+                    None => &Map::new(),
+                };
+                let raw_u = val_to_string(item.get("url").unwrap_or(&Value::Null))
+                    .trim()
+                    .to_string();
+                let raw_u = if raw_u.is_empty() {
+                    val_to_string(offers.get("url").unwrap_or(&Value::Null)).trim().to_string()
+                } else {
+                    raw_u
+                };
+                let promo = url_is_promoted(&raw_u);
+                if skip_promoted && promo {
+                    continue;
+                }
+                let u = if raw_u.is_empty() {
+                    String::new()
+                } else {
+                    clean_olx_url(&normalize_olx_url(&normalize_url(&raw_u, Some(base_url))))
+                };
+                let mut p_val: Option<i64> = None;
+                if let Some(price) = offers.get("price") {
+                    if !price.is_null() {
+                        p_val = parse_offers_price(price);
+                    }
+                }
+                let title = clean_text(&val_to_string(item.get("name").unwrap_or(&Value::Null)));
+                let raw_id: Option<Value> = match item.get("sku") {
+                    Some(sku) if !val_to_string(sku).trim().is_empty() => {
+                        let s = val_to_string(sku).trim().to_string();
+                        match parse_int_id(&Value::String(s.clone())) {
+                            Some(i) => Some(json!(i)),
+                            None => Some(json!(s)),
+                        }
+                    }
+                    _ => None,
+                };
+                let oid: Value = match &raw_id {
+                    Some(v) => v.clone(),
+                    None => {
+                        let seed = if !u.is_empty() && u != base_norm {
+                            u.clone()
+                        } else {
+                            format!("{}|{}", title, match p_val { Some(p) => p.to_string(), None => "None".to_string() })
+                        };
+                        json!(synthetic_id(&seed))
+                    }
+                };
+                if !u.is_empty() && u != base_norm && seen_urls.contains(&u) {
+                    continue;
+                }
+                let dkey = dedup_key(raw_id.as_ref(), &u, &title, p_val, &base_norm);
+                if seen_keys.contains(&dkey) {
+                    continue;
+                }
+                seen_keys.insert(dkey);
+                if !u.is_empty() && u != base_norm {
+                    seen_urls.insert(u.clone());
+                }
+                let final_u = if u.is_empty() { base_norm.clone() } else { u };
+                let code = extract_short_id(&final_u).unwrap_or_default();
+                let mut row = Row {
+                    id: oid,
+                    t: title,
+                    p: p_val,
+                    cur: match offers.get("priceCurrency").filter(|v| is_truthy(v)) {
+                        Some(v) => val_to_string(v),
+                        None => DEFAULT_CURRENCY.to_string(),
+                    },
+                    c: String::new(),
+                    cat_id: None,
+                    cond: String::new(),
+                    promo,
+                    biz: false,
+                    d: String::new(),
+                    u: final_u,
+                    search_url: if code.is_empty() { String::new() } else { short_id_search_url(&code) },
+                    code,
+                    desc: None,
+                    source: Some("html_jsonld_fallback".to_string()),
+                    api_fallback_reason: None,
+                };
+                if include_desc {
+                    let raw_desc = val_to_string(item.get("description").unwrap_or(&Value::Null));
+                    row.desc = Some(if raw_desc.is_empty() {
+                        String::new()
+                    } else {
+                        parse_html(&raw_desc, &row.u, max_desc_chars).text
+                    });
+                }
+                rows.push(row);
+            }
+        } else if otype == "product" {
+            let offers_obj = match obj.get("offers") {
+                Some(Value::Array(a)) if !a.is_empty() => Some(a[0].clone()),
+                Some(v @ Value::Object(_)) => Some(v.clone()),
+                _ => None,
+            };
+            let rec_url = match &offers_obj {
+                Some(o @ Value::Object(_)) => val_to_string(o.get("url").unwrap_or(&Value::Null)).to_string(),
+                _ => val_to_string(obj.get("url").unwrap_or(&Value::Null)).to_string(),
+            };
+            let promo = url_is_promoted(&rec_url);
+            if skip_promoted && promo {
+                continue;
+            }
+            let mut rec = Row {
+                id: Value::Null,
+                t: String::new(),
+                p: None,
+                cur: DEFAULT_CURRENCY.to_string(),
+                c: String::new(),
+                cat_id: None,
+                cond: String::new(),
+                promo: false,
+                biz: false,
+                d: String::new(),
+                u: if rec_url.is_empty() {
+                    base_norm.clone()
+                } else {
+                    clean_olx_url(&normalize_olx_url(&normalize_url(&rec_url, Some(base_url))))
+                },
+                code: String::new(),
+                search_url: String::new(),
+                desc: Some(String::new()),
+                source: Some("html_jsonld_fallback".to_string()),
+                api_fallback_reason: None,
+            };
+            apply_jsonld_detail(&mut rec, &obj, base_url, max_desc_chars);
+            let title = rec.t.clone();
+            let u = clean_olx_url(&normalize_olx_url(&rec.u));
+            let raw_id = rec.id.clone();
+            let raw_id_str = if raw_id.is_null() { String::new() } else { val_to_string(&raw_id) };
+            let oid: Value = if raw_id.is_null() {
+                let seed = if !u.is_empty() && u != base_norm {
+                    u.clone()
+                } else {
+                    format!("{}|{}", title, match rec.p { Some(p) => p.to_string(), None => "None".to_string() })
+                };
+                json!(synthetic_id(&seed))
+            } else {
+                raw_id.clone()
+            };
+            if !u.is_empty() && u != base_norm && seen_urls.contains(&u) {
+                continue;
+            }
+            let dkey = dedup_key(
+                if raw_id_str.trim().is_empty() { None } else { Some(&raw_id) },
+                &u,
+                &title,
+                rec.p,
+                &base_norm,
+            );
+            if seen_keys.contains(&dkey) {
+                continue;
+            }
+            seen_keys.insert(dkey);
+            if !u.is_empty() && u != base_norm {
+                seen_urls.insert(u.clone());
+            }
+            let final_u = if u.is_empty() { base_norm.clone() } else { u };
+            let code = extract_short_id(&final_u).unwrap_or_default();
+            let row = Row {
+                id: oid,
+                t: title,
+                p: rec.p,
+                cur: rec.cur,
+                c: rec.c,
+                cat_id: None,
+                cond: String::new(),
+                promo,
+                biz: false,
+                d: String::new(),
+                u: final_u,
+                search_url: if code.is_empty() { String::new() } else { short_id_search_url(&code) },
+                code,
+                desc: if include_desc { rec.desc } else { None },
+                source: Some("html_jsonld_fallback".to_string()),
+                api_fallback_reason: None,
+            };
+            rows.push(row);
+        }
+    }
+
+    // Tier 3: anchor-link fallback if JSON-LD yielded nothing.
+    if rows.is_empty() {
+        for off in extract_offers_from_html_links(raw_html, base_url, skip_promoted) {
+            let u = off.url.clone();
+            if !u.is_empty() && u != base_norm && seen_urls.contains(&u) {
+                continue;
+            }
+            let oid = json!(synthetic_id(&u));
+            let dkey = dedup_key(None, &u, &off.title, None, &base_norm);
+            if seen_keys.contains(&dkey) {
+                continue;
+            }
+            seen_keys.insert(dkey);
+            if !u.is_empty() && u != base_norm {
+                seen_urls.insert(u.clone());
+            }
+            let code = if off.short_id.is_empty() {
+                extract_short_id(&u).unwrap_or_default()
+            } else {
+                off.short_id.clone()
+            };
+            let row = Row {
+                id: oid,
+                t: off.title,
+                p: None,
+                cur: DEFAULT_CURRENCY.to_string(),
+                c: String::new(),
+                cat_id: None,
+                cond: String::new(),
+                promo: off.promoted,
+                biz: false,
+                d: String::new(),
+                u,
+                search_url: if code.is_empty() { String::new() } else { short_id_search_url(&code) },
+                code,
+                desc: if include_desc { Some(String::new()) } else { None },
+                source: Some("html_links_fallback".to_string()),
+                api_fallback_reason: None,
+            };
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// Search / detail orchestration (ports _fetch_single_olx_query + cmd_detail_olx)
+// ---------------------------------------------------------------------------
+
+pub struct SearchRequest {
+    pub query: String,
+    pub limit: i64,
+    pub pages: i64,
+    pub min_price: Option<i64>,
+    pub max_price: Option<i64>,
+    pub category_id: Option<i64>,
+    pub sort: String,
+    pub skip_promoted: bool,
+    pub timeout: u64,
+}
+
+pub struct SearchOutcome {
+    pub total_available: Option<i64>,
+    pub fetched: usize,
+    pub pages_fetched: usize,
+    pub rows: Vec<Row>,
+}
+
+/// Search one query: API first, HTML listing fallback on 403/bot-block (page 1 only).
+pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
+    // --limit is per page; --pages is capped so a typo cannot turn into a request burst.
+    let limit_eff = req.limit.clamp(1, 50);
+    let pages = req.pages.clamp(1, 10);
+    let currency = DEFAULT_CURRENCY;
+    // MCP search output carries no description field: never fetch/parse descriptions.
+    let include_desc = false;
+    let max_desc_chars = 0;
+
+    let mut rows: Vec<Row> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut total_available: Option<i64> = None;
+    let mut pages_fetched = 0usize;
+    let mut first_page_err: Option<OlxError> = None;
+
+    for page_idx in 0..pages {
+        let offset = page_idx as i64 * limit_eff;
+        match fetch_olx_raw(
+            &req.query,
+            limit_eff,
+            offset,
+            req.category_id,
+            req.min_price,
+            req.max_price,
+            currency,
+            &req.sort,
+            req.timeout,
+        ) {
+            Ok(page) => {
+                pages_fetched += 1;
+                if total_available.is_none() {
+                    total_available = page.total_available;
+                }
+                let mut new_ids = 0;
+                for it in &page.items {
+                    match parse_olx_item(it, max_desc_chars, include_desc) {
+                        Ok(row) => {
+                            let id_key = row.id.to_string();
+                            if seen_ids.insert(id_key) {
+                                rows.push(row);
+                                new_ids += 1;
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                let stop = page.items.is_empty()
+                    || new_ids == 0
+                    || matches!(total_available, Some(t) if offset + limit_eff >= t);
+                if stop {
+                    break;
+                }
+            }
+            Err(e) => {
+                if page_idx == 0 {
+                    // page 1 keeps today's behaviour: 403 -> HTML fallback, other errors bubble up
+                    first_page_err = Some(e);
+                    break;
+                }
+                // a later page failed: keep the rows already collected
+                eprintln!("pagination stopped at page {}: {}", page_idx + 1, e.code);
+                break;
+            }
+        }
+    }
+
+    if let Some(e) = first_page_err {
+        if e.is_bot_blocked() {
+            return html_fallback_search(req, limit_eff, pages);
+        }
+        return Err(e);
+    }
+
+    Ok(SearchOutcome { total_available, fetched: rows.len(), pages_fetched, rows })
+}
+
+/// HTML-listing fallback used when the API bot-blocks page 1.
+fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Result<SearchOutcome, OlxError> {
+    let slug = url_query_encode(&req.query.trim().replace(' ', "-"));
+    let mut qparams: Vec<(String, String)> = Vec::new();
+    if let Some(p) = req.min_price {
+        qparams.push(("search[filter_float_price:from]".to_string(), p.to_string()));
+    }
+    if let Some(p) = req.max_price {
+        qparams.push(("search[filter_float_price:to]".to_string(), p.to_string()));
+    }
+    // The HTML listing ignores the API's offset/limit/currency defaults: only pass non-default values.
+    if req.sort != DEFAULT_SORT {
+        qparams.push(("search[order]".to_string(), req.sort.clone()));
+    }
+    // currency stays UAH (default) -> not passed
+
+    let row_cap = limit_eff * pages;
+    let mut rows: Vec<Row> = Vec::new();
+    let mut row_index: HashMap<String, usize> = HashMap::new();
+    let mut total_available: Option<i64> = None;
+    let mut total_pages: Option<i64> = None;
+    let mut pages_fetched = 0usize;
+
+    for page_no in 1..=pages {
+        let mut page_qparams = qparams.clone();
+        if page_no > 1 {
+            // HTML pages by ?page=<n>; page 1 keeps the exact base URL.
+            page_qparams.push(("page".to_string(), page_no.to_string()));
+        }
+        let mut html_url = format!("{}/q-{}/", OLX_HTML_SEARCH_BASE, slug);
+        if !page_qparams.is_empty() {
+            let pairs: Vec<(&str, String)> =
+                page_qparams.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            html_url = format!("{}?{}", html_url, build_query(&pairs));
+        }
+        let hresp = match fetch_url(&html_url, req.timeout, DEFAULT_RETRIES, MAX_BYTES) {
+            Ok(r) => r,
+            Err(e) => {
+                let oe = OlxError::from_fetch(e);
+                if page_no == 1 {
+                    return Err(oe);
+                }
+                eprintln!("pagination stopped at page {}: {}", page_no, oe.code);
+                break;
+            }
+        };
+        let page_html = hresp.body;
+        pages_fetched += 1;
+        // Fill the totals from the first page that carries them (usually page 1) and keep them.
+        if total_available.is_none() || total_pages.is_none() {
+            let (te, tp) = prerendered_listing_meta(&page_html);
+            if total_available.is_none() {
+                total_available = te;
+            }
+            if total_pages.is_none() {
+                total_pages = tp;
+            }
+        }
+        // No per-page slice: OLX repeats promoted rows at the top of every page, so slicing
+        // before the cross-page dedup would drop real offers. The total is capped below instead.
+        let page_rows = parse_olx_html_search(
+            &page_html,
+            &hresp.final_url,
+            0,
+            false,
+            req.skip_promoted,
+        )?;
+        let page_rows_empty = page_rows.is_empty();
+        let mut new_ids = 0;
+        for r in page_rows {
+            let rid_key = r.id.to_string();
+            if let Some(&seen_at) = row_index.get(&rid_key) {
+                // A promoted copy seen first is replaced in place by the organic copy from a later page.
+                if rows[seen_at].promo && !r.promo {
+                    rows[seen_at] = r;
+                }
+                continue;
+            }
+            row_index.insert(rid_key, rows.len());
+            rows.push(r);
+            new_ids += 1;
+        }
+        let stop = page_rows_empty
+            || new_ids == 0
+            || matches!(total_pages, Some(t) if page_no >= t)
+            || rows.len() >= row_cap as usize;
+        if stop {
+            break;
+        }
+    }
+    rows.truncate(row_cap as usize);
+    if let Some(cat) = req.category_id {
+        // The HTML listing has no category query param (OLX answers 404): filter locally by cat_id.
+        let want = cat.to_string();
+        rows.retain(|r| match &r.cat_id {
+            None => true,
+            Some(v) => val_to_string(v) == want,
+        });
+    }
+    let fetched = rows.len();
+    Ok(SearchOutcome { total_available, fetched, pages_fetched, rows })
+}
+
+/// Detail one offer: by id via the API, falling back to HTML when the API bot-blocks and a url is given.
+pub fn detail_olx(
+    id: Option<i64>,
+    url: Option<&str>,
+    max_desc_chars: usize,
+    timeout: u64,
+) -> Result<Row, OlxError> {
+    if let Some(id) = id {
+        match fetch_offer_by_id(id, timeout) {
+            Ok(item) => {
+                let mut row = parse_olx_item(&item, max_desc_chars, true)
+                    .map_err(|e| OlxError::new("API_INVALID_RESPONSE", format!("Malformed OLX API payload: {}", e)))?;
+                row.source = Some("api".to_string());
+                return Ok(row);
+            }
+            Err(e) if e.is_bot_blocked() => {
+                let target = match url {
+                    Some(u) => u,
+                    None => {
+                        return Err(OlxError::new(
+                            "API_403_NO_URL",
+                            "OLX API returned 403. Pass the listing HTML URL to get the JSON-LD HTML fallback.",
+                        ));
+                    }
+                };
+                let resp = fetch_url(target, timeout, DEFAULT_RETRIES, MAX_BYTES)
+                    .map_err(OlxError::from_fetch)?;
+                let mut row = parse_olx_html_detail(&resp.body, &resp.final_url, max_desc_chars);
+                row.api_fallback_reason = Some(e.code);
+                return Ok(row);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    // url-only path: HTML listing page -> JSON-LD / meta fallback
+    let target = url.unwrap_or("");
+    let resp = fetch_url(target, timeout, DEFAULT_RETRIES, MAX_BYTES).map_err(OlxError::from_fetch)?;
+    Ok(parse_olx_html_detail(&resp.body, &resp.final_url, max_desc_chars))
+}
