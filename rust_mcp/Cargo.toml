@@ -1,6 +1,6 @@
 [package]
 name = "olx-mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Low-memory Rust MCP server (stdio JSON-RPC 2.0) for OLX.ua search and detail"
 
