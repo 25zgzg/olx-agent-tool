@@ -616,6 +616,15 @@ fn compute_has_more_variants() {
     assert!(!compute_has_more(None, 0, 20, false));
 }
 
+#[test]
+fn compute_has_more_does_not_overflow() {
+    // User-controlled offset can be huge: saturating arithmetic, no overflow panic.
+    assert!(!compute_has_more(Some(100), i64::MAX, 10, false));
+    assert!(!compute_has_more(Some(100), i64::MAX - 5, usize::MAX, true));
+    // Normal case unchanged: 0 + 10 < 100 -> more exists.
+    assert!(compute_has_more(Some(100), 0, 10, false));
+}
+
 // ---------------------------------------------------------------------------
 // facet_rows — category id aggregation for olx_facets
 // ---------------------------------------------------------------------------

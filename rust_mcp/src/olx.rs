@@ -1463,7 +1463,7 @@ pub struct SearchOutcome {
 /// trust whether the last fetched page was full.
 pub fn compute_has_more(total_available: Option<i64>, start_offset: i64, collected: usize, last_page_full: bool) -> bool {
     match total_available {
-        Some(t) => start_offset + (collected as i64) < t,
+        Some(t) => start_offset.saturating_add(collected as i64) < t,
         None => last_page_full,
     }
 }
@@ -1517,7 +1517,7 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
     let mut first_page_err: Option<OlxError> = None;
 
     for page_idx in 0..pages {
-        let offset = start_offset + page_idx as i64 * limit_eff;
+        let offset = start_offset.saturating_add((page_idx as i64).saturating_mul(limit_eff));
         match fetch_olx_raw(
             &req.query,
             limit_eff,
@@ -1552,7 +1552,7 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
                 }
                 let stop = page.items.is_empty()
                     || new_ids == 0
-                    || matches!(total_available, Some(t) if offset + limit_eff >= t);
+                    || matches!(total_available, Some(t) if offset.saturating_add(limit_eff) >= t);
                 if stop {
                     break;
                 }
