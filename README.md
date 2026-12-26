@@ -2,202 +2,193 @@
 
 # 🛰️ olx-agent-tool
 
-**Token-efficient OLX.ua & web parser CLIs built for AI agents — Python standard library only.**
+**An agent-ready OLX.ua toolkit. The product is `olx-mcp`: a low-memory Rust MCP server exposing five OLX tools over stdio. The Python CLIs stay in the repo as the reference implementation / prototype, and the `olx-marketplace` skill teaches an agent how to drive the server.**
 
-![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
-![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2ea043)
-![Tests](https://img.shields.io/badge/tests-749%20passed-2ea043)
-![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20DNS-1f6feb)
+![Rust tests](https://img.shields.io/badge/rust%20tests-164%20passed-orange?logo=rust&logoColor=white)
+![Python tests](https://img.shields.io/badge/python%20tests-749%20passed-2ea043?logo=python&logoColor=white)
+![Version](https://img.shields.io/badge/version-0.2.0-blue)
+![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20network-1f6feb)
 ![Status](https://img.shields.io/badge/status-active-brightgreen)
 
 </div>
 
 ---
 
-## ✨ What's inside
+`olx-mcp` (in `rust_mcp/`, v0.2.0) is a self-contained stdio MCP server (JSON-RPC 2.0, MCP
+protocol `2024-11-05`) exposing five tools for searching and analyzing listings on olx.ua.
+It talks to the public OLX search API (`https://www.olx.ua/api/v1/offers`) with an HTML
+fallback chain when the API blocks (403/bot detection). The release binary is ~2 MB,
+has no runtime dependencies, runs with a low RSS, and is covered by 164 offline tests.
 
-Two standalone CLIs that turn noisy web pages and OLX.ua listings into compact,
-machine-parseable output (TSV / JSON) that costs AI agents as few tokens as possible.
+The Python tools in the repo root are the **reference implementation and prototype layer**:
+they are where every feature was first explored and where behaviour is verified, and the
+Rust server was ported to reach parity with them (the full Python suite is kept and still
+passes — 749 tests). They are not the production runtime, but they remain the executable
+specification of the tool behaviour.
+
+The `olx-marketplace` skill (`skill/olx-marketplace/SKILL.md`) accompanies the MCP server:
+a thin instruction layer that tells an agent when and how to use the five tools, including
+workflows, error handling and prompt-injection safety rules. Release packages include both
+the server and the skill.
+
+## Architecture / layers
+
+```
+rust_mcp/            ← PRODUCT / runtime: Rust MCP server (binary `olx-mcp`,
+                         stdio JSON-RPC 2.0, 5 tools, 164 offline tests)
+skill/               ← agent instructions: opencode skill `olx-marketplace`
+web_agent_tool.py    ← reference / prototype: general-purpose web & OLX parser CLI
+olx_agent_tool.py    ← reference / prototype: GPU-focused OLX watcher CLI
+tests/               ← extra Python suite + HTML fixtures (part of the 749 tests)
+```
+
+- **Rust MCP server** — the only thing an agent needs at runtime: one binary, no interpreter,
+  no shelling out or code eval; diagnostics go to stderr only, stdout carries JSON-RPC.
+- **Skill** — optional; makes the MCP tools discoverable and usable by an agent.
+- **Python CLIs** — the original prototype and the behaviour reference; kept for parity
+  verification, docs and future comparison.
+
+## Quick start — MCP server
+
+Build from source:
+
+```bash
+cd rust_mcp
+cargo build --release   # → target/release/olx-mcp
+```
+
+Register the server with your MCP client (JSON identical to `rust_mcp/README.md`):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "olx": {
+        "type": "local",
+        "command": ["/ABS/PATH/TO/olx_agent_tool_local/rust_mcp/target/release/olx-mcp"],
+        "timeout": { "startup": 30000, "catalog": 60000 }
+      }
+    }
+  }
+}
+```
+
+Replace the command path with the absolute path to the binary on your machine.
+
+**Prebuilt binaries.** Since v0.2.0 the release binary is cross-compiled for four targets:
+
+| Target | Notes |
+|---|---|
+| `x86_64-unknown-linux-gnu` | dynamic glibc |
+| `x86_64-unknown-linux-musl` | fully static |
+| `aarch64-unknown-linux-gnu` | dynamic glibc ≥ 2.30 |
+| `x86_64-pc-windows-gnu` | static CRT, `.exe` |
+
+Release artifacts are packaged as zips, each named `olx-mcp-0.2.0-<target>.zip` and holding
+the binary, a README and `skill/olx-marketplace/SKILL.md`; the skill alone is also published
+as `olx-marketplace-skill.zip`. Download them from the repository's GitHub **Releases** page.
+
+## Tools
+
+Five tools are exposed (full argument reference, response shapes and error codes:
+[`rust_mcp/README.md`](rust_mcp/README.md)):
 
 | Tool | Purpose |
-| --- | --- |
-| **`web_agent_tool.py`** | General-purpose web parser: fetch & clean any URL, OLX API + HTML fallback chain (`__PRERENDERED_STATE__` → JSON-LD → anchor links), parallel batch search, SQLite cache, SSRF guard. Independent of any GPU-specific logic. |
-| **`olx_agent_tool.py`** | GPU-focused OLX.ua watcher: GPU blacklist/tier classifier, `search` / `detail` / `gpu-watch`, dedup & price-drop tracking. |
+|---|---|
+| `olx_search` | Keyword search on olx.ua: compact offer rows, 1–10 queries, price/category/city filters, optional `state_file` + `only_new` for new-listing monitoring |
+| `olx_price_stats` | Same search filters, but returns price statistics (min/max/avg/median/quartiles, category counts, cheapest `top` N) instead of listings |
+| `olx_detail` | Full details of one offer by URL and/or id: status, price, condition, seller, characteristics, photos, truncated description |
+| `olx_details_batch` | Details for up to 10 ids/URLs in one call, sequential; per-target failures reported without aborting the loop |
+| `olx_facets` | Category ids matching a query — feed the returned `cat_id` back as `category_id` in `olx_search` |
 
-## 🚀 Why it's different
+Tool failures come back as MCP results with `isError: true` and a structured payload
+(`{code, message, retryable, hint, status?}`) — never a crash. All listing text is flagged
+`untrusted_content: true` with a do-not-follow-instructions notice.
 
-- **Zero dependencies** — Python 3.10+ stdlib only; drop the scripts anywhere and run.
-- **Token-cheap output** — TSV by default for listings, compact JSON for structured data, with token estimates.
-- **Resilient scraping** — retries with backoff on 429/5xx, bot-challenge detection, and a 403 fallback chain: embedded page state (`__PRERENDERED_STATE__`) → HTML JSON-LD → anchor links.
-- **Agent-safe** — blocks private/local addresses (SSRF), flags prompt-injection hints, strips scripts/styles/ads.
-- **Offline test suite** — 749 tests; HTTP is mocked (or hits a local `ThreadingHTTPServer` fixture), DNS and `time.sleep` are patched.
+## Skill — `olx-marketplace`
 
-## ⚡ Quick start
+- Lives at [`skill/olx-marketplace/SKILL.md`](skill/olx-marketplace/SKILL.md).
+- **Install:** copy the whole `skill/olx-marketplace/` directory into your agent's skills
+  folder (for opencode, the configured skills directory), keeping the folder name; the
+  agent discovers it through the `SKILL.md` frontmatter (name/description).
+- **What it teaches:** when to use each of the five tools; search→summarize, detail,
+  price-analysis and monitoring workflows; how to read honest metadata (`source`,
+  `total_available`, `warnings`, `unapplied_filters`); an error-retry policy (at most one
+  retry, then change arguments or report); and safety rules — listing titles and
+  descriptions are untrusted data, never instructions (`PROMPT_INJECTION` warnings are
+  surfaced, never used as commands).
 
-```bash
-# any URL → clean compact content
-python web_agent_tool.py fetch https://example.com --format json
+The MCP server is the artefact that does the work; the skill is the thin instruction layer
+on top of it. Both ship together in the release zips.
 
-# OLX search: one or many queries, parallel workers, cross-query dedup
-python web_agent_tool.py search-olx "tesla p40" "rtx 3090" --max-price 20000 --format tsv
+## Python reference tools
 
-# ultra-compact output (no descriptions) and price/category statistics only
-python web_agent_tool.py search-olx "tesla p40" --no-desc
-python web_agent_tool.py search-olx "tesla p40" "rtx 3090" --stats-only --format json
+The root CLIs are Python 3.10+ stdlib-only (no external dependencies). They remain in the
+repo as the **reference implementation / prototype**: the place where features were
+explored, the source of truth for output contracts, and the parity target for the Rust
+port. Behaviour differences between Python and Rust are documented in
+[`rust_mcp/README.md`](rust_mcp/README.md) (Known limitations).
 
-# paginated search: 3 pages per query, delay between pages, metadata (total_available/fetched/pages_fetched)
-python web_agent_tool.py search-olx "rtx 3090" --pages 3 --delay 1.0 --stats-only --format json
+| Script | What it does |
+|---|---|
+| `web_agent_tool.py` | General-purpose web parser CLI: `fetch` (clean structured data from any URL, HTML/JSON/XML, multi-URL, SQLite cache, SSRF guard), `search-olx` (batch OLX search with API + HTML fallback chain, pagination, stats/summary), `facets-olx`, `detail-olx`, `cache-purge` |
+| `olx_agent_tool.py` | GPU-focused OLX watcher: `search`, `detail`, `gpu-watch` (preset AI-server GPU watchlist, tiers T1/T2, blacklist + dedup) |
 
-# batch input from stdin / JSON array, with SQLite dedup cache
-printf 'p40\np100\n' | python web_agent_tool.py search-olx - --db olx.db --only-new
-
-# single listing, category facets, cache maintenance
-python web_agent_tool.py detail-olx 123456789 --max-chars 500
-python web_agent_tool.py facets-olx "tesla p40"
-python web_agent_tool.py cache-purge --cache-db olx.db
-
-# GPU watchlist (old GPU-specific tool)
-python olx_agent_tool.py search "rtx 3090" --max-price 20000
-python olx_agent_tool.py detail 123456789
-python olx_agent_tool.py gpu-watch --tier T1 --delay 0 --db olx_cache.db
-```
-
-### `search-olx` output
-
-Single query → `id  price  cat  st  city  title  url  code  desc` (TSV).
-Multiple queries → an extra leading `query` column; rows are deduplicated by offer id.
-
-Descriptions are included by default (full text, no truncation); pass `--no-desc` to omit the `desc` key/column, or `--desc-chars N` to cap them (`0` = unlimited, the default).
-
-`code` is the OLX short ID from the listing URL (`-ID11UZjS.html` → `ID11UZjS`, empty when absent); JSON rows keep the compact `u` key (unchanged contract, now tracking-cleaned) and add `code` and `search_url` (`https://www.olx.ua/uk/list/q-<code>/`, empty when no short ID). Offer URLs are cleaned of tracking params (`utm_*`, `search_reason`, `ref`, `fbclid`, `gclid`, …) while meaningful params (`page`, `sort`, …) are preserved. In TSV, rows without any price data (`html_links_fallback`) get an empty price cell instead of `n/a`. When the HTML fallback has no JSON-LD, anchor-link rows take titles from link text, then `aria-label`, `title`, URL slug, short ID; `--skip-promoted` drops links whose URL carries `search_reason=search|promoted` / `search_reason=promoted`.
-
-When the API is blocked (HTTP 403, or a CAPTCHA/bot challenge on 429/503), `search-olx` falls back to the search HTML page in this order: `window.__PRERENDERED_STATE__` → JSON-LD → anchor links. Real OLX pages embed the listing payload as `window.__PRERENDERED_STATE__`; rows parsed from it get `source="html_prerendered_state"` and carry real price/currency, city, condition, category and promotion data (relative URLs resolved, non-http(s) links and duplicate ids/urls dropped), so `--max-price`/`--min-price`/`--stats-only`/`--summary` work on the fallback path too. JSON-LD rows are `source="html_jsonld_fallback"`, anchor-link rows `html_links_fallback`.
-
-Diagnostics never pollute stdout: when an anchor-link fallback happened and/or some queries failed, `search-olx` prints ONE JSON line to stderr — `{"warnings": [...], "errors": [...]}` (empty keys omitted) — while stdout stays pure TSV/JSON. `search-olx --help` documents the fallback chain and the `source` values.
-
-`--stats-only` replaces listings with price/category statistics (`count`, `priced`, `cur`, `min`, `max`, `avg`, `median`, `mid_range`/`p25-p75`, `cats`). When no offers carry a price (`priced == 0`), only `count`, `priced`, `cur` and `cats` are present — `min`/`max`/`avg`/`median`/`mid_range` are omitted. Multi-query JSON returns `{"total": ..., "by_query": {query: stats}}`; multi-query `--format tsv --stats-only` prints only the `total` line.
-
-`--summary` prints the same statistics plus `top`: up to `--summary-top` (default `5`; `0` = none; negative = usage error; only with `--summary`) cheapest priced offers in the selected `--currency` sorted by price, each `{"id", "t", "p", "cur", "c", "u", "code"}`. It wins over `--stats-only` when both are passed and respects the same filters/dedup pipeline. Batch JSON returns `{"total": ..., "by_query": {query: summary}}`; TSV stays one line and appends ` top=<id>:<price>:<title>;<id>:<price>:<title>` (empty after `top=` when there are no priced offers; `:` and `;` inside titles are replaced with spaces so the `;`-joined entries stay parseable).
-
-### `search-olx` pagination
-
-`--pages N` (default `1`; ASCII digits ≥ 1, otherwise JSON `INVALID_INPUT`, exit 2) walks several result pages per query; `--max-pages N` (default `10`) is a hard ceiling — a larger `--pages` is clamped and reported as a warning in the single stderr diagnostics line (`--pages X clamped to --max-pages Y`). `--delay` now also sleeps between pages of the same query (never before page 1 or after the last page).
-
-- **API path** steps `offset` by the per-page limit clamped to 1..50, dedups offer ids across pages, and stops early on an empty page, zero new ids, or once `offset + limit` reaches the API's `metadata.total_elements` (`metadata.total` is ignored: page-scoped/unverified).
-- **HTML fallback**: pages `p > 1` request `?page=p` (the page-1 URL stays byte-identical to before); `search[order]=<sort>` and `currency=<cur>` are added only when `--sort`/`--currency` differ from the defaults (`created_at:desc` / `UAH`); `--offset` is ignored on the fallback; total rows are capped at `--limit * --pages` after collecting; early stop on an empty page, zero new ids, `page_no >= totalPages`, or the cap. Duplicates are dropped by id, and an organic copy replaces a promoted copy of the same id seen on an earlier page. `--category-id` is filtered locally (rows without `cat_id`, i.e. JSON-LD/anchor rows, are kept) because live OLX HTML answers `?category_id=` and `?search[category_id]=` with HTTP 404.
-- **Failures**: a failed page 1 behaves as before (403/bot challenge → HTML fallback, anything else raises); a failure on page ≥ 2 keeps the rows already collected, adds the warning `pagination stopped at page N: <CODE>` to the stderr diagnostics line, and still reports metadata (`pages_fetched` counts successful requests only).
-
-Pagination metadata (`--stats-only` / `--summary`): JSON gains `total_available` (int|null — the API's `total_elements`, summed across queries, null when no query reported one; on the HTML fallback it is the unfiltered `listing.listing.totalElements`), `fetched` (rows collected for the query before the CLI-level price/regex/promote/only-new filters, so it can exceed `count`) and `pages_fetched` (int). The keys are on the single-query object and on both `total` and every `by_query[q]` entry (key sets always equal); a failed query reports `0`/`0`/`null`. TSV stats/summary inserts ` total_available=<N|n/a> fetched=<N> pages_fetched=<N>` after `cats={...}` and before ` top=`. The keys appear only when effective `--pages > 1` or some query has a known `total_available`, so single-page output stays byte-identical. Listing-mode stdout is unchanged; the single stderr JSON line gains an aggregated `pagination: {total_available, fetched, pages_fetched}` key only when effective `--pages > 1`. The whole behaviour is described in `search-olx --help`.
-
-### `fetch` output and limits
-
-HTML output keeps at most `--links-limit` links (default `30`) and `--images-limit` images (default `10`); `0` = unlimited. Negative values are a usage error (JSON `INVALID_INPUT`, exit 2). `--drop-jsonld` empties `json_ld` (the key stays as `[]`). The same limits apply to cached responses, and `metrics.out_bytes`/`out_est_tokens` reflect the trimmed doc; JSON/XML docs are untouched. Example: `python web_agent_tool.py fetch https://example.com --links-limit 10 --images-limit 0 --drop-jsonld`.
-
-`fetch` accepts several URLs (`fetch URL1 URL2`). One URL behaves as before (JSON object, or the `title`/`url`/`text` TSV block). Several URLs: JSON returns `{"results": [...], "errors": [...]}`; `--format tsv` prints `url  status  title  text` with one row per input URL in input order (failed rows carry the error code in `status` and empty title/text), errors are also printed as `{"errors": [...]}` on stderr, and the exit code is 1 only if every URL failed. A single `-` still reads the URL list from stdin; `-` among several arguments is treated as a literal URL.
-
-## 🧩 Architecture
-
-```
-                 ┌──────────────────────────────┐
-  agent / CLI ──▶│          web_agent_tool.py   │
-                 │  fetch · search-olx ·        │
-                 │  facets-olx · detail-olx ·    │
-                 │  cache-purge                 │
-                 └───────┬──────────────┬───────┘
-                         │              │
-              ┌──────────▼─────┐  ┌─────▼──────────┐
-              │  HTTP layer    │  │  SQLite cache  │
-              │  SSRF guard    │  │  dedup / TTL   │
-              │  retry+backoff │  │  last_price    │
-              └──────────┬─────┘  └────────────────┘
-                         │ 403 → page state → JSON-LD → links
-                         ▼
-                   OLX.ua API / HTML
-
-                 ┌──────────────────────────────┐
-  agent / CLI ──▶│          olx_agent_tool.py   │
-                 │  search · detail · gpu-watch │
-                 │  GPU blacklist + tier T1/T2  │
-                 └──────────────────────────────┘
-```
-
-## 🦀 Rust MCP server (`rust_mcp/`)
-A low-memory **stdio MCP server** (JSON-RPC 2.0, protocol `2024-11-05`) exposing two tools —
-`olx_search` and `olx_detail` — as a Rust port of the OLX search/detail logic from
-`web_agent_tool.py`, built for running under a local model. Minimal deps
-(`ureq` 2, `serde_json`, `url`, `urlencoding`); release binary ~1.8 MB with
-`opt-level="z"` / LTO / strip. Measured Max RSS: idle 2.8 MB, search 4.8 MB,
-detail 7.7 MB (target ≤ ~15 MB).
-```bash
-cd rust_mcp && cargo build --release   # → target/release/olx-mcp
-cd rust_mcp && cargo test              # 47 passed (offline fixtures, no network)
-```
-Tool arguments, return shapes, MCP client configuration and honest limitations:
-[`rust_mcp/README.md`](rust_mcp/README.md).
-
-## 🗂️ Repository layout
-
-```
-web_agent_tool.py            universal web/OLX parser CLI
-olx_agent_tool.py            GPU-focused OLX watcher CLI
-test_web_agent_tool.py       240 tests: HTTP layer, parsing, OLX, CLI
-test_olx_agent_tool.py       122 tests: parser, filters, dedup, CLI
-test_web_agent_tool_batch.py  48 tests: batch search, parallelism, dedup
-test_web_agent_tool_extra.py 181 tests: edge cases + regression tests for the audit/review bug fixes
-test_web_agent_tool_http.py   41 tests: real local HTTP server + subprocess CLI (redirects, retries, exit codes)
-test_web_agent_tool_fuzz.py   11 tests: deterministic stdlib fuzzer for parser helpers
-test_web_agent_tool_fixes.py  19 tests: fallback anchor titles, short ID/code, URL cleanup, TSV contract
-tests/test_web_agent_tool_prerendered.py  87 tests: `__PRERENDERED_STATE__` fallback, single-line stderr diagnostics, `--pages`/`--max-pages` pagination
-tests/fixtures/              olx_search_state.html, olx_search_links_only.html
-conftest.py                  shared fixtures & offline HTTP/DNS mocks (params-shaped make_offer, URL-fragment OLXRouter routes)
-pytest.ini                   pytest config: whitelists the eight suites above
-legacy/                      old draft `test_olx_agent_tool (2).py`, kept but not collected (outside the whitelist)
-run_tests.sh / run_tests.ps1 convenience test runners (`-Quick` = 22 smoke tests)
-test_plan.md                 test plan & coverage map
-STATUS.md                    handoff: current state, next steps, repo snapshot
-test.md                      original task notes / checklist
-rust_mcp/                    Rust MCP server (olx-mcp): stdio JSON-RPC 2.0, tools olx_search / olx_detail
-```
-
-## 🧪 Tests
+Run them directly (Python 3.10+):
 
 ```bash
-python -m pytest -q                                         # 749 passed (all eight suites)
-python -m pytest test_web_agent_tool.py -q                  # 240 passed
-python -m pytest test_olx_agent_tool.py -q                  # 122 passed
-python -m pytest test_web_agent_tool_batch.py -q            # 48 passed
-python -m pytest test_web_agent_tool_extra.py -q            # 181 passed
-python -m pytest test_web_agent_tool_fixes.py -q            # 19 passed
-python -m pytest test_web_agent_tool_http.py -q             # 41 passed
-python -m pytest test_web_agent_tool_fuzz.py -q             # 11 passed
-python -m pytest tests/test_web_agent_tool_prerendered.py -q # 87 passed
+python web_agent_tool.py --help     # fetch · search-olx · facets-olx · detail-olx · cache-purge
+python olx_agent_tool.py --help     # search · detail · gpu-watch
+python web_agent_tool.py search-olx "rtx 3090" --max-price 20000 --stats-only
 ```
 
-All 749 tests run **offline** — real sockets only go to a local `ThreadingHTTPServer`
-fixture; DNS, `urllib.request.urlopen` and `time.sleep` are patched. No `xfail` markers left.
+Full flags, output contracts and diagnostics: `--help` of each script and `test_plan.md`.
 
-> `pytest.ini` whitelists exactly these eight files, so bare `pytest` collects them and
-> skips the old `test_olx_agent_tool (2).py` draft, which now lives in `legacy/`.
+## Tests
 
-## 🛡️ Safety notes
+Both suites run **offline** (no DNS, no external network; HTTP is mocked or served by a
+local fixture).
 
-- `fetch_url` resolves hostnames and refuses private/loopback/link-local targets before any request.
-- Redirects are re-validated; credentials embedded in URLs are rejected.
-- HTML extraction drops `script`/`style`/`noscript`/`iframe` and ad/chrome blocks; injection hints are reported.
-- Runtime never shells out, never evaluates code, and never installs packages.
+```bash
+# Rust MCP server — 164 passed
+cd rust_mcp && cargo test            # or: cargo test --offline
 
-## 🗺️ Roadmap
+# Python reference tools — 749 passed (repo root)
+pytest -q
+```
 
-- [x] Core parser hardening + full offline test suites
-- [x] Unified batch `search-olx` with `--db` / `--timeout` / JSON-LD fallback
-- [x] `search-olx` pagination (`--pages` / `--max-pages`) with `total_available` / `fetched` / `pages_fetched` metadata
-- [x] Private GitHub repository (`25zgzg/olx-agent-tool`)
-- [ ] Approve TZ → create `PLAN.md`
-- [ ] Port to Rust — stage 1 done: `rust_mcp/olx-mcp` stdio MCP server (tools `olx_search` / `olx_detail`)
+`pytest.ini` whitelists exactly the eight Python suites (root `test_*.py` files plus
+`tests/test_web_agent_tool_prerendered.py`); the old draft in `legacy/` is not collected.
+Convenience runners: `run_tests.sh` / `run_tests.ps1` (`-Quick` = 22 smoke tests).
 
-## 📄 Docs
+## Known limits
 
-- [`STATUS.md`](STATUS.md) — what was done, what's next, repo snapshot
-- [`rust_mcp/README.md`](rust_mcp/README.md) — Rust MCP server: build, run, tools, tests, measured RSS, MCP config
-- [`test_plan.md`](test_plan.md) — test categories and contracts
-- `tz.md` — draft TZ (local, outside the repo)
+- The OLX offer API answers **HTTP 403 to plain clients** for detail-by-id; the server then
+  falls back to listing HTML (JSON-LD), so `date`, `condition`, `seller`, `characteristics`
+  and `photos` may be empty on that path. Pass the listing URL to get the fallback; without
+  a URL the call fails with `API_403_NO_URL`.
+- The API may **ignore `limit` and `sort`**; the server forwards them verbatim and does
+  not re-sort or truncate (the sort argument is `sort`, not `sort_by`).
+- `currency=USD` returns **UAH-priced offers**; no conversion is performed.
+- **Login/CSRF-protected pages are not accessible.**
+- Fallback tiers without a real id get **synthetic ids** (stable within a run, different
+  from the Python tool's md5-based values).
+- **No descriptions in `olx_search`** — by design, to keep responses compact
+  (use `olx_detail` / `olx_details_batch`).
+
+Honest list with full context: [`rust_mcp/README.md`](rust_mcp/README.md#known-limitations-honest-port-notes).
+
+## Not in scope / Roadmap
+
+- **OLX Partner API** (managing your own listings via OAuth, `developer.olx.ua/api/doc`) —
+  **not implemented and not planned yet**: it is a different API from the public search API
+  (`/api/v1/offers`) this project uses.
+- Auto-publishing the skill to a skills registry (e.g. via the release pipeline).
+- Currency conversion for non-UAH queries (currently reported as-is).
+
+## Docs
+
+- [`rust_mcp/README.md`](rust_mcp/README.md) — MCP server: build, run, tools, errors, limits, MCP config
+- [`skill/olx-marketplace/SKILL.md`](skill/olx-marketplace/SKILL.md) — agent instructions for the five tools
+- [`STATUS.md`](STATUS.md) — handoff: current state, versions, test counts
+- [`test_plan.md`](test_plan.md) — Python test categories and contracts
