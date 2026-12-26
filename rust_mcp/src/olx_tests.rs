@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 use crate::olx::{
     compute_has_more, drop_promoted, ensure_listing_data, facet_rows, olx_api_total, parse_api_page,
     parse_olx_html_detail, parse_olx_html_search, parse_olx_item, parse_olx_prerendered_state,
-    pick_offer_item, synthetic_id, truncate_desc, Row, DEFAULT_CURRENCY, DEFAULT_SORT,
+    pick_offer_item, resolve_fields, row_to_mcp_fields, synthetic_id, truncate_desc, Row,
+    DEFAULT_CURRENCY, DEFAULT_SORT,
 };
 
 // ---------------------------------------------------------------------------
@@ -640,4 +641,65 @@ fn drop_promoted_removes_promoted_rows() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, json!(2));
     assert!(!rows[0].promo);
+}
+
+// ---------------------------------------------------------------------------
+// resolve_fields / row_to_mcp_fields — compact field-selected MCP output
+// ---------------------------------------------------------------------------
+
+fn sorted_keys(v: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn default_search_fields_produce_five_compact_keys() {
+    let row = test_row(1, false);
+    let resolved = resolve_fields(None, false);
+    assert_eq!(resolved, vec!["id", "title", "price", "city", "url"]);
+    let v = row_to_mcp_fields(&row, &resolved, 0);
+    assert_eq!(sorted_keys(&v), vec!["city", "id", "price", "title", "url"]);
+    assert_eq!(v["id"], json!(1));
+    assert_eq!(v["title"], json!("Row 1"));
+    assert_eq!(v["price"], json!(100));
+    assert_eq!(v["url"], json!(row.u));
+}
+
+#[test]
+fn custom_fields_select_exact_keys() {
+    let mut row = test_row(7, true);
+    row.cat_id = Some(json!(456));
+    row.cond = "Used".to_string();
+    let fields = vec![
+        "url".to_string(),
+        "title".to_string(),
+        "condition".to_string(),
+        "category_id".to_string(),
+        "promoted".to_string(),
+    ];
+    let v = row_to_mcp_fields(&row, &fields, 0);
+    assert_eq!(sorted_keys(&v), vec!["category_id", "condition", "promoted", "title", "url"]);
+    assert_eq!(v["url"], json!(row.u));
+    assert_eq!(v["title"], json!("Row 7"));
+    assert_eq!(v["condition"], json!("Used"));
+    assert_eq!(v["category_id"], json!(456));
+    assert_eq!(v["promoted"], json!(true));
+    assert!(v.get("price").is_none(), "unselected keys absent");
+    assert!(v.get("id").is_none());
+    assert!(v.get("description").is_none());
+}
+
+#[test]
+fn row_to_mcp_fields_truncates_description() {
+    let mut row = test_row(9, false);
+    row.desc = Some("a".repeat(30));
+    let fields = vec!["description".to_string()];
+    let v = row_to_mcp_fields(&row, &fields, 10);
+    let desc = v["description"].as_str().unwrap();
+    assert!(desc.ends_with('…'), "truncation marker: {}", desc);
+    assert!(desc.chars().count() <= 10, "desc len: {}", desc.chars().count());
+    // desc_chars = 0 -> unlimited, full text
+    let v2 = row_to_mcp_fields(&row, &fields, 0);
+    assert_eq!(v2["description"], json!("a".repeat(30)));
 }

@@ -28,6 +28,20 @@ pub const MAX_BYTES: usize = 5 * 1024 * 1024; // 5 MB, same as Python
 pub const DEFAULT_RETRIES: i32 = 2;
 
 // ---------------------------------------------------------------------------
+// MCP field selection (token economy)
+// ---------------------------------------------------------------------------
+
+/// Default `fields` for olx_search when the caller passes none.
+pub const SEARCH_DEFAULT_FIELDS: &[&str] = &["id", "title", "price", "city", "url"];
+/// Default `fields` for olx_detail when the caller passes none.
+pub const DETAIL_DEFAULT_FIELDS: &[&str] = &["id", "title", "price", "currency", "city", "date", "url", "description"];
+/// Every field name accepted by the `fields` selector of olx_search/olx_detail.
+pub const ALLOWED_FIELDS: &[&str] = &[
+    "id", "title", "price", "currency", "city", "date", "url", "description",
+    "condition", "category_id", "promoted", "business", "search_url", "source",
+];
+
+// ---------------------------------------------------------------------------
 // JSON value helpers (Python str()/bool()/int() semantics)
 // ---------------------------------------------------------------------------
 
@@ -186,6 +200,62 @@ impl Row {
         }
         Value::Object(m)
     }
+}
+
+// ---------------------------------------------------------------------------
+// resolve_fields / row_to_mcp_fields — compact, caller-selected MCP output
+// ---------------------------------------------------------------------------
+
+/// Resolve the effective field list: explicit names when given, otherwise the
+/// tool defaults (search view without description, detail view with it).
+pub fn resolve_fields(fields: Option<&[String]>, with_desc: bool) -> Vec<String> {
+    match fields {
+        Some(f) => f.to_vec(),
+        None => {
+            let defaults: &[&str] = if with_desc { DETAIL_DEFAULT_FIELDS } else { SEARCH_DEFAULT_FIELDS };
+            defaults.iter().map(|s| s.to_string()).collect()
+        }
+    }
+}
+
+/// Build a JSON object with ONLY the requested field names mapped onto the row.
+/// Unknown names are ignored. `description` is truncated to `desc_chars` when
+/// that is > 0 (0 = unlimited, matching truncate_desc semantics).
+pub fn row_to_mcp_fields(row: &Row, fields: &[String], desc_chars: usize) -> Value {
+    let mut m = Map::new();
+    for f in fields {
+        match f.as_str() {
+            "id" => { m.insert("id".into(), row.id.clone()); }
+            "title" => { m.insert("title".into(), json!(row.t)); }
+            "price" => match &row.p {
+                Some(p) => { m.insert("price".into(), json!(p)); }
+                None => { m.insert("price".into(), Value::Null); }
+            },
+            "currency" => { m.insert("currency".into(), json!(row.cur)); }
+            "city" => { m.insert("city".into(), json!(row.c)); }
+            "date" => { m.insert("date".into(), json!(row.d)); }
+            "url" => { m.insert("url".into(), json!(row.u)); }
+            "description" => {
+                let desc = row.desc.as_deref().unwrap_or("");
+                let out = if desc_chars > 0 { truncate_desc(desc, desc_chars) } else { desc.to_string() };
+                m.insert("description".into(), json!(out));
+            }
+            "condition" => { m.insert("condition".into(), json!(row.cond)); }
+            "category_id" => match &row.cat_id {
+                Some(v) => { m.insert("category_id".into(), v.clone()); }
+                None => { m.insert("category_id".into(), Value::Null); }
+            },
+            "promoted" => { m.insert("promoted".into(), json!(row.promo)); }
+            "business" => { m.insert("business".into(), json!(row.biz)); }
+            "search_url" => { m.insert("search_url".into(), json!(row.search_url)); }
+            "source" => match &row.source {
+                Some(s) => { m.insert("source".into(), json!(s)); }
+                None => { m.insert("source".into(), Value::Null); }
+            },
+            _ => {} // unknown names are ignored
+        }
+    }
+    Value::Object(m)
 }
 
 // ---------------------------------------------------------------------------

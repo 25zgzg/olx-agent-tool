@@ -11,7 +11,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::olx::{
-    SearchRequest, detail_olx, olx_facets, search_olx, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
+    resolve_fields, row_to_mcp_fields, SearchRequest, detail_olx, olx_facets, search_olx,
+    ALLOWED_FIELDS, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
 };
 use crate::urls::is_olx_url;
 
@@ -26,8 +27,10 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 pub const INTERNAL_ERROR: i64 = -32603;
 
-// Detail description truncation matches Python's --max-chars default.
-const DETAIL_MAX_DESC_CHARS: usize = 800;
+// Default description truncation for olx_detail (token economy); 0 = unlimited.
+const DETAIL_MAX_DESC_CHARS: usize = 400;
+// Upper bound accepted from the caller for 'desc_chars'.
+const DETAIL_DESC_CHARS_MAX: i64 = 4000;
 
 // ---------------------------------------------------------------------------
 // Response builders
@@ -101,7 +104,7 @@ fn tool_ok_result(payload: &Value) -> Value {
 pub fn tools_list() -> Value {
     let olx_search = json!({
         "name": "olx_search",
-        "description": "Search OLX.ua listings by keyword. Returns compact offer rows (id, title, price, currency, city, date, url). Uses the OLX JSON API with an HTML fallback when the API blocks the request.",
+        "description": "Search OLX.ua listings by keyword. Returns compact offer rows with default fields id, title, price, city, url (use 'fields' to request others). Uses the OLX JSON API with an HTML fallback when the API blocks the request.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -146,6 +149,11 @@ pub fn tools_list() -> Value {
                     "type": "boolean",
                     "default": false,
                     "description": "Drop promoted (highlighted) offers."
+                },
+                "fields": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, condition, category_id, promoted, business, search_url, source. Also accepts a comma-separated string. Default: id, title, price, city, url."
                 }
             },
             "required": ["query"]
@@ -153,7 +161,7 @@ pub fn tools_list() -> Value {
     });
     let olx_detail = json!({
         "name": "olx_detail",
-        "description": "Fetch one OLX offer's details (title, price, currency, city, date, description). Provide the listing URL and/or the offer id.",
+        "description": "Fetch one OLX offer's details. Provide the listing URL and/or the offer id. Returns compact fields (default: id, title, price, currency, city, date, url, description); use 'fields' and 'desc_chars' to control the output size.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -165,6 +173,18 @@ pub fn tools_list() -> Value {
                     "type": "integer",
                     "minimum": 1,
                     "description": "OLX offer id (numeric)."
+                },
+                "fields": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, description, condition, category_id, promoted, business, search_url, source. Also accepts a comma-separated string. Default: id, title, price, currency, city, date, url, description."
+                },
+                "desc_chars": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4000,
+                    "default": 400,
+                    "description": "Max description characters (0 = unlimited)."
                 }
             },
             "anyOf": [
@@ -232,6 +252,60 @@ fn opt_bool_arg(args: &Map<String, Value>, key: &str, default: bool) -> Result<b
     }
 }
 
+/// Parse the optional 'fields' selector: absent/null -> None. An array must
+/// contain strings; a comma-separated string is split on ','. Names are
+/// trimmed, lowercased and validated against ALLOWED_FIELDS (unknown names
+/// rejected, duplicates dropped keeping first-seen order).
+fn parse_fields_arg(args: &Map<String, Value>) -> Result<Option<Vec<String>>, String> {
+    let type_err = "'fields' must be an array of strings or a comma-separated string".to_string();
+    match args.get("fields") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => {
+            let mut out: Vec<String> = Vec::new();
+            for v in a {
+                let s = v.as_str().ok_or(type_err.clone())?;
+                let name = s.trim();
+                if name.is_empty() {
+                    return Err("'fields' must not be empty".to_string());
+                }
+                push_field(&mut out, name)?;
+            }
+            if out.is_empty() {
+                return Err("'fields' must not be empty".to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(Value::String(s)) => {
+            let mut out: Vec<String> = Vec::new();
+            for part in s.split(',') {
+                let name = part.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                push_field(&mut out, name)?;
+            }
+            if out.is_empty() {
+                return Err("'fields' must not be empty".to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(type_err),
+    }
+}
+
+/// Validate one field name (trimmed) against ALLOWED_FIELDS and add it to
+/// `out` if not already present.
+fn push_field(out: &mut Vec<String>, trimmed: &str) -> Result<(), String> {
+    let name = trimmed.to_lowercase();
+    if !ALLOWED_FIELDS.contains(&name.as_str()) {
+        return Err(format!("Unknown field '{}'. Allowed: {}", name, ALLOWED_FIELDS.join(", ")));
+    }
+    if !out.contains(&name) {
+        out.push(name);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tool implementations
 // ---------------------------------------------------------------------------
@@ -244,6 +318,15 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     if query.trim().is_empty() {
         return Err(invalid("'query' must not be empty"));
     }
+    let fields = parse_fields_arg(args).map_err(|e| invalid(&e))?;
+    if let Some(f) = &fields {
+        if f.iter().any(|x| x == "description") {
+            return Err(invalid("'description' is only available in olx_detail"));
+        }
+    }
+    if args.contains_key("desc_chars") && !args["desc_chars"].is_null() {
+        return Err(invalid("'desc_chars' is only available in olx_detail"));
+    }
     let limit = opt_int_arg(args, "limit").map_err(|e| invalid(&e))?.unwrap_or(20);
     let pages = opt_int_arg(args, "pages").map_err(|e| invalid(&e))?.unwrap_or(1);
     let min_price = opt_int_arg(args, "min_price").map_err(|e| invalid(&e))?;
@@ -251,6 +334,7 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     let category_id = opt_int_arg(args, "category_id").map_err(|e| invalid(&e))?;
     let sort = opt_str_arg(args, "sort").map_err(|e| invalid(&e))?.unwrap_or_else(|| DEFAULT_SORT.to_string());
     let skip_promoted = opt_bool_arg(args, "skip_promoted", false).map_err(|e| invalid(&e))?;
+    let resolved_fields = resolve_fields(fields.as_deref(), false);
 
     let req = SearchRequest {
         query,
@@ -269,7 +353,11 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
             m.insert("total_available".into(), outcome.total_available.map(|v| json!(v)).unwrap_or(Value::Null));
             m.insert("fetched".into(), json!(outcome.fetched));
             m.insert("pages_fetched".into(), json!(outcome.pages_fetched));
-            let items: Vec<Value> = outcome.rows.iter().map(|r| r.to_mcp_json(false)).collect();
+            let items: Vec<Value> = outcome
+                .rows
+                .iter()
+                .map(|r| row_to_mcp_fields(r, &resolved_fields, 0))
+                .collect();
             m.insert("returned".into(), json!(items.len()));
             m.insert("items".into(), Value::Array(items));
             m.insert("source".into(), json!(outcome.source));
@@ -300,8 +388,15 @@ fn run_olx_detail(args: &Map<String, Value>) -> Result<Value, String> {
             return Err(invalid("'id' must be >= 1"));
         }
     }
-    match detail_olx(id, url.as_deref(), DETAIL_MAX_DESC_CHARS, DEFAULT_TIMEOUT_SECS) {
-        Ok(row) => Ok(row.to_mcp_json(true)),
+    let fields = parse_fields_arg(args).map_err(|e| invalid(&e))?;
+    let desc_chars = opt_int_arg(args, "desc_chars").map_err(|e| invalid(&e))?
+        .unwrap_or(DETAIL_MAX_DESC_CHARS as i64);
+    if desc_chars < 0 || desc_chars > DETAIL_DESC_CHARS_MAX {
+        return Err(invalid("'desc_chars' must be between 0 and 4000 (0 = unlimited)"));
+    }
+    let resolved_fields = resolve_fields(fields.as_deref(), true);
+    match detail_olx(id, url.as_deref(), desc_chars as usize, DEFAULT_TIMEOUT_SECS) {
+        Ok(row) => Ok(row_to_mcp_fields(&row, &resolved_fields, desc_chars as usize)),
         Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
     }
 }
@@ -605,6 +700,45 @@ mod tests {
         .expect("response");
         let v = parse(&resp);
         assert_eq!(v["result"]["isError"], json!(true));
+    }
+
+    /// Call a tool and assert it fails with an INVALID_INPUT tool error.
+    /// Validation must fire before any network call, so this is offline-safe.
+    fn assert_invalid_tool_call(id: i64, tool: &str, args: &str) {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{}","arguments":{}}}}}"#,
+            id, tool, args
+        );
+        let resp = handle_line(&line).expect("response");
+        let v = parse(&resp);
+        assert_eq!(v["result"]["isError"], json!(true), "args: {}", args);
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        let err: Value = serde_json::from_str(text).expect("tool error is JSON");
+        assert_eq!(err["code"], json!("INVALID_INPUT"), "args: {}", args);
+        assert_eq!(err["retryable"], json!(false));
+    }
+
+    #[test]
+    fn search_rejects_unknown_field() {
+        assert_invalid_tool_call(30, "olx_search", r#"{"query":"x","fields":["bogus"]}"#);
+    }
+
+    #[test]
+    fn search_rejects_description_field() {
+        assert_invalid_tool_call(31, "olx_search", r#"{"query":"x","fields":["description"]}"#);
+    }
+
+    #[test]
+    fn search_rejects_desc_chars() {
+        assert_invalid_tool_call(32, "olx_search", r#"{"query":"x","desc_chars":100}"#);
+    }
+
+    #[test]
+    fn detail_validates_fields_and_desc_chars() {
+        // no network needed: validation fails before any fetch
+        assert_invalid_tool_call(33, "olx_detail", r#"{"id":1,"desc_chars":-1}"#);
+        assert_invalid_tool_call(34, "olx_detail", r#"{"id":1,"desc_chars":5000}"#);
+        assert_invalid_tool_call(35, "olx_detail", r#"{"id":1,"fields":["bogus"]}"#);
     }
 
     #[test]
