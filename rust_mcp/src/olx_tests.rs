@@ -4,10 +4,10 @@
 use serde_json::{json, Value};
 
 use crate::olx::{
-    compute_has_more, drop_promoted, ensure_listing_data, facet_rows, olx_api_total, parse_api_page,
-    parse_olx_html_detail, parse_olx_html_search, parse_olx_item, parse_olx_prerendered_state,
-    pick_offer_item, resolve_fields, row_to_mcp_fields, synthetic_id, truncate_desc, Row,
-    DEFAULT_CURRENCY, DEFAULT_SORT,
+    api_search_pairs, compute_has_more, drop_promoted, ensure_listing_data, facet_rows, olx_api_total,
+    parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
+    parse_olx_prerendered_state, pick_offer_item, resolve_fields, row_to_mcp_fields, synthetic_id,
+    truncate_desc, Row, DEFAULT_CURRENCY, DEFAULT_SORT,
 };
 
 // ---------------------------------------------------------------------------
@@ -495,6 +495,69 @@ fn synthetic_id_stable_and_positive() {
 fn defaults_match_python_cli() {
     assert_eq!(DEFAULT_CURRENCY, "UAH");
     assert_eq!(DEFAULT_SORT, "created_at:desc");
+}
+
+// ---------------------------------------------------------------------------
+// api_search_pairs — API query pair construction (pure)
+// ---------------------------------------------------------------------------
+
+/// Find a pair value by key name.
+fn pair_value<'a>(pairs: &'a Vec<(&'static str, String)>, key: &str) -> Option<&'a str> {
+    pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn api_search_pairs_base_always_includes_core_params() {
+    let pairs = api_search_pairs("i7-3632qm", 20, 0, None, None, None, "UAH", "created_at:desc", None, None);
+    let keys: Vec<&str> = pairs.iter().map(|(k, _)| *k).collect();
+    assert_eq!(keys, vec!["query", "limit", "offset", "currency", "sort_by"]);
+    assert_eq!(pair_value(&pairs, "query"), Some("i7-3632qm"));
+    assert_eq!(pair_value(&pairs, "limit"), Some("20"));
+    assert_eq!(pair_value(&pairs, "offset"), Some("0"));
+    assert_eq!(pair_value(&pairs, "currency"), Some("UAH"));
+    assert_eq!(pair_value(&pairs, "sort_by"), Some("created_at:desc"));
+}
+
+#[test]
+fn api_search_pairs_clamps_limit_and_negative_offset() {
+    // limit above 50 clamps to 50, negative offset becomes 0
+    let pairs = api_search_pairs("x", 999, -5, None, None, None, "UAH", "created_at:desc", None, None);
+    assert_eq!(pair_value(&pairs, "limit"), Some("50"));
+    assert_eq!(pair_value(&pairs, "offset"), Some("0"));
+    // limit below 1 clamps to 1
+    let pairs = api_search_pairs("x", 0, 0, None, None, None, "UAH", "created_at:desc", None, None);
+    assert_eq!(pair_value(&pairs, "limit"), Some("1"));
+    // positive offset passes through
+    let pairs = api_search_pairs("x", 20, 40, None, None, None, "UAH", "created_at:desc", None, None);
+    assert_eq!(pair_value(&pairs, "offset"), Some("40"));
+}
+
+#[test]
+fn api_search_pairs_optional_filters_present_only_when_some() {
+    // all optional filters absent -> none of their keys appear
+    let pairs = api_search_pairs("x", 20, 0, None, None, None, "UAH", "created_at:desc", None, None);
+    for key in ["category_id", "filter_float_price:from", "filter_float_price:to", "city_id", "region_id"] {
+        assert!(pair_value(&pairs, key).is_none(), "key {} must be absent when None", key);
+    }
+    // all present -> exact names and values
+    let pairs = api_search_pairs(
+        "x", 20, 0, Some(456), Some(100), Some(2000), "UAH", "created_at:desc", Some(789), Some(321),
+    );
+    assert_eq!(pair_value(&pairs, "category_id"), Some("456"));
+    assert_eq!(pair_value(&pairs, "filter_float_price:from"), Some("100"));
+    assert_eq!(pair_value(&pairs, "filter_float_price:to"), Some("2000"));
+    assert_eq!(pair_value(&pairs, "city_id"), Some("789"));
+    assert_eq!(pair_value(&pairs, "region_id"), Some("321"));
+}
+
+#[test]
+fn api_search_pairs_currency_and_sort_forwarded_verbatim() {
+    let pairs = api_search_pairs("x", 20, 0, None, None, None, "USD", "price:asc", None, None);
+    assert_eq!(pair_value(&pairs, "currency"), Some("USD"));
+    assert_eq!(pair_value(&pairs, "sort_by"), Some("price:asc"));
+    let pairs = api_search_pairs("x", 20, 0, None, None, None, "PLN", "standard:asc", None, None);
+    assert_eq!(pair_value(&pairs, "currency"), Some("PLN"));
+    assert_eq!(pair_value(&pairs, "sort_by"), Some("standard:asc"));
 }
 
 #[test]

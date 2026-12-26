@@ -923,8 +923,10 @@ pub struct ApiPage {
     pub total_available: Option<i64>,
 }
 
-/// fetch_olx_raw: GET the API search page, return items + total.
-pub fn fetch_olx_raw(
+/// Build the OLX API search query pairs (pure: no URL building, no fetching).
+/// `limit` is clamped to 1..=50 and `offset` to >= 0; the optional filters
+/// (category_id, price bounds, city_id, region_id) appear only when present.
+pub fn api_search_pairs(
     query: &str,
     limit: i64,
     offset: i64,
@@ -933,11 +935,12 @@ pub fn fetch_olx_raw(
     max_price: Option<i64>,
     currency: &str,
     sort_by: &str,
-    timeout: u64,
-) -> Result<ApiPage, OlxError> {
+    city_id: Option<i64>,
+    region_id: Option<i64>,
+) -> Vec<(&'static str, String)> {
     let limit_eff = limit.clamp(1, 50);
     let offset_eff = offset.max(0);
-    let mut pairs: Vec<(&str, String)> = vec![
+    let mut pairs: Vec<(&'static str, String)> = vec![
         ("query", query.to_string()),
         ("limit", limit_eff.to_string()),
         ("offset", offset_eff.to_string()),
@@ -953,6 +956,41 @@ pub fn fetch_olx_raw(
     if let Some(p) = max_price {
         pairs.push(("filter_float_price:to", p.to_string()));
     }
+    if let Some(c) = city_id {
+        pairs.push(("city_id", c.to_string()));
+    }
+    if let Some(r) = region_id {
+        pairs.push(("region_id", r.to_string()));
+    }
+    pairs
+}
+
+/// fetch_olx_raw: GET the API search page, return items + total.
+pub fn fetch_olx_raw(
+    query: &str,
+    limit: i64,
+    offset: i64,
+    category_id: Option<i64>,
+    min_price: Option<i64>,
+    max_price: Option<i64>,
+    currency: &str,
+    sort_by: &str,
+    city_id: Option<i64>,
+    region_id: Option<i64>,
+    timeout: u64,
+) -> Result<ApiPage, OlxError> {
+    let pairs = api_search_pairs(
+        query,
+        limit,
+        offset,
+        category_id,
+        min_price,
+        max_price,
+        currency,
+        sort_by,
+        city_id,
+        region_id,
+    );
     let url = format!("{}/?{}", OLX_API_BASE, build_query(&pairs));
     let resp = fetch_url(&url, timeout, DEFAULT_RETRIES, MAX_BYTES)
         .map_err(OlxError::from_fetch)?;
@@ -1064,6 +1102,8 @@ pub fn olx_facets(query: &str, limit: i64, timeout: u64) -> Result<(Vec<FacetRow
         None,
         DEFAULT_CURRENCY,
         DEFAULT_SORT,
+        None,
+        None,
         timeout,
     )?;
     Ok((facet_rows(&page.items), page.items.len()))
@@ -1394,9 +1434,13 @@ pub struct SearchRequest {
     pub query: String,
     pub limit: i64,
     pub pages: i64,
+    pub offset: i64,
+    pub currency: String,
     pub min_price: Option<i64>,
     pub max_price: Option<i64>,
     pub category_id: Option<i64>,
+    pub city_id: Option<i64>,
+    pub region_id: Option<i64>,
     pub sort: String,
     pub skip_promoted: bool,
     pub timeout: u64,
@@ -1436,7 +1480,12 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
     // --limit is per page; --pages is capped so a typo cannot turn into a request burst.
     let limit_eff = req.limit.clamp(1, 50);
     let pages = req.pages.clamp(1, 10);
-    let currency = DEFAULT_CURRENCY;
+    let currency = if req.currency.trim().is_empty() {
+        DEFAULT_CURRENCY
+    } else {
+        req.currency.trim()
+    };
+    let start_offset = req.offset.max(0);
     // MCP search output carries no description field: never fetch/parse descriptions.
     let include_desc = false;
     let max_desc_chars = 0;
@@ -1449,7 +1498,7 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
     let mut first_page_err: Option<OlxError> = None;
 
     for page_idx in 0..pages {
-        let offset = page_idx as i64 * limit_eff;
+        let offset = start_offset + page_idx as i64 * limit_eff;
         match fetch_olx_raw(
             &req.query,
             limit_eff,
@@ -1459,6 +1508,8 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
             req.max_price,
             currency,
             &req.sort,
+            req.city_id,
+            req.region_id,
             req.timeout,
         ) {
             Ok(page) => {
@@ -1509,7 +1560,7 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
 
     // The JSON API ignores skip_promoted, so drop promoted rows locally.
     let filtered = if req.skip_promoted { drop_promoted(&mut rows) } else { 0 };
-    let has_more = compute_has_more(total_available, 0, rows.len() + filtered, last_page_full);
+    let has_more = compute_has_more(total_available, start_offset, rows.len() + filtered, last_page_full);
     Ok(SearchOutcome {
         total_available,
         fetched: rows.len(),
@@ -1532,11 +1583,14 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
     if let Some(p) = req.max_price {
         qparams.push(("search[filter_float_price:to]".to_string(), p.to_string()));
     }
-    // The HTML listing ignores the API's offset/limit/currency defaults: only pass non-default values.
+    // The HTML listing ignores the API's offset/limit defaults: only pass non-default values.
     if req.sort != DEFAULT_SORT {
         qparams.push(("search[order]".to_string(), req.sort.clone()));
     }
     // currency stays UAH (default) -> not passed
+    if req.currency != DEFAULT_CURRENCY {
+        qparams.push(("currency".to_string(), req.currency.clone()));
+    }
 
     let row_cap = limit_eff * pages;
     let mut rows: Vec<Row> = Vec::new();
@@ -1628,10 +1682,20 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
         0
     };
     let mut unapplied_filters: Vec<String> = Vec::new();
+    if req.offset.max(0) > 0 {
+        unapplied_filters.push("offset (HTML fallback ignores it)".to_string());
+    }
+    if req.city_id.is_some() {
+        unapplied_filters.push("city_id (HTML fallback ignores it)".to_string());
+    }
+    if req.region_id.is_some() {
+        unapplied_filters.push("region_id (HTML fallback ignores it)".to_string());
+    }
     if req.category_id.is_some() && rows.iter().any(|r| r.cat_id.is_none()) {
         // Rows without a parsed cat_id cannot be checked against the filter; they were kept.
         unapplied_filters.push("category_id (rows without cat_id kept)".to_string());
     }
+    // HTML pagination ignores the API offset: has_more is computed from page 1.
     let has_more = compute_has_more(total_available, 0, rows.len() + filtered, last_page_full);
     let fetched = rows.len();
     Ok(SearchOutcome {

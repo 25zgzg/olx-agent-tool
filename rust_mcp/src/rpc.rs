@@ -140,6 +140,27 @@ pub fn tools_list() -> Value {
                     "type": "integer",
                     "description": "OLX category id filter."
                 },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Offers to skip on the API path (HTML fallback ignores it)."
+                },
+                "currency": {
+                    "type": "string",
+                    "default": "UAH",
+                    "description": "Currency code for prices/filters, e.g. UAH or USD."
+                },
+                "city_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "OLX city id filter (API path only; HTML fallback reports it as unapplied)."
+                },
+                "region_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "OLX region id filter (API path only; HTML fallback reports it as unapplied)."
+                },
                 "sort": {
                     "type": "string",
                     "default": "created_at:desc",
@@ -329,6 +350,28 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     }
     let limit = opt_int_arg(args, "limit").map_err(|e| invalid(&e))?.unwrap_or(20);
     let pages = opt_int_arg(args, "pages").map_err(|e| invalid(&e))?.unwrap_or(1);
+    let offset = opt_int_arg(args, "offset").map_err(|e| invalid(&e))?.unwrap_or(0);
+    if offset < 0 {
+        return Err(invalid("'offset' must be >= 0"));
+    }
+    let currency = opt_str_arg(args, "currency").map_err(|e| invalid(&e))?
+        .unwrap_or_else(|| "UAH".to_string());
+    let currency = currency.trim().to_uppercase();
+    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(invalid("'currency' must be a 3-letter code, e.g. \"UAH\" or \"USD\""));
+    }
+    let city_id = opt_int_arg(args, "city_id").map_err(|e| invalid(&e))?;
+    if let Some(v) = city_id {
+        if v < 1 {
+            return Err(invalid("'city_id' must be >= 1"));
+        }
+    }
+    let region_id = opt_int_arg(args, "region_id").map_err(|e| invalid(&e))?;
+    if let Some(v) = region_id {
+        if v < 1 {
+            return Err(invalid("'region_id' must be >= 1"));
+        }
+    }
     let min_price = opt_int_arg(args, "min_price").map_err(|e| invalid(&e))?;
     let max_price = opt_int_arg(args, "max_price").map_err(|e| invalid(&e))?;
     let category_id = opt_int_arg(args, "category_id").map_err(|e| invalid(&e))?;
@@ -340,9 +383,13 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
         query,
         limit,
         pages,
+        offset,
+        currency,
         min_price,
         max_price,
         category_id,
+        city_id,
+        region_id,
         sort,
         skip_promoted,
         timeout: DEFAULT_TIMEOUT_SECS,
@@ -731,6 +778,16 @@ mod tests {
     #[test]
     fn search_rejects_desc_chars() {
         assert_invalid_tool_call(32, "olx_search", r#"{"query":"x","desc_chars":100}"#);
+    }
+
+    #[test]
+    fn search_rejects_bad_offset_currency_and_geo_ids() {
+        // no network needed: validation fails before any fetch
+        assert_invalid_tool_call(36, "olx_search", r#"{"query":"x","offset":-1}"#);
+        assert_invalid_tool_call(37, "olx_search", r#"{"query":"x","currency":"US"}"#);
+        assert_invalid_tool_call(38, "olx_search", r#"{"query":"x","currency":"12A"}"#);
+        assert_invalid_tool_call(39, "olx_search", r#"{"query":"x","city_id":0}"#);
+        assert_invalid_tool_call(40, "olx_search", r#"{"query":"x","region_id":0}"#);
     }
 
     #[test]
