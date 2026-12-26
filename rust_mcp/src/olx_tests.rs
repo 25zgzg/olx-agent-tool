@@ -793,6 +793,87 @@ fn classify_missing_listing_ordinary_page_is_none() {
 }
 
 #[test]
+fn classify_missing_listing_ignores_script_bundle() {
+    // Live OLX pages embed i18n bundles containing the removal marker text;
+    // they must not flip an active listing to "removed".
+    let html = r#"<html><body><script>window.__i18n={"ad.inactive.message.title":"Це оголошення більше не доступне"};</script><h1>Ноутбук HP</h1><div>9 900 грн</div></body></html>"#;
+    assert_eq!(classify_missing_listing(html), None);
+}
+
+#[test]
+fn classify_missing_listing_detects_visible_removal() {
+    assert_eq!(
+        classify_missing_listing("<h1>Це оголошення видалено</h1>"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body><div class=\"msg\">оголошення зняте</div></body></html>"),
+        Some("removed")
+    );
+}
+
+#[test]
+fn classify_missing_listing_ignores_script_not_found_marker() {
+    // "page not found" only inside a script: not visible -> nothing to classify.
+    assert_eq!(
+        classify_missing_listing(r#"<html><body><script>var m = "page not found";</script></body></html>"#),
+        None
+    );
+    // The same phrase visible in the page still classifies.
+    assert_eq!(
+        classify_missing_listing("<html><body>Сторінка не знайдена</body></html>"),
+        Some("not_found")
+    );
+}
+
+#[test]
+fn classify_missing_listing_visible_removal_wins_over_visible_not_found() {
+    let html = "<html><body>Страница не найдена... оголошення видалено</body></html>";
+    assert_eq!(classify_missing_listing(html), Some("removed"));
+}
+
+#[test]
+fn classify_missing_listing_handles_uppercase_and_attributes() {
+    assert_eq!(
+        classify_missing_listing(r#"<SCRIPT type="application/ld+json">"listing has been removed"</SCRIPT>"#),
+        None
+    );
+    assert_eq!(
+        classify_missing_listing(r#"<script
+             type="text/javascript" >"оголошення видалено"</script>"#),
+        None,
+        "attributes and newlines inside the open tag"
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body><script>var msg = \"оголошення видалено\"; // never closed"),
+        None,
+        "unclosed <script> swallows the rest of the page"
+    );
+}
+
+#[test]
+fn classify_missing_listing_cyrillic_does_not_panic() {
+    // Cyrillic text immediately around tags, markers and script delimiters:
+    // all slicing stays on ASCII boundaries, so nothing can panic.
+    assert_eq!(
+        classify_missing_listing("ооголошення видалено"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<script>ооголошення видалено</script>"),
+        None
+    );
+    assert_eq!(
+        classify_missing_listing("<div lang=\"uk\">оголошення неактуальне</div>"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<!-- оголошення видалено -->"),
+        None
+    );
+}
+
+#[test]
 fn classify_api_item_status_variants() {
     assert_eq!(classify_api_item_status(&json!({"id": 1})), "active", "no status -> active");
     assert_eq!(classify_api_item_status(&json!({"status": "active"})), "active");

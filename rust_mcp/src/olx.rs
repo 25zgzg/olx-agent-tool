@@ -2418,7 +2418,7 @@ pub struct DetailOutcome {
 }
 
 /// Case-insensitive HTML page fragments that mean "the listing existed but is
-/// gone" (checked against the lowercased body, removal first).
+/// gone" (checked against the lowercased visible page text, removal first).
 const REMOVAL_MARKERS: &[&str] = &[
     "оголошення видалено",
     "оголошення вже видалено",
@@ -2436,7 +2436,8 @@ const REMOVAL_MARKERS: &[&str] = &[
 ];
 
 /// Case-insensitive HTML page fragments that mean "no such listing" (checked
-/// against the lowercased body, only when no removal marker is present).
+/// against the lowercased visible page text, only when no removal marker is
+/// present).
 const NOT_FOUND_MARKERS: &[&str] = &[
     "оголошення не знайдено",
     "сторінка не знайдена",
@@ -2445,12 +2446,123 @@ const NOT_FOUND_MARKERS: &[&str] = &[
     "page not found",
 ];
 
+/// Index just past the first `</tag ...>` at or after `from`, or None when
+/// there is none. `tag` is lowercase and the haystack is already lowercased,
+/// so plain ASCII comparison is case-insensitive. Linear scan; only ASCII
+/// delimiters are ever indexed, so non-ASCII text cannot panic.
+fn find_close_tag(haystack: &str, from: usize, tag: &str) -> Option<usize> {
+    let mut k = from;
+    while let Some(rel) = haystack[k..].find("</") {
+        let p = k + rel + 2; // just past "</"
+        if haystack[p..].starts_with(tag) {
+            let after = p + tag.len();
+            // '</tag' must end with whitespace, '/' or '>', not e.g. '</scriptx'.
+            let boundary = haystack.as_bytes().get(after).copied();
+            let ok = matches!(
+                boundary,
+                None | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/') | Some(b'>')
+            );
+            if ok {
+                return haystack[after..].find('>').map(|g| after + g + 1);
+            }
+        }
+        k = p;
+    }
+    None
+}
+
+/// Strip `<script>`, `<style>`, `<noscript>` and `<template>` blocks (opening
+/// and closing tags plus contents, case-insensitive, tolerant of attributes
+/// and newlines; an unclosed block swallows the rest of the page), HTML
+/// comments `<!-- ... -->` and every remaining tag, then lowercase the result.
+/// Marker checks must run on visible text only: live OLX pages embed i18n
+/// script bundles whose strings (e.g. "ad.inactive.message.title") would
+/// otherwise match the removal markers on ordinary active listings.
+fn visible_page_text(raw_html: &str) -> String {
+    // Lowercase once so all tag matching below is case-insensitive.
+    let lower = raw_html.to_lowercase();
+    let len = lower.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        // Copy everything up to the next '<' (all slice positions land on
+        // ASCII delimiters, so UTF-8 sequences stay intact).
+        let lt = match lower[i..].find('<') {
+            Some(rel) => i + rel,
+            None => {
+                out.push_str(&lower[i..]);
+                return out;
+            }
+        };
+        out.push_str(&lower[i..lt]);
+        i = lt;
+
+        // Parse what follows the '<': comment, block element or plain tag.
+        let rest = &lower[i + 1..];
+        if rest.starts_with("!--") {
+            // HTML comment: skip through '-->'; unclosed comment eats the rest.
+            match lower[i + 4..].find("-->") {
+                Some(rel) => i = i + 4 + rel + 3,
+                None => return out,
+            }
+            continue;
+        }
+        // Tag name: ASCII letters/digits plus '-', '_', ':' and '.'.
+        let mut j = 0usize;
+        while j < rest.len() {
+            let c = rest.as_bytes()[j];
+            if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b':' || c == b'.' {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if j == 0 {
+            // A bare '<' that is not a tag (e.g. "5 < 10"): keep it as text.
+            out.push('<');
+            i += 1;
+            continue;
+        }
+        let tag = &rest[..j];
+        let after_name = i + 1 + j;
+        if matches!(tag, "script" | "style" | "noscript" | "template") {
+            // Skip the open tag's attributes to '>', then to the first
+            // '</tag ...>'; an unclosed block swallows the rest of the page.
+            let attrs_end = match lower[after_name..].find('>') {
+                Some(rel) => after_name + rel + 1,
+                None => return out,
+            };
+            match find_close_tag(&lower, attrs_end, tag) {
+                Some(end) => i = end,
+                None => return out,
+            }
+            continue;
+        }
+        if rest.starts_with('/') {
+            // Closing tag: skip to '>'; unclosed one eats the rest.
+            match lower[after_name..].find('>') {
+                Some(rel) => i = after_name + rel + 1,
+                None => return out,
+            }
+            continue;
+        }
+        // Plain opening tag: skip to '>'; malformed (no '>') eats the rest.
+        match lower[after_name..].find('>') {
+            Some(rel) => i = after_name + rel + 1,
+            None => return out,
+        }
+    }
+    out
+}
+
 /// Classify a raw HTML body of a page whose listing did not parse: Some
 /// ("removed") when it carries a removal marker, Some ("not_found") for a
 /// not-found marker, None when the page says nothing useful (caller decides,
-/// e.g. NO_LISTING_DATA). Case-insensitive; removal markers win.
+/// e.g. NO_LISTING_DATA). Markers are matched against the visible page text
+/// only (see visible_page_text); case-insensitive; removal markers win.
 pub fn classify_missing_listing(raw_html: &str) -> Option<&'static str> {
-    let body = raw_html.to_lowercase();
+    let body = visible_page_text(raw_html);
     if REMOVAL_MARKERS.iter().any(|m| body.contains(m)) {
         return Some("removed");
     }
