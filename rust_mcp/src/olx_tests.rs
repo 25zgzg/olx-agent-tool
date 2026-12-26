@@ -420,6 +420,150 @@ fn html_detail_description_truncated() {
 }
 
 // ---------------------------------------------------------------------------
+// detail extras: characteristics, photos, seller, negotiable, delivery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_olx_item_extracts_detail_extras() {
+    let mut item = api_item();
+    item["params"] = json!([
+        {"key": "price", "value": {"value": 25000, "currency": "UAH", "negotiable": true}},
+        {"key": "state", "value": {"label": "Used", "key": "used_"}},
+        {"key": "brand", "name": "Brand", "value": {"label": "Dell", "value": "dell_", "key": "dell_"}},
+        {"key": "screen_size", "value": {"value": 13.3}},
+        {"key": "warranty", "value": null}
+    ]);
+    item["photos"] = json!([
+        "https://cdn.example.com/a.jpg",
+        {"url": "https://cdn.example.com/b.jpg"},
+        "/relative.jpg",
+        42
+    ]);
+    item["user"] = json!({"name": "  John Doe  "});
+    item["delivery"] = json!({"rock": {"active": true}});
+
+    let row = parse_olx_item(&item, 800, false).expect("parse ok");
+    assert_eq!(row.negotiable, Some(true), "negotiable comes from the price param");
+    assert_eq!(
+        row.characteristics,
+        vec![
+            ("Brand".to_string(), "Dell".to_string()),
+            ("screen_size".to_string(), "13.3".to_string()),
+        ],
+        "params other than price/state become characteristics"
+    );
+    assert_eq!(
+        row.photos,
+        vec![
+            "https://cdn.example.com/a.jpg".to_string(),
+            "https://cdn.example.com/b.jpg".to_string(),
+        ],
+        "non-empty URLs with a scheme only; object photos via url"
+    );
+    assert_eq!(row.seller.as_deref(), Some("John Doe"), "user name trimmed");
+    assert_eq!(row.delivery, Some(true), "delivery.rock.active");
+
+    // cap: at most 10 photos
+    let mut item2 = api_item();
+    item2["photos"] = json!(
+        (0..12).map(|i| format!("https://cdn.example.com/{}.jpg", i)).collect::<Vec<String>>()
+    );
+    let row2 = parse_olx_item(&item2, 800, false).expect("parse ok");
+    assert_eq!(row2.photos.len(), 10, "photo list capped at 10");
+}
+
+#[test]
+fn parse_olx_item_detail_extras_absent() {
+    let row = parse_olx_item(&api_item(), 800, false).expect("parse ok");
+    assert!(row.characteristics.is_empty(), "only price/state params present");
+    assert!(row.photos.is_empty());
+    assert_eq!(row.seller, None);
+    assert_eq!(row.negotiable, None, "no negotiable key in the price param");
+    assert_eq!(row.delivery, None);
+}
+
+#[test]
+fn parse_olx_html_detail_extracts_jsonld_extras() {
+    let ld = json!({
+        "@type": "Product",
+        "name": "Dell XPS 13",
+        "sku": "1122334455",
+        "description": "<p>16 GB RAM</p>",
+        "itemCondition": "https://schema.org/UsedCondition",
+        "datePublished": "2026-11-22T20:02:08+02:00",
+        "image": [
+            "https://img.example.com/1.jpg",
+            {"url": "https://img.example.com/2.jpg"},
+            "relative.jpg"
+        ],
+        "additionalProperty": [
+            {"name": "Brand", "value": "Dell"},
+            {"name": "Screen", "value": 13.3}
+        ],
+        "offers": {
+            "price": "25000",
+            "priceCurrency": "UAH",
+            "seller": {"name": "TechStore"}
+        }
+    });
+    let html = format!(
+        "<html><body><script type=\"application/ld+json\">{}</script></body></html>",
+        serde_json::to_string(&ld).unwrap()
+    );
+    let row = parse_olx_html_detail(
+        &html,
+        "https://www.olx.ua/uk/obyavlenie/dell-xps-ID11UZjS.html",
+        800,
+    );
+    assert_eq!(row.cond, "UsedCondition", "schema.org prefix stripped");
+    assert_eq!(row.d, "2026-11-22", "datePublished truncated to first 10 chars");
+    assert_eq!(
+        row.photos,
+        vec![
+            "https://img.example.com/1.jpg".to_string(),
+            "https://img.example.com/2.jpg".to_string(),
+        ]
+    );
+    assert_eq!(
+        row.characteristics,
+        vec![
+            ("Brand".to_string(), "Dell".to_string()),
+            ("Screen".to_string(), "13.3".to_string()),
+        ]
+    );
+    assert_eq!(row.seller.as_deref(), Some("TechStore"), "offers.seller.name");
+}
+
+#[test]
+fn row_to_mcp_fields_detail_extras_and_nulls() {
+    let fields: Vec<String> = ["characteristics", "photos", "seller", "negotiable", "delivery"]
+        .iter().map(|s| s.to_string()).collect();
+
+    let mut row = test_row(1, false);
+    row.characteristics = vec![("Brand".to_string(), "Dell".to_string())];
+    row.photos = vec!["https://cdn.example.com/a.jpg".to_string()];
+    row.seller = Some("John Doe".to_string());
+    row.negotiable = Some(false);
+    row.delivery = None;
+
+    let v = row_to_mcp_fields(&row, &fields, 0);
+    assert_eq!(v["characteristics"], json!([{"name": "Brand", "value": "Dell"}]));
+    assert_eq!(v["photos"], json!(["https://cdn.example.com/a.jpg"]));
+    assert_eq!(v["seller"], json!("John Doe"));
+    assert_eq!(v["negotiable"], json!(false));
+    assert_eq!(v["delivery"], Value::Null);
+
+    // empty row -> empty arrays and nulls
+    let empty = test_row(2, false);
+    let v2 = row_to_mcp_fields(&empty, &fields, 0);
+    assert_eq!(v2["characteristics"], json!([]));
+    assert_eq!(v2["photos"], json!([]));
+    assert_eq!(v2["seller"], Value::Null);
+    assert_eq!(v2["negotiable"], Value::Null);
+    assert_eq!(v2["delivery"], Value::Null);
+}
+
+// ---------------------------------------------------------------------------
 // misc helpers
 // ---------------------------------------------------------------------------
 
@@ -601,6 +745,11 @@ fn test_row(id: i64, promo: bool) -> Row {
         desc: None,
         source: None,
         api_fallback_reason: None,
+        characteristics: Vec::new(),
+        photos: Vec::new(),
+        seller: None,
+        negotiable: None,
+        delivery: None,
     }
 }
 

@@ -184,7 +184,7 @@ pub fn tools_list() -> Value {
                 "fields": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, condition, category_id, promoted, business, search_url, source. Also accepts a comma-separated string. Default: id, title, price, city, url."
+                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery. Also accepts a comma-separated string. Default: id, title, price, city, url."
                 }
             },
             "anyOf": [
@@ -195,7 +195,7 @@ pub fn tools_list() -> Value {
     });
     let olx_detail = json!({
         "name": "olx_detail",
-        "description": "Fetch one OLX offer's details. Provide the listing URL and/or the offer id. Returns compact fields (default: id, title, price, currency, city, date, url, description); use 'fields' and 'desc_chars' to control the output size.",
+        "description": "Fetch one OLX offer's details. Provide the listing URL and/or the offer id. Returns compact fields (default: id, title, price, currency, city, date, url, condition, seller, negotiable, delivery, description); use 'fields' and 'desc_chars' to control the output size.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -211,7 +211,7 @@ pub fn tools_list() -> Value {
                 "fields": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, description, condition, category_id, promoted, business, search_url, source. Also accepts a comma-separated string. Default: id, title, price, currency, city, date, url, description."
+                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, description, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery. Also accepts a comma-separated string. Default: id, title, price, currency, city, date, url, condition, seller, negotiable, delivery, description."
                 },
                 "desc_chars": {
                     "type": "integer",
@@ -583,7 +583,8 @@ fn run_olx_facets(args: &Map<String, Value>) -> Result<Value, String> {
     let query = opt_str_arg(args, "query")
         .map_err(|e| invalid(&e))?
         .ok_or_else(|| invalid("Missing required argument 'query'"))?;
-    if query.trim().is_empty() {
+    let query = query.trim().to_string();
+    if query.is_empty() {
         return Err(invalid("'query' must not be empty"));
     }
     let limit = opt_int_arg(args, "limit")
@@ -954,6 +955,32 @@ mod tests {
         assert_invalid_tool_call(33, "olx_detail", r#"{"id":1,"desc_chars":-1}"#);
         assert_invalid_tool_call(34, "olx_detail", r#"{"id":1,"desc_chars":5000}"#);
         assert_invalid_tool_call(35, "olx_detail", r#"{"id":1,"fields":["bogus"]}"#);
+    }
+
+    #[test]
+    fn fields_accept_new_detail_names() {
+        // parse_fields_arg is the shared validator for olx_search/olx_detail,
+        // so this stays offline: acceptance and rejection without any fetch.
+        let args: Map<String, Value> = serde_json::from_str(
+            r#"{"fields":["characteristics","photos","seller","negotiable","delivery"]}"#,
+        )
+        .expect("args parse");
+        let parsed = parse_fields_arg(&args).expect("new detail field names are accepted");
+        assert_eq!(
+            parsed,
+            Some(vec![
+                "characteristics".to_string(),
+                "photos".to_string(),
+                "seller".to_string(),
+                "negotiable".to_string(),
+                "delivery".to_string(),
+            ])
+        );
+
+        // unknown names still rejected
+        let bad: Map<String, Value> =
+            serde_json::from_str(r#"{"fields":["zzz"]}"#).expect("args parse");
+        assert!(parse_fields_arg(&bad).is_err());
     }
 
     #[test]

@@ -34,11 +34,15 @@ pub const DEFAULT_RETRIES: i32 = 2;
 /// Default `fields` for olx_search when the caller passes none.
 pub const SEARCH_DEFAULT_FIELDS: &[&str] = &["id", "title", "price", "city", "url"];
 /// Default `fields` for olx_detail when the caller passes none.
-pub const DETAIL_DEFAULT_FIELDS: &[&str] = &["id", "title", "price", "currency", "city", "date", "url", "description"];
+pub const DETAIL_DEFAULT_FIELDS: &[&str] = &[
+    "id", "title", "price", "currency", "city", "date", "url", "condition",
+    "seller", "negotiable", "delivery", "description",
+];
 /// Every field name accepted by the `fields` selector of olx_search/olx_detail.
 pub const ALLOWED_FIELDS: &[&str] = &[
     "id", "title", "price", "currency", "city", "date", "url", "description",
     "condition", "category_id", "promoted", "business", "search_url", "source",
+    "characteristics", "photos", "seller", "negotiable", "delivery",
 ];
 
 // ---------------------------------------------------------------------------
@@ -140,6 +144,11 @@ pub struct Row {
     pub desc: Option<String>, // present only when include_desc
     pub source: Option<String>,
     pub api_fallback_reason: Option<String>,
+    pub characteristics: Vec<(String, String)>, // (name, value) pairs, detail view
+    pub photos: Vec<String>,                    // up to 10 photo URLs
+    pub seller: Option<String>,
+    pub negotiable: Option<bool>,
+    pub delivery: Option<bool>,
 }
 
 impl Row {
@@ -252,6 +261,32 @@ pub fn row_to_mcp_fields(row: &Row, fields: &[String], desc_chars: usize) -> Val
                 Some(s) => { m.insert("source".into(), json!(s)); }
                 None => { m.insert("source".into(), Value::Null); }
             },
+            "characteristics" => {
+                let arr: Vec<Value> = row.characteristics.iter()
+                    .map(|(name, value)| {
+                        let mut o = Map::new();
+                        o.insert("name".into(), json!(name));
+                        o.insert("value".into(), json!(value));
+                        Value::Object(o)
+                    })
+                    .collect();
+                m.insert("characteristics".into(), Value::Array(arr));
+            }
+            "photos" => {
+                m.insert("photos".into(), Value::Array(row.photos.iter().map(|p| json!(p)).collect()));
+            }
+            "seller" => match &row.seller {
+                Some(s) => { m.insert("seller".into(), json!(s)); }
+                None => { m.insert("seller".into(), Value::Null); }
+            },
+            "negotiable" => match row.negotiable {
+                Some(b) => { m.insert("negotiable".into(), json!(b)); }
+                None => { m.insert("negotiable".into(), Value::Null); }
+            },
+            "delivery" => match row.delivery {
+                Some(b) => { m.insert("delivery".into(), json!(b)); }
+                None => { m.insert("delivery".into(), Value::Null); }
+            },
             _ => {} // unknown names are ignored
         }
     }
@@ -262,6 +297,85 @@ pub fn row_to_mcp_fields(row: &Row, fields: &[String], desc_chars: usize) -> Val
 // _parse_olx_item — map one API offer onto the compact row
 // ---------------------------------------------------------------------------
 
+/// Display value for one API param: object -> first truthy of label (string),
+/// scalar value (string/number, not object/array) or key; bare scalar ->
+/// Python str() semantics.
+fn param_display_value(raw: &Value) -> String {
+    match raw {
+        Value::Object(m) => {
+            let label = m.get("label").filter(|v| v.is_string() && is_truthy(v));
+            let scalar = m.get("value").filter(|v| is_truthy(v) && (v.is_string() || v.is_number()));
+            let key = m.get("key").filter(|v| is_truthy(v));
+            match label.or(scalar).or(key) {
+                Some(v) => val_to_string(v),
+                None => String::new(),
+            }
+        }
+        Value::Null => String::new(),
+        other => val_to_string(other),
+    }
+}
+
+/// Photo URLs from a JSON-LD `image` value: a string, or an array of strings
+/// or objects carrying a `url`. Keep non-empty URLs containing "://", cap 10.
+fn image_urls(v: &Value) -> Vec<String> {
+    let items: Vec<&Value> = match v {
+        Value::Array(a) => a.iter().collect(),
+        other => vec![other],
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let url = match item {
+                Value::String(s) => s.clone(),
+                Value::Object(m) => m.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+                _ => String::new(),
+            };
+            if !url.is_empty() && url.contains("://") {
+                Some(url)
+            } else {
+                None
+            }
+        })
+        .take(10)
+        .collect()
+}
+
+/// (name, value) pairs from a JSON-LD `additionalProperty` object or array
+/// of {name, value} objects.
+fn additional_property_pairs(v: &Value) -> Vec<(String, String)> {
+    let items: Vec<&Value> = match v {
+        Value::Array(a) => a.iter().collect(),
+        Value::Object(_) => vec![v],
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let m = match item.as_object() {
+            Some(m) => m,
+            None => continue,
+        };
+        let name = clean_text(m.get("name").and_then(|n| n.as_str()).unwrap_or("").trim()).to_string();
+        let value = clean_text(&param_display_value(m.get("value").unwrap_or(&Value::Null))).trim().to_string();
+        if !name.is_empty() && !value.is_empty() {
+            out.push((name, value));
+        }
+    }
+    out
+}
+
+/// Seller name from a schema.org person/organization node.
+fn jsonld_seller_name(v: &Value) -> Option<String> {
+    let m = v.as_object()?;
+    let n = m.get("name").filter(|n| is_truthy(n))?;
+    let s = val_to_string(n).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -> Result<Row, String> {
     let obj = item.as_object().ok_or_else(|| "Missing 'id'".to_string())?;
     let raw_id = obj.get("id").ok_or_else(|| "Missing 'id'".to_string())?;
@@ -270,15 +384,18 @@ pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -
     let mut price_val: Option<i64> = None;
     let mut currency = DEFAULT_CURRENCY.to_string();
     let mut condition = String::new();
+    let mut characteristics: Vec<(String, String)> = Vec::new();
+    let mut negotiable: Option<bool> = None;
     if let Some(params) = obj.get("params").and_then(|p| p.as_array()) {
         for p in params {
             let po = match p.as_object() {
                 Some(o) => o,
                 None => continue,
             };
+            let raw_val = po.get("value").unwrap_or(&Value::Null);
             // p.get("value") or {} — falsy or non-dict values collapse to an empty map
-            let val = match po.get("value") {
-                Some(v) if v.is_object() => v,
+            let val = match raw_val {
+                v if v.is_object() => v,
                 _ => &Value::Null,
             };
             let val_obj = match val {
@@ -299,6 +416,9 @@ pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -
                         currency = cur.to_string();
                     }
                 }
+                if let Some(neg) = val_obj.get("negotiable") {
+                    negotiable = neg.as_bool();
+                }
             } else if key == "state" {
                 let label = val_obj.get("label").filter(|v| is_truthy(v));
                 let key2 = val_obj.get("key").filter(|v| is_truthy(v));
@@ -307,9 +427,62 @@ pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -
                     None => String::new(),
                 };
                 condition = s.trim().to_string();
+            } else {
+                // every other param becomes a (name, value) characteristic
+                let name = match po.get("name").and_then(|n| n.as_str()) {
+                    Some(n) => n,
+                    None => po.get("key").and_then(|k| k.as_str()).unwrap_or(""),
+                };
+                let name = clean_text(name.trim()).to_string();
+                let value = clean_text(&param_display_value(raw_val)).trim().to_string();
+                if !name.is_empty() && !value.is_empty() {
+                    characteristics.push((name, value));
+                }
             }
         }
     }
+
+    // photos: string URLs and object `url` strings, non-empty with "://", cap 10
+    let photos: Vec<String> = obj.get("photos")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|ph| {
+                    let url = match ph {
+                        Value::String(s) => s.clone(),
+                        Value::Object(m) => m.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+                        _ => String::new(),
+                    };
+                    if !url.is_empty() && url.contains("://") {
+                        Some(url)
+                    } else {
+                        None
+                    }
+                })
+                .take(10)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let seller = obj.get("user")
+        .and_then(|u| u.as_object())
+        .and_then(|u| u.get("name"))
+        .filter(|v| is_truthy(v))
+        .map(val_to_string)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // OLX Delivery: rock.active bool, else active/enabled bool, else a bare bool
+    let delivery = match obj.get("delivery") {
+        Some(Value::Object(m)) => m.get("rock")
+            .and_then(|r| r.as_object())
+            .and_then(|r| r.get("active"))
+            .and_then(|v| v.as_bool())
+            .or_else(|| m.get("active").and_then(|v| v.as_bool()))
+            .or_else(|| m.get("enabled").and_then(|v| v.as_bool())),
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
 
     let loc = obj.get("location").and_then(|l| l.as_object());
     let city_node = loc.and_then(|l| l.get("city")).and_then(|c| c.as_object());
@@ -373,6 +546,11 @@ pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -
         desc,
         source: None,
         api_fallback_reason: None,
+        characteristics,
+        photos,
+        seller,
+        negotiable,
+        delivery,
     })
 }
 
@@ -441,6 +619,40 @@ fn apply_jsonld_detail(out: &mut Row, obj: &Value, url: &str, max_desc_chars: us
             }
         }
     }
+    // extras below fill only what the row does not have yet
+    if out.cond.is_empty() {
+        if let Some(ic) = obj.get("itemCondition").filter(|v| is_truthy(v)) {
+            let s = val_to_string(ic);
+            let s = s.strip_prefix("https://schema.org/")
+                .or_else(|| s.strip_prefix("http://schema.org/"))
+                .unwrap_or(&s);
+            let s = clean_text(s).trim().to_string();
+            if !s.is_empty() {
+                out.cond = s;
+            }
+        }
+    }
+    if out.d.is_empty() {
+        let raw = obj.get("datePublished")
+            .or_else(|| obj.get("dateModified"))
+            .filter(|v| is_truthy(v))
+            .map(val_to_string)
+            .unwrap_or_default();
+        out.d = raw.chars().take(10).collect();
+    }
+    if out.photos.is_empty() {
+        out.photos = image_urls(obj.get("image").unwrap_or(&Value::Null));
+    }
+    if out.characteristics.is_empty() {
+        out.characteristics = additional_property_pairs(obj.get("additionalProperty").unwrap_or(&Value::Null));
+    }
+    if out.seller.is_none() {
+        out.seller = offers
+            .and_then(|o| o.get("seller"))
+            .and_then(jsonld_seller_name)
+            .or_else(|| offers.and_then(|o| o.get("provider")).and_then(jsonld_seller_name))
+            .or_else(|| obj.get("provider").and_then(jsonld_seller_name));
+    }
     true
 }
 
@@ -462,6 +674,11 @@ pub fn parse_olx_html_detail(raw_html: &str, url: &str, max_desc_chars: usize) -
         desc: Some(String::new()),
         source: Some("html_jsonld_fallback".to_string()),
         api_fallback_reason: None,
+        characteristics: Vec::new(),
+        photos: Vec::new(),
+        seller: None,
+        negotiable: None,
+        delivery: None,
     };
     for obj in extract_json_ld_objects(raw_html) {
         if apply_jsonld_detail(&mut out, &obj, url, max_desc_chars) {
@@ -1278,6 +1495,11 @@ pub fn parse_olx_html_search(
                     desc: None,
                     source: Some("html_jsonld_fallback".to_string()),
                     api_fallback_reason: None,
+                    characteristics: Vec::new(),
+                    photos: Vec::new(),
+                    seller: None,
+                    negotiable: None,
+                    delivery: None,
                 };
                 if include_desc {
                     let raw_desc = val_to_string(item.get("description").unwrap_or(&Value::Null));
@@ -1324,6 +1546,11 @@ pub fn parse_olx_html_search(
                 desc: Some(String::new()),
                 source: Some("html_jsonld_fallback".to_string()),
                 api_fallback_reason: None,
+                characteristics: Vec::new(),
+                photos: Vec::new(),
+                seller: None,
+                negotiable: None,
+                delivery: None,
             };
             apply_jsonld_detail(&mut rec, &obj, base_url, max_desc_chars);
             let title = rec.t.clone();
@@ -1376,6 +1603,11 @@ pub fn parse_olx_html_search(
                 desc: if include_desc { rec.desc } else { None },
                 source: Some("html_jsonld_fallback".to_string()),
                 api_fallback_reason: None,
+                characteristics: rec.characteristics,
+                photos: rec.photos,
+                seller: rec.seller,
+                negotiable: rec.negotiable,
+                delivery: rec.delivery,
             };
             rows.push(row);
         }
@@ -1419,6 +1651,11 @@ pub fn parse_olx_html_search(
                 desc: if include_desc { Some(String::new()) } else { None },
                 source: Some("html_links_fallback".to_string()),
                 api_fallback_reason: None,
+                characteristics: Vec::new(),
+                photos: Vec::new(),
+                seller: None,
+                negotiable: None,
+                delivery: None,
             };
             rows.push(row);
         }
