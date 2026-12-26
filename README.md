@@ -86,7 +86,9 @@ Replace the command path with the absolute path to the binary on your machine.
 
 Release artifacts are packaged as zips, each named `olx-mcp-0.2.0-<target>.zip` and holding
 the binary, a README and `skill/olx-marketplace/SKILL.md`; the skill alone is also published
-as `olx-marketplace-skill.zip`. Download them from the repository's GitHub **Releases** page.
+as `olx-marketplace-skill.zip`. Download them from
+<https://github.com/25zgzg/olx-agent-tool/releases/latest> (`SHA256SUMS.txt` is attached to
+the release as well).
 
 ## Tools
 

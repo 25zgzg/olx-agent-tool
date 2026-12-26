@@ -3,14 +3,37 @@
 Оновлено: 2026-12-26
 
 ## Де зупинились
-Rust MCP-сервер `olx-mcp` **0.2.0** у `rust_mcp/` (гілка `feature/local-qwen-rust-mcp`, `45fae67`):
-усі 17 пунктів ТЗ закрито (5 тулів: `olx_search`, `olx_price_stats`, `olx_facets`, `olx_detail`,
-`olx_details_batch`; див. розділ «Rust MCP-сервер olx-mcp 0.2.0» нижче). `cargo test --offline` →
-**164 passed, 0 failed**; release зібрано; live-тести по stdio пройдено (пошук 1:1 з Python,
-detail по URL `active`, city/region-фільтри працюють). Гілку змерджено --no-ff у `dev`
-(`142b996`), `dev` і тег `v0.2.0` запушено в `origin`. Робоче дерево чисте.
+Rust MCP-сервер `olx-mcp` **0.2.0** у `rust_mcp/` (на гілці `dev`, `98f4a3c`; розробка —
+`feature/local-qwen-rust-mcp`, `45fae67`): усі 17 пунктів ТЗ закрито (5 тулів: `olx_search`,
+`olx_price_stats`, `olx_facets`, `olx_detail`, `olx_details_batch`; див. розділ «Rust MCP-сервер
+olx-mcp 0.2.0» нижче). `cargo test --offline` → **164 passed, 0 failed**; release зібрано;
+live-тести по stdio пройдено (пошук 1:1 з Python, detail по URL `active`, city/region-фільтри
+працюють). Гілку змерджено --no-ff у `dev` (`142b996`), далі `218d5cd` (root README + скил
+`olx-marketplace`) → merge `98f4a3c`; annotated-тег `v0.2.0` → `98f4a3c`. Repo `25zgzg/olx-agent-tool`
+на GitHub тепер **PUBLIC**, `dev` і тег запушено в `github`. Локально: не-коммічена правка
+`README.md` (лінк `releases/latest`) — закомітити наступним.
 Попереднє: `feature/search-olx-pagination` (`4866553`, пагінація `search-olx`, 749 passed) —
 історію збережено.
+
+## Реліз v0.2.0 — опубліковано 2026-12-26 (GitHub)
+- Repo `25zgzg/olx-agent-tool` зроблено PUBLIC (default-гілка `dev`); remote `github` =
+  `https://github.com/25zgzg/olx-agent-tool.git` (додаток до `origin`). Запушено `dev` (`98f4a3c`)
+  і annotated-тег `v0.2.0`.
+- GitHub Release v0.2.0 (звичайний, не prerelease):
+  https://github.com/25zgzg/olx-agent-tool/releases/tag/v0.2.0 — 6 assets:
+  `olx-mcp-0.2.0-x86_64-unknown-linux-gnu.zip`, `olx-mcp-0.2.0-x86_64-unknown-linux-musl.zip`,
+  `olx-mcp-0.2.0-aarch64-unknown-linux-gnu.zip`, `olx-mcp-0.2.0-x86_64-pc-windows-gnu.zip`,
+  `olx-marketplace-skill.zip`, `SHA256SUMS.txt`; копії у
+  `logs/olx_agent_tool(olx_Parser)/releases/v0.2.0/`.
+- Крос-білд на хості без sudo: rustup 1.101.0 (user-local) + Zig 0.16 (aarch64, musl) +
+  llvm-mingw 20261215 (windows). Таргети: linux-gnu (dynamic), linux-musl (static),
+  aarch64-linux-gnu (glibc ≥ 2.30), windows-gnu (.exe; статичний CRT). Трюк llvm-mingw:
+  `llvm-dlltool` зібрав справжню KERNEL32 import-бібліотеку з реальним імпортом `WaitOnAddress`.
+  Windows-.exe **статично перевірено, НЕ runtime-тестувався** (Wine немає) — потрібна справжня Windows.
+- Скил `skill/olx-marketplace/SKILL.md` (115 рядків); root README переписано (194 рядка).
+  Код від 0.2.0 не змінювався — лише docs/skill.
+- Анонімна перевірка пройдена: repo public; release non-draft/non-prerelease; sha256 assets
+  збігаються з `SHA256SUMS.txt`; raw README/SKILL → 200.
 
 ## Rust MCP-сервер `olx-mcp` 0.2.0 (`45fae67`, 2026-12-26; змерджено в `dev` = `142b996`)
 - 5 тулів: `olx_search` (query/queries≤10, exclude_words, limit 1..50, pages 1..10, offset,
@@ -212,8 +235,14 @@ detail по URL `active`, city/region-фільтри працюють). Гілк
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
-- `feature/local-qwen-rust-mcp` змерджено в `dev` (`142b996`) і запушено, тег `v0.2.0` запушено
-  (2026-12-26). Локальні гілки `feature/local-qwen-rust-mcp` і `feature/search-olx-pagination` лишились.
+- Реліз v0.2.0 опубліковано на GitHub (PUBLIC, `dev` = `98f4a3c`, тег `v0.2.0`, Release з 6
+  assets — див. розділ «Реліз v0.2.0»). Локальні гілки `feature/local-qwen-rust-mcp` і
+  `feature/search-olx-pagination` лишились.
+- **Наступне:** runtime-перевірка Windows-.exe на справжній машині (зараз лише статична);
+  опційно 7z-упаковка; опційно GitHub Actions workflow для відтворювальних крос-білків (вкл. macOS);
+  OLX Partner API (своє оголошення через OAuth, developer.olx.ua/api/doc) — лише roadmap;
+  `tests/test_parity_py_vs_rust.py` поза репо.
+- Не-коммічена правка README.md (лінк https://github.com/25zgzg/olx-agent-tool/releases/latest).
 - `sort`/`limit` на API-шляху ігноруються OLX API — задокументовано як обмеження, локального
   пересортування/обрізання немає.
 - `rust_poc/ref_web_agent_tool.py` (2546 рядків) відстає від `web_agent_tool.py` (2729) після пагінації.
@@ -223,7 +252,7 @@ detail по URL `active`, city/region-фільтри працюють). Гілк
 - Legacy-блеклист: `(?<![\d.,])` не ловить десяткові ємності (`"3.5 GB"`, `"1,5 ГБ"`) —
   свідомо прийнято (`bugs.md`).
 - Фазер покриття живе в `test_web_agent_tool_fuzz.py` (11 тестів, stdlib, `random.Random(42)`,
-  `hypothesis` не потрібен); `tests/test_parity_py_vs_rust.py` — untracked, для Rust-порту.
+  `hypothesis` не потрібен); `tests/test_parity_py_vs_rust.py` — untracked, поза репо, для Rust-порту.
 - `stash@{0}`, `stash@{1}`, `stash@{2}` — зміни іншої сесії; не дропати.
 - `rust_poc/` — untracked (у git не додавати без рішення); `riski.md` — gitignored.
 - Локальні feature-гілки не видалені й не пушились (лише `dev`).
@@ -240,13 +269,15 @@ detail по URL `active`, city/region-фільтри працюють). Гілк
 - Rust PoC: `powershell -ExecutionPolicy Bypass -File rust_poc\run_poc.ps1`.
 
 ## Знімок репо
-- `dev` = `origin/dev`: база `3c86aea` + merge `feature/local-qwen-rust-mcp` (`45fae67`) --no-ff
-  (`142b996`) + STATUS-коміт; тег `v0.2.0` (annotated) на `dev`.
+- `dev` = `98f4a3c` (запушено в `github`): база `3c86aea` + merge `feature/local-qwen-rust-mcp`
+  (`45fae67`) --no-ff (`142b996`) + `218d5cd` (root README + скил `olx-marketplace`, merge) +
+  STATUS-коміти; тег `v0.2.0` (annotated) → `98f4a3c`. Локально: не-коммічена правка README.md.
 - `feature/local-qwen-rust-mcp` = `45fae67` (25 комітів поверх `dev`-бази `3c86aea`): Rust MCP-сервер
   `olx-mcp` 0.2.0, 164 passed; змерджено в `dev`, запушено.
 - `feature/search-olx-pagination` (`4866553`) — історію містить `dev`.
 - Remote: `origin` → `/home/nazar/workspace/olx_agent_tool(olx_Parser)` (локальний репозиторій,
-  робоче дерево на гілці `feature/olx-mcp-rust`).
+  робоче дерево на гілці `feature/olx-mcp-rust`); `github` →
+  `https://github.com/25zgzg/olx-agent-tool.git` (PUBLIC, default-гілка `dev`).
 - Локальні гілки (не видалені): `feature/olx-parser-core-fixes`, `feature/web-agent-tool`,
   `feature/olx-jsonld-stats-desc`, `feature/olx-live-fixes`, `chore/repo-presentation`,
   `feature/pasted-olx-compatibility`, `feature/olx-plan-day1`, `feature/olx-plan-day2`,
