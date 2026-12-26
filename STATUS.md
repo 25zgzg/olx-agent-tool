@@ -1,16 +1,39 @@
 # olx_agent_tool — статус
 
-Оновлено: 2026-12-25
+Оновлено: 2026-12-26
 
 ## Де зупинились
-Гілка `feature/local-qwen-rust-mcp` (від `36dbb1d`; історія містить `feature/search-olx-pagination`
-до `4866553` включно): код-коміт `c4ee828` — Rust MCP-сервер `olx-mcp` у `rust_mcp/` (stdio
-JSON-RPC 2.0, інструменти `olx_search`/`olx_detail`; порт логіки пошуку/деталей з
-`web_agent_tool.py`). Не запушено, у `dev` не змерджено. `cargo test` → **47 passed, 0 failed**;
-жива перевірка проти Python-CLI збігається (id/ціни/порядок; detail — description байт-у-байт).
-Max RSS: idle 2.8 МБ, search 4.8 МБ, detail 7.7 МБ (ціль ≤ ~15 МБ). Робоче дерево чисте.
-Попередня гілка: `feature/search-olx-pagination` (коміт `4866553`, пагінація `search-olx`, 749
-passed) — історію збережено; `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` → 749 passed.
+Rust MCP-сервер `olx-mcp` **0.2.0** у `rust_mcp/` (гілка `feature/local-qwen-rust-mcp`, `45fae67`):
+усі 17 пунктів ТЗ закрито (5 тулів: `olx_search`, `olx_price_stats`, `olx_facets`, `olx_detail`,
+`olx_details_batch`; див. розділ «Rust MCP-сервер olx-mcp 0.2.0» нижче). `cargo test --offline` →
+**164 passed, 0 failed**; release зібрано; live-тести по stdio пройдено (пошук 1:1 з Python,
+detail по URL `active`, city/region-фільтри працюють). Гілку змерджено --no-ff у `dev`
+(`142b996`), `dev` і тег `v0.2.0` запушено в `origin`. Робоче дерево чисте.
+Попереднє: `feature/search-olx-pagination` (`4866553`, пагінація `search-olx`, 749 passed) —
+історію збережено.
+
+## Rust MCP-сервер `olx-mcp` 0.2.0 (`45fae67`, 2026-12-26; змерджено в `dev` = `142b996`)
+- 5 тулів: `olx_search` (query/queries≤10, exclude_words, limit 1..50, pages 1..10, offset,
+  min/max_price з перевіркою min≤max, category_id, city_id, region_id, currency, sort,
+  skip_promoted, fields, state_file+only_new+price_drops), `olx_price_stats` (статистика цін,
+  квантилі/банківське округлення як у Python, `top` 0..20), `olx_facets` (category_id-поради),
+  `olx_detail` (status active/removed/not_found, characteristics, photos≤10, seller, negotiable,
+  delivery, desc_chars 0..4000, fields), `olx_details_batch` (1..10 цілей, помилки по елементу).
+- Структуровані помилки `isError:true` + `{code, message, status?, retryable, hint}`
+  (`INVALID_INPUT`, `INVALID_URL`, `API_403_NO_URL`, `BOT_BLOCKED`, `HTTP_429`, `HTTP_404`,
+  `NO_LISTING_DATA`, `STATE_ERROR`).
+- Честні метадані пошуку: `source`, `total_available` (null якщо невідомо), `fetched`,
+  `pages_fetched`, `filtered`, `has_more`, `unapplied_filters`, `duplicates`/`dup_of`
+  (позначає, не видаляє), `warnings` (PARTS/BARTER/PREPAYMENT/PRICE_MUCH_BELOW_MEDIAN/
+  PROMPT_INJECTION — підказки, не фільтр), `untrusted_content:true` + `notice`.
+- `state_file`: JSON `{version:1, offers:{id:{p,u,t,seen,cur}}}`; порожній рефетч зберігає старі
+  p/u/t; price_drop лише в межах валюти; стан пишеться лише коли всі запити успішні.
+- Виправлено (live): `classify_missing_listing` шукає маркери лише у видимому тексті (i18n-рядки
+  у `<script>` більше не роблять активні оголошення `removed`); `<3`/`<-3` не трактуються як теги.
+- Відомі обмеження OLX API (однаково з Python): detail-by-id з хоста → HTTP 403 → URL+HTML-фолбек;
+  API може ігнорувати `limit`/`sort_by` (сервер не пересортовує/не обрізає); `currency=USD`
+  повертає UAH-ціни; `total_available` кап 1000.
+- Тести: 164 офлайн unit-тести; README `rust_mcp/README.md` оновлено під 0.2.0.
 
 ## Rust MCP-сервер `olx-mcp` (`c4ee828`, 2026-12-25; гілка `feature/local-qwen-rust-mcp`)
 - Новий крейт `rust_mcp/` (бінарник `olx-mcp`): stdio JSON-RPC 2.0, MCP protocol `2024-11-05`;
@@ -189,10 +212,10 @@ passed) — історію збережено; `.venv\Scripts\python.exe -m pyte
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
-- Гілку `feature/local-qwen-rust-mcp` (`c4ee828`, від `36dbb1d`; містить `4866553`) не запушено й
-  не змерджено — рішення за користувачем.
-- Гілку `feature/search-olx-pagination` (`4866553`, від `dev` = `3c86aea`) не запушено й не змерджено —
-  рішення за користувачем (її історію тепер містить `feature/local-qwen-rust-mcp`).
+- `feature/local-qwen-rust-mcp` змерджено в `dev` (`142b996`) і запушено, тег `v0.2.0` запушено
+  (2026-12-26). Локальні гілки `feature/local-qwen-rust-mcp` і `feature/search-olx-pagination` лишились.
+- `sort`/`limit` на API-шляху ігноруються OLX API — задокументовано як обмеження, локального
+  пересортування/обрізання немає.
 - `rust_poc/ref_web_agent_tool.py` (2546 рядків) відстає від `web_agent_tool.py` (2729) після пагінації.
 - Гілку `feature/olx-tests-hardening` змерджено ff у `dev` і запушено в `origin/dev` (`0dd2416`); локальна feature-гілка не видалена.
 - Rust PoC повертає `INVALID_INPUT` замість `INVALID_SCHEME` (Python уже `INVALID_SCHEME`/exit 2).
@@ -210,23 +233,20 @@ passed) — історію збережено; `.venv\Scripts\python.exe -m pyte
 - `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` → 749 passed, 0 xfailed (через `pytest.ini`).
 - `.venv\Scripts\python.exe web_agent_tool.py --help` (`fetch`, `search-olx`, `facets-olx`,
   `detail-olx`, `cache-purge`); `olx_agent_tool.py --help` (`search`, `detail`, `gpu-watch`).
-- Rust MCP-сервер (`rust_mcp/`): `cargo build --release` → `target/release/olx-mcp`;
-  `cargo test` → 47 passed. Запуск: stdio JSON-RPC (деталі в `rust_mcp/README.md`).
+- Rust MCP-сервер (`rust_mcp/`): `cargo build --release --offline` → `target/release/olx-mcp`;
+  `cargo test --offline` → 164 passed. Запуск: stdio JSON-RPC (деталі в `rust_mcp/README.md`).
 - `powershell -ExecutionPolicy Bypass -File run_tests.ps1 -Quick` → 22 passed (smoke; фільтр
   `help or test_cli_fetch_single_url_json or test_search_olx_single_query_tsv or blacklist_rejects`).
 - Rust PoC: `powershell -ExecutionPolicy Bypass -File rust_poc\run_poc.ps1`.
 
 ## Знімок репо
-- `dev` = `origin/dev` = `3c86aea`: `feature/olx-tests-hardening` змерджено ff (`96a6862` → `0dd2416`)
-  і запушено; поверх — STATUS-коміти `50633be`, `d2f56a5`, `3c86aea`.
-- Робоча гілка `feature/local-qwen-rust-mcp` (від `36dbb1d`, що містить `feature/search-olx-pagination`
-  до `4866553` включно): коміт `c4ee828` (Rust MCP-сервер `rust_mcp/`) + docs-коміт поверх нього
-  (`README.md`, `STATUS.md`, `rust_mcp/README.md`);
-  не запушено, у `dev` не змерджено. Untracked: `rust_poc/`, `tests/test_parity_py_vs_rust.py`
-  (не додавати без рішення).
-- Робоча гілка `feature/search-olx-pagination` (від `dev` = `3c86aea`): коміт `4866553` (код + тести),
-  не запушено, у `dev` не змерджено.
-- Remote: `origin` → https://github.com/25zgzg/olx-agent-tool (приватний).
+- `dev` = `origin/dev`: база `3c86aea` + merge `feature/local-qwen-rust-mcp` (`45fae67`) --no-ff
+  (`142b996`) + STATUS-коміт; тег `v0.2.0` (annotated) на `dev`.
+- `feature/local-qwen-rust-mcp` = `45fae67` (25 комітів поверх `dev`-бази `3c86aea`): Rust MCP-сервер
+  `olx-mcp` 0.2.0, 164 passed; змерджено в `dev`, запушено.
+- `feature/search-olx-pagination` (`4866553`) — історію містить `dev`.
+- Remote: `origin` → `/home/nazar/workspace/olx_agent_tool(olx_Parser)` (локальний репозиторій,
+  робоче дерево на гілці `feature/olx-mcp-rust`).
 - Локальні гілки (не видалені): `feature/olx-parser-core-fixes`, `feature/web-agent-tool`,
   `feature/olx-jsonld-stats-desc`, `feature/olx-live-fixes`, `chore/repo-presentation`,
   `feature/pasted-olx-compatibility`, `feature/olx-plan-day1`, `feature/olx-plan-day2`,
