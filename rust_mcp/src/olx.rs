@@ -2508,15 +2508,20 @@ fn visible_page_text(raw_html: &str) -> String {
             }
             continue;
         }
-        // Tag name: ASCII letters/digits plus '-', '_', ':' and '.'.
-        let mut j = 0usize;
-        while j < rest.len() {
-            let c = rest.as_bytes()[j];
-            if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b':' || c == b'.' {
-                j += 1;
-            } else {
-                break;
+        if rest.starts_with('/') || rest.starts_with('!') {
+            // Closing tag, self-closing tag or declaration (`</div>`, `<br/>`,
+            // `<!DOCTYPE ...>`): skip to '>'; unclosed one eats the rest.
+            match lower[i + 1..].find('>') {
+                Some(rel) => i = i + 1 + rel + 1,
+                None => return out,
             }
+            continue;
+        }
+        // Tag name: ASCII letters only. Anything else right after '<' (e.g.
+        // "5 < 10", "<-3") is text, not a tag whose text follows gets swallowed.
+        let mut j = 0usize;
+        while j < rest.len() && rest.as_bytes()[j].is_ascii_alphabetic() {
+            j += 1;
         }
         if j == 0 {
             // A bare '<' that is not a tag (e.g. "5 < 10"): keep it as text.
@@ -2535,14 +2540,6 @@ fn visible_page_text(raw_html: &str) -> String {
             };
             match find_close_tag(&lower, attrs_end, tag) {
                 Some(end) => i = end,
-                None => return out,
-            }
-            continue;
-        }
-        if rest.starts_with('/') {
-            // Closing tag: skip to '>'; unclosed one eats the rest.
-            match lower[after_name..].find('>') {
-                Some(rel) => i = after_name + rel + 1,
                 None => return out,
             }
             continue;

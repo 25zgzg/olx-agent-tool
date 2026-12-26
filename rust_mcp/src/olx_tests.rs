@@ -874,6 +874,34 @@ fn classify_missing_listing_cyrillic_does_not_panic() {
 }
 
 #[test]
+fn classify_missing_listing_bare_lt_and_tag_debris() {
+    // '<' not followed by an ASCII-letter tag name must stay visible text, so
+    // markers around it are not swallowed.
+    assert_eq!(
+        classify_missing_listing("ціна <3000 — оголошення видалено</div>"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("ціна <-3 грн, оголошення видалено"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<div>це оголошення <b>видалено</b></div>"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<!DOCTYPE html><p>оголошення видалено</p>"),
+        Some("removed")
+    );
+    // Plain text with stray '<' / '>': nothing classifies.
+    assert_eq!(classify_missing_listing("ціна <3 грн"), None);
+    assert_eq!(
+        classify_missing_listing("a < b і c > d, сторінка не знайдена"),
+        Some("not_found")
+    );
+}
+
+#[test]
 fn classify_api_item_status_variants() {
     assert_eq!(classify_api_item_status(&json!({"id": 1})), "active", "no status -> active");
     assert_eq!(classify_api_item_status(&json!({"status": "active"})), "active");

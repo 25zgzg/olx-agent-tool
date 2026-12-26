@@ -172,7 +172,7 @@ Returns `{query, scanned, facets: [{cat_id, count, sample}]}` — `sample` is th
 ## Tests
 
 ```bash
-cargo test --offline   # 163 passed, 0 failed
+cargo test --offline   # 164 passed, 0 failed
 ```
 
 All tests use inline fixtures and call the pure parsing/validation functions only — no network access (host validation is tested without DNS resolution). Fixture names and coverage live in `src/olx_tests.rs` plus inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`, `src/fetch.rs`.
