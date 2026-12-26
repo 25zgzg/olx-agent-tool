@@ -11,8 +11,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::olx::{
-    resolve_fields, row_to_mcp_fields, SearchRequest, detail_olx, olx_facets, search_olx,
-    ALLOWED_FIELDS, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
+    resolve_fields, row_to_mcp_fields, SearchOutcome, SearchRequest, detail_olx, olx_facets,
+    search_olx, ALLOWED_FIELDS, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
 };
 use crate::urls::is_olx_url;
 
@@ -104,13 +104,23 @@ fn tool_ok_result(payload: &Value) -> Value {
 pub fn tools_list() -> Value {
     let olx_search = json!({
         "name": "olx_search",
-        "description": "Search OLX.ua listings by keyword. Returns compact offer rows with default fields id, title, price, city, url (use 'fields' to request others). Uses the OLX JSON API with an HTML fallback when the API blocks the request.",
+        "description": "Search OLX.ua listings by keyword. Use 'query' for one keyword or 'queries' for up to 10 in one call (returns a 'results' array); 'exclude_words' drops offers whose title contains any listed word (removed counts appear in 'filtered'). Returns compact offer rows with default fields id, title, price, city, url (use 'fields' to request others). Uses the OLX JSON API with an HTML fallback when the API blocks the request.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
                     "description": "Search keywords, e.g. \"i7-3632qm\"."
+                },
+                "queries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Multiple search queries in one call (1..10). Use instead of 'query'; returns a 'results' array, one entry per query."
+                },
+                "exclude_words": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Drop offers whose title contains any of these words (case-insensitive). Removed counts appear in 'filtered'."
                 },
                 "limit": {
                     "type": "integer",
@@ -177,7 +187,10 @@ pub fn tools_list() -> Value {
                     "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, condition, category_id, promoted, business, search_url, source. Also accepts a comma-separated string. Default: id, title, price, city, url."
                 }
             },
-            "required": ["query"]
+            "anyOf": [
+                { "required": ["query"] },
+                { "required": ["queries"] }
+            ]
         }
     });
     let olx_detail = json!({
@@ -327,18 +340,120 @@ fn push_field(out: &mut Vec<String>, trimmed: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse an optional list-of-words argument (e.g. 'exclude_words'):
+/// absent/null -> empty Vec. An array must contain only strings; a
+/// comma-separated string is split on ','. Words are trimmed, lowercased and
+/// deduplicated keeping first-seen order. Empty/whitespace entries are skipped.
+fn parse_word_list(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    let type_err = format!("'{}' must be an array of strings or a comma-separated string", key);
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => {
+            let mut out: Vec<String> = Vec::new();
+            for v in a {
+                let s = v.as_str().ok_or(type_err.clone())?;
+                push_word(&mut out, s);
+            }
+            Ok(out)
+        }
+        Some(Value::String(s)) => {
+            let mut out: Vec<String> = Vec::new();
+            for part in s.split(',') {
+                push_word(&mut out, part);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(type_err),
+    }
+}
+
+/// Trim + lowercase one word and add it to `out` unless empty or already present.
+fn push_word(out: &mut Vec<String>, raw: &str) {
+    let word = raw.trim().to_lowercase();
+    if !word.is_empty() && !out.contains(&word) {
+        out.push(word);
+    }
+}
+
+/// Parse the 'query'/'queries' arguments. Returns (queries, used_multi_flag):
+/// - both 'query' and 'queries' present (non-null) -> error;
+/// - 'queries': a non-empty array of non-empty strings (each trimmed), at most
+///   10 entries, deduplicated keeping order; used_multi_flag = true;
+/// - otherwise 'query': absent/non-string -> error; empty/whitespace -> error;
+///   single trimmed query, used_multi_flag = false.
+fn parse_queries(args: &Map<String, Value>) -> Result<(Vec<String>, bool), String> {
+    let query_present = args.get("query").is_some() && !args["query"].is_null();
+    let queries_present = args.get("queries").is_some() && !args["queries"].is_null();
+    if query_present && queries_present {
+        return Err("Provide either 'query' or 'queries', not both".to_string());
+    }
+    if queries_present {
+        let type_err = "'queries' must be an array of non-empty strings".to_string();
+        let arr = args["queries"].as_array().ok_or(type_err.clone())?;
+        if arr.is_empty() {
+            return Err(type_err);
+        }
+        if arr.len() > 10 {
+            return Err("'queries' supports at most 10 queries".to_string());
+        }
+        let mut out: Vec<String> = Vec::new();
+        for v in arr {
+            let s = v.as_str().ok_or(type_err.clone())?;
+            let q = s.trim();
+            if q.is_empty() {
+                return Err(type_err);
+            }
+            if !out.contains(&q.to_string()) {
+                out.push(q.to_string());
+            }
+        }
+        return Ok((out, true));
+    }
+    // Single 'query' path.
+    match args.get("query") {
+        None | Some(Value::Null) => Err("Missing required argument 'query' or 'queries'".to_string()),
+        Some(Value::String(s)) => {
+            let q = s.trim();
+            if q.is_empty() {
+                return Err("'query' must not be empty".to_string());
+            }
+            Ok((vec![q.to_string()], false))
+        }
+        Some(_) => Err("'query' must be a string".to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tool implementations
 // ---------------------------------------------------------------------------
 
+/// Build the success payload for one search outcome. With `query` set, the
+/// payload also carries the queried keyword (multi-query 'results' entries).
+fn search_result_payload(query: &str, outcome: &SearchOutcome, fields: &[String]) -> Value {
+    let mut m = Map::new();
+    m.insert("total_available".into(), outcome.total_available.map(|v| json!(v)).unwrap_or(Value::Null));
+    m.insert("fetched".into(), json!(outcome.fetched));
+    m.insert("pages_fetched".into(), json!(outcome.pages_fetched));
+    let items: Vec<Value> = outcome
+        .rows
+        .iter()
+        .map(|r| row_to_mcp_fields(r, fields, 0))
+        .collect();
+    m.insert("returned".into(), json!(items.len()));
+    m.insert("items".into(), Value::Array(items));
+    m.insert("source".into(), json!(outcome.source));
+    m.insert("filtered".into(), json!(outcome.filtered));
+    m.insert("has_more".into(), json!(outcome.has_more));
+    let unapplied: Vec<Value> = outcome.unapplied_filters.iter().map(|s| json!(s)).collect();
+    m.insert("unapplied_filters".into(), Value::Array(unapplied));
+    m.insert("query".into(), json!(query));
+    Value::Object(m)
+}
+
 fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
-    let query = opt_str_arg(args, "query")
-        .map_err(|e| invalid(&e))?
-        .ok_or_else(|| invalid("Missing required argument 'query'"))?;
-    if query.trim().is_empty() {
-        return Err(invalid("'query' must not be empty"));
-    }
+    let (queries, used_multi) = parse_queries(args).map_err(|e| invalid(&e))?;
+    let exclude_words = parse_word_list(args, "exclude_words").map_err(|e| invalid(&e))?;
     let fields = parse_fields_arg(args).map_err(|e| invalid(&e))?;
     if let Some(f) = &fields {
         if f.iter().any(|x| x == "description") {
@@ -379,43 +494,58 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     let skip_promoted = opt_bool_arg(args, "skip_promoted", false).map_err(|e| invalid(&e))?;
     let resolved_fields = resolve_fields(fields.as_deref(), false);
 
-    let req = SearchRequest {
-        query,
-        limit,
-        pages,
-        offset,
-        currency,
-        min_price,
-        max_price,
-        category_id,
-        city_id,
-        region_id,
-        sort,
-        skip_promoted,
-        timeout: DEFAULT_TIMEOUT_SECS,
-    };
-    match search_olx(&req) {
-        Ok(outcome) => {
-            let mut m = Map::new();
-            m.insert("total_available".into(), outcome.total_available.map(|v| json!(v)).unwrap_or(Value::Null));
-            m.insert("fetched".into(), json!(outcome.fetched));
-            m.insert("pages_fetched".into(), json!(outcome.pages_fetched));
-            let items: Vec<Value> = outcome
-                .rows
-                .iter()
-                .map(|r| row_to_mcp_fields(r, &resolved_fields, 0))
-                .collect();
-            m.insert("returned".into(), json!(items.len()));
-            m.insert("items".into(), Value::Array(items));
-            m.insert("source".into(), json!(outcome.source));
-            m.insert("filtered".into(), json!(outcome.filtered));
-            m.insert("has_more".into(), json!(outcome.has_more));
-            let unapplied: Vec<Value> = outcome.unapplied_filters.iter().map(|s| json!(s)).collect();
-            m.insert("unapplied_filters".into(), Value::Array(unapplied));
-            Ok(Value::Object(m))
+    let mut results: Vec<Value> = Vec::new();
+    let mut total_returned = 0usize;
+    let mut total_filtered = 0usize;
+    for q in &queries {
+        let req = SearchRequest {
+            query: q.clone(),
+            exclude_words: exclude_words.clone(),
+            limit,
+            pages,
+            offset,
+            currency: currency.clone(),
+            min_price,
+            max_price,
+            category_id,
+            city_id,
+            region_id,
+            sort: sort.clone(),
+            skip_promoted,
+            timeout: DEFAULT_TIMEOUT_SECS,
+        };
+        match search_olx(&req) {
+            Ok(outcome) => {
+                let payload = search_result_payload(q, &outcome, &resolved_fields);
+                total_returned += payload["returned"].as_u64().unwrap_or(0) as usize;
+                total_filtered += payload["filtered"].as_u64().unwrap_or(0) as usize;
+                results.push(payload);
+            }
+            Err(e) => {
+                if used_multi {
+                    return Err(olx_error_json(
+                        &e.code,
+                        &format!("query \"{}\": {}", q, e.message),
+                        e.status,
+                    ));
+                }
+                return Err(olx_error_json(&e.code, &e.message, e.status));
+            }
         }
-        Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
     }
+    if used_multi {
+        let mut m = Map::new();
+        m.insert("results".into(), Value::Array(results));
+        m.insert("returned".into(), json!(total_returned));
+        m.insert("filtered".into(), json!(total_filtered));
+        return Ok(Value::Object(m));
+    }
+    // Single query: keep today's response shape (no per-query "query" key).
+    let mut payload = results.into_iter().next().expect("single query produced a result");
+    if let Value::Object(map) = &mut payload {
+        map.remove("query");
+    }
+    Ok(payload)
 }
 
 fn run_olx_detail(args: &Map<String, Value>) -> Result<Value, String> {
@@ -670,8 +800,14 @@ mod tests {
         assert_eq!(tools[0]["name"], json!("olx_search"));
         assert_eq!(tools[1]["name"], json!("olx_detail"));
         assert_eq!(tools[2]["name"], json!("olx_facets"));
-        // schemas declare their required fields
-        assert_eq!(tools[0]["inputSchema"]["required"], json!(["query"]));
+        // olx_search takes either 'query' or 'queries'; facets still require 'query'
+        assert!(tools[0]["inputSchema"].get("required").is_none());
+        assert_eq!(
+            tools[0]["inputSchema"]["anyOf"],
+            json!([{"required": ["query"]}, {"required": ["queries"]}])
+        );
+        assert!(tools[0]["inputSchema"]["properties"].get("queries").is_some());
+        assert!(tools[0]["inputSchema"]["properties"].get("exclude_words").is_some());
         assert_eq!(tools[2]["inputSchema"]["required"], json!(["query"]));
     }
 
@@ -721,12 +857,34 @@ mod tests {
         let v = parse(&resp);
         assert_eq!(v["result"]["isError"], json!(true));
         let text = v["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("query"));
+        assert!(
+            text.contains("Missing required argument 'query' or 'queries'"),
+            "message mentions query or queries: {}",
+            text
+        );
         // structured error with retry guidance
         let err: Value = serde_json::from_str(text).expect("tool error is JSON");
         assert_eq!(err["code"], json!("INVALID_INPUT"));
         assert_eq!(err["retryable"], json!(false));
         assert!(!err["hint"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_validates_query_and_exclude_words_args() {
+        // no network needed: validation fails before any fetch
+        // both 'query' and 'queries' present
+        assert_invalid_tool_call(50, "olx_search", r#"{"query":"x","queries":["a"]}"#);
+        // neither present
+        assert_invalid_tool_call(51, "olx_search", r#"{}"#);
+        // empty 'queries' array
+        assert_invalid_tool_call(52, "olx_search", r#"{"queries":[]}"#);
+        // empty entry inside 'queries'
+        assert_invalid_tool_call(53, "olx_search", r#"{"queries":["a",""]}"#);
+        // more than 10 queries
+        let eleven = r#"["q1","q2","q3","q4","q5","q6","q7","q8","q9","q10","q11"]"#;
+        assert_invalid_tool_call(54, "olx_search", &format!("{{\"queries\":{}}}", eleven));
+        // non-string entry in 'exclude_words'
+        assert_invalid_tool_call(55, "olx_search", r#"{"query":"x","exclude_words":[123]}"#);
     }
 
     #[test]

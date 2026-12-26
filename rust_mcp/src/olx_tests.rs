@@ -4,10 +4,10 @@
 use serde_json::{json, Value};
 
 use crate::olx::{
-    api_search_pairs, compute_has_more, drop_promoted, ensure_listing_data, facet_rows, olx_api_total,
-    parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
+    api_search_pairs, compute_has_more, drop_excluded, drop_promoted, ensure_listing_data, facet_rows,
+    olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
     parse_olx_prerendered_state, pick_offer_item, resolve_fields, row_to_mcp_fields, synthetic_id,
-    truncate_desc, Row, DEFAULT_CURRENCY, DEFAULT_SORT,
+    title_matches_any, truncate_desc, Row, DEFAULT_CURRENCY, DEFAULT_SORT,
 };
 
 // ---------------------------------------------------------------------------
@@ -704,6 +704,55 @@ fn drop_promoted_removes_promoted_rows() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, json!(2));
     assert!(!rows[0].promo);
+}
+
+// ---------------------------------------------------------------------------
+// title_matches_any / drop_excluded — local exclude_words filter
+// ---------------------------------------------------------------------------
+
+#[test]
+fn title_matches_any_substring_case_insensitive() {
+    let words = vec!["laptop".to_string(), " dell ".to_string()];
+    assert!(title_matches_any("LAPTOP Dell XPS 13", &words), "case-insensitive substring hit");
+    assert!(title_matches_any("cheap dell laptop", &words));
+    assert!(!title_matches_any("Desktop PC", &words), "no word matches");
+    // word must be a substring of the title, not the other way around
+    assert!(!title_matches_any("Lap", &words));
+}
+
+#[test]
+fn title_matches_any_ignores_empty_and_whitespace_words() {
+    // all-empty/whitespace words never match
+    let words = vec!["".to_string(), "   ".to_string()];
+    assert!(!title_matches_any("Laptop Dell", &words));
+    // non-empty words still work alongside empty ones
+    let words = vec!["".to_string(), "dell".to_string()];
+    assert!(title_matches_any("Laptop Dell", &words));
+}
+
+#[test]
+fn drop_excluded_removes_matching_rows_and_counts() {
+    let mut rows = vec![test_row(1, false), test_row(2, false), test_row(3, false)];
+    rows[0].t = "Laptop Dell XPS".to_string();
+    rows[1].t = "Desktop PC".to_string();
+    rows[2].t = "laptop dell cheap".to_string();
+    let words = vec!["laptop".to_string()];
+    let removed = drop_excluded(&mut rows, &words);
+    assert_eq!(removed, 2);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].t, "Desktop PC", "unmatched row kept");
+}
+
+#[test]
+fn drop_excluded_empty_words_removes_nothing() {
+    let mut rows = vec![test_row(1, false), test_row(2, false)];
+    let removed = drop_excluded(&mut rows, &[]);
+    assert_eq!(removed, 0);
+    assert_eq!(rows.len(), 2);
+    // only empty/whitespace words -> still nothing removed
+    let removed = drop_excluded(&mut rows, &vec!["".to_string(), "  ".to_string()]);
+    assert_eq!(removed, 0);
+    assert_eq!(rows.len(), 2);
 }
 
 // ---------------------------------------------------------------------------

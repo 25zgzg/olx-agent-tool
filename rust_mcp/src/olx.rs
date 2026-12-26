@@ -1432,6 +1432,7 @@ pub fn parse_olx_html_search(
 
 pub struct SearchRequest {
     pub query: String,
+    pub exclude_words: Vec<String>,
     pub limit: i64,
     pub pages: i64,
     pub offset: i64,
@@ -1472,6 +1473,24 @@ pub fn compute_has_more(total_available: Option<i64>, start_offset: i64, collect
 pub fn drop_promoted(rows: &mut Vec<Row>) -> usize {
     let before = rows.len();
     rows.retain(|r| !r.promo);
+    before - rows.len()
+}
+
+/// True if any of `words` (trimmed, lowercased, non-empty) is a case-insensitive
+/// substring of the title. Empty/whitespace-only words are ignored.
+pub fn title_matches_any(title: &str, words: &[String]) -> bool {
+    let lower = title.to_lowercase();
+    words.iter().any(|w| {
+        let w = w.trim().to_lowercase();
+        !w.is_empty() && lower.contains(&w)
+    })
+}
+
+/// Drop rows whose title matches any of `words`; return the number removed
+/// (0 when `words` is empty or contains no non-empty words).
+pub fn drop_excluded(rows: &mut Vec<Row>, words: &[String]) -> usize {
+    let before = rows.len();
+    rows.retain(|r| !title_matches_any(&r.t, words));
     before - rows.len()
 }
 
@@ -1559,7 +1578,10 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
     }
 
     // The JSON API ignores skip_promoted, so drop promoted rows locally.
-    let filtered = if req.skip_promoted { drop_promoted(&mut rows) } else { 0 };
+    let promoted_filtered = if req.skip_promoted { drop_promoted(&mut rows) } else { 0 };
+    // Local title filter (exclude_words): removed rows count towards 'filtered'.
+    let excluded = drop_excluded(&mut rows, &req.exclude_words);
+    let filtered = promoted_filtered + excluded;
     let has_more = compute_has_more(total_available, start_offset, rows.len() + filtered, last_page_full);
     Ok(SearchOutcome {
         total_available,
@@ -1669,7 +1691,7 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
         }
     }
     rows.truncate(row_cap as usize);
-    let filtered = if let Some(cat) = req.category_id {
+    let mut filtered = if let Some(cat) = req.category_id {
         // The HTML listing has no category query param (OLX answers 404): filter locally by cat_id.
         let want = cat.to_string();
         let before = rows.len();
@@ -1681,6 +1703,8 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
     } else {
         0
     };
+    // Local title filter (exclude_words): removed rows count towards 'filtered'.
+    filtered += drop_excluded(&mut rows, &req.exclude_words);
     let mut unapplied_filters: Vec<String> = Vec::new();
     if req.offset.max(0) > 0 {
         unapplied_filters.push("offset (HTML fallback ignores it)".to_string());
