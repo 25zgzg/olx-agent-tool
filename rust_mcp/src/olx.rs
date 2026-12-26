@@ -911,6 +911,94 @@ pub fn parse_api_page(parsed: &Value) -> ApiPage {
     ApiPage { items, total_available }
 }
 
+// ---------------------------------------------------------------------------
+// olx_facets — category id frequencies for a query (ports cmd_facets_olx)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct FacetRow {
+    pub cat_id: i64,
+    pub count: usize,
+    pub sample: String,
+}
+
+/// Strict category id: a real integer (not a bool/float) or a string of ASCII
+/// digits (whitespace stripped) that parses as i64. Everything else is None.
+fn facet_cat_id(v: &Value) -> Option<i64> {
+    match v {
+        // serde_json keeps bool/null in separate variants, so this arm is
+        // int-only; floats fail as_i64() and are ignored (like Python).
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            t.parse::<i64>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Aggregate category ids over API items: per-cat_id offer count plus a sample
+/// title. Sorted by count descending; ties keep first-seen order.
+/// Python: Counter + setdefault + most_common() over _parse-able items.
+pub fn facet_rows(items: &[Value]) -> Vec<FacetRow> {
+    // (count, first-seen order, sample) keyed by cat_id
+    let mut counts: HashMap<i64, (usize, usize, String)> = HashMap::new();
+    let mut seq = 0usize;
+    for item in items {
+        let obj = match item.as_object() {
+            Some(o) => o,
+            None => continue,
+        };
+        let cid = match obj
+            .get("category")
+            .and_then(|c| c.as_object())
+            .and_then(|c| c.get("id"))
+            .and_then(facet_cat_id)
+        {
+            Some(c) => c,
+            None => continue,
+        };
+        // Sample = first title seen for this cat_id (setdefault semantics),
+        // trimmed and truncated to 60 chars.
+        let sample = obj
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(60)
+            .collect::<String>();
+        let entry = counts.entry(cid).or_insert_with(|| (0, seq, sample));
+        entry.0 += 1;
+        seq += 1;
+    }
+    let mut rows: Vec<(i64, (usize, usize, String))> = counts.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.1.1.cmp(&b.1.1)));
+    rows.into_iter()
+        .map(|(cat_id, (count, _, sample))| FacetRow { cat_id, count, sample })
+        .collect()
+}
+
+/// Sample up to `limit` offers for a query and report the most common
+/// category ids with their counts and a sample title.
+pub fn olx_facets(query: &str, limit: i64, timeout: u64) -> Result<(Vec<FacetRow>, usize), OlxError> {
+    let page = fetch_olx_raw(
+        query,
+        limit,
+        0,
+        None,
+        None,
+        None,
+        DEFAULT_CURRENCY,
+        DEFAULT_SORT,
+        timeout,
+    )?;
+    Ok((facet_rows(&page.items), page.items.len()))
+}
+
 /// GET /api/v1/offers/<id>/ — returns the offer dict (data.data when present else data).
 pub fn fetch_offer_by_id(id: i64, timeout: u64) -> Result<Value, OlxError> {
     let url = format!("{}/{}/", OLX_API_BASE, id);

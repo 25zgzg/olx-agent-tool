@@ -11,7 +11,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::olx::{
-    SearchRequest, detail_olx, search_olx, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
+    SearchRequest, detail_olx, olx_facets, search_olx, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
 };
 use crate::urls::is_olx_url;
 
@@ -173,7 +173,28 @@ pub fn tools_list() -> Value {
             ]
         }
     });
-    json!({ "tools": [olx_search, olx_detail] })
+    let olx_facets = json!({
+        "name": "olx_facets",
+        "description": "Find OLX.ua category ids for a keyword query (top categories by number of matching offers). Use the returned cat_id as category_id in olx_search.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 30,
+                    "description": "Offers to sample (1..50)."
+                }
+            },
+            "required": ["query"]
+        }
+    });
+    json!({ "tools": [olx_search, olx_detail, olx_facets] })
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +302,35 @@ fn run_olx_detail(args: &Map<String, Value>) -> Result<Value, String> {
     }
     match detail_olx(id, url.as_deref(), DETAIL_MAX_DESC_CHARS, DEFAULT_TIMEOUT_SECS) {
         Ok(row) => Ok(row.to_mcp_json(true)),
+        Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
+    }
+}
+
+fn run_olx_facets(args: &Map<String, Value>) -> Result<Value, String> {
+    let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
+    let query = opt_str_arg(args, "query")
+        .map_err(|e| invalid(&e))?
+        .ok_or_else(|| invalid("Missing required argument 'query'"))?;
+    if query.trim().is_empty() {
+        return Err(invalid("'query' must not be empty"));
+    }
+    let limit = opt_int_arg(args, "limit")
+        .map_err(|e| invalid(&e))?
+        .unwrap_or(30)
+        .clamp(1, 50);
+
+    match olx_facets(&query, limit, DEFAULT_TIMEOUT_SECS) {
+        Ok((rows, scanned)) => {
+            let mut m = Map::new();
+            m.insert("query".into(), json!(query));
+            m.insert("scanned".into(), json!(scanned));
+            let facets: Vec<Value> = rows
+                .iter()
+                .map(|r| json!({"cat_id": r.cat_id, "count": r.count, "sample": r.sample}))
+                .collect();
+            m.insert("facets".into(), Value::Array(facets));
+            Ok(Value::Object(m))
+        }
         Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
     }
 }
@@ -409,6 +459,10 @@ fn dispatch_tools_call(params: &Value, req_id: &Value) -> Result<Value, Value> {
             Ok(payload) => Ok(tool_ok_result(&payload)),
             Err(msg) => Ok(tool_error_result(&msg)),
         },
+        "olx_facets" => match run_olx_facets(&args_map) {
+            Ok(payload) => Ok(tool_ok_result(&payload)),
+            Err(msg) => Ok(tool_error_result(&msg)),
+        },
         _ => Ok(tool_error_result(&format!("Unknown tool: {}", name))),
     }
 }
@@ -466,15 +520,39 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_both_tools() {
+    fn tools_list_has_three_tools() {
         let resp = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).expect("response");
         let v = parse(&resp);
         let tools = v["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 3);
         assert_eq!(tools[0]["name"], json!("olx_search"));
         assert_eq!(tools[1]["name"], json!("olx_detail"));
+        assert_eq!(tools[2]["name"], json!("olx_facets"));
         // schemas declare their required fields
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["query"]));
+        assert_eq!(tools[2]["inputSchema"]["required"], json!(["query"]));
+    }
+
+    #[test]
+    fn facets_invalid_query_gives_tool_error() {
+        // no network needed: validation fails before any fetch
+        for (id, args) in [
+            (10, "{}"),
+            (11, r#"{"query":""}"#),
+            (12, r#"{"query":"   "}"#),
+        ] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"olx_facets","arguments":{}}}}}"#,
+                id, args
+            );
+            let resp = handle_line(&line).expect("response");
+            let v = parse(&resp);
+            assert_eq!(v["result"]["isError"], json!(true));
+            let text = v["result"]["content"][0]["text"].as_str().unwrap();
+            let err: Value = serde_json::from_str(text).expect("tool error is JSON");
+            assert_eq!(err["code"], json!("INVALID_INPUT"), "args: {}", args);
+            assert_eq!(err["retryable"], json!(false));
+        }
     }
 
     #[test]

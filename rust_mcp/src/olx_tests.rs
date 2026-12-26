@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 use crate::olx::{
-    compute_has_more, drop_promoted, ensure_listing_data, olx_api_total, parse_api_page,
+    compute_has_more, drop_promoted, ensure_listing_data, facet_rows, olx_api_total, parse_api_page,
     parse_olx_html_detail, parse_olx_html_search, parse_olx_item, parse_olx_prerendered_state,
     pick_offer_item, synthetic_id, truncate_desc, Row, DEFAULT_CURRENCY, DEFAULT_SORT,
 };
@@ -550,6 +550,86 @@ fn compute_has_more_variants() {
     assert!(compute_has_more(None, 0, 20, true));
     // No total, last page was short -> stop.
     assert!(!compute_has_more(None, 0, 20, false));
+}
+
+// ---------------------------------------------------------------------------
+// facet_rows — category id aggregation for olx_facets
+// ---------------------------------------------------------------------------
+
+fn item_with_cat(cid: Value, title: &str) -> Value {
+    json!({"id": 1, "title": title, "category": {"id": cid}})
+}
+
+#[test]
+fn facet_rows_ignores_invalid_category_ids() {
+    let items = vec![
+        item_with_cat(json!(true), "Bool id"), // bool is never a valid id
+        item_with_cat(json!(12.5), "Float id"),
+        item_with_cat(json!(null), "Null id"),
+        item_with_cat(json!("abc"), "Non-digit string"),
+        item_with_cat(json!("12.5"), "Dotted string"),
+        item_with_cat(json!("-5"), "Negative string"),
+        item_with_cat(json!(""), "Empty string"),
+        json!({"id": 7, "title": "No category"}),
+        json!({"id": 8, "title": "Category not an object", "category": "nope"}),
+        json!("not an item object"),
+    ];
+    assert!(facet_rows(&items).is_empty(), "nothing valid: {:?}", facet_rows(&items));
+}
+
+#[test]
+fn facet_rows_counts_int_and_digit_string_ids() {
+    let items = vec![
+        item_with_cat(json!(456), "Phone A"),
+        item_with_cat(json!("456"), "Phone B"), // digit string -> same cat
+        item_with_cat(json!(" 789 "), "Tablet"), // whitespace stripped
+        item_with_cat(json!("789"), "Tablet 2"),
+        item_with_cat(json!(456), "Phone C"),
+    ];
+    let rows = facet_rows(&items);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].cat_id, 456);
+    assert_eq!(rows[0].count, 3);
+    assert_eq!(rows[0].sample, "Phone A");
+    assert_eq!(rows[1].cat_id, 789);
+    assert_eq!(rows[1].count, 2);
+    assert_eq!(rows[1].sample, "Tablet");
+}
+
+#[test]
+fn facet_rows_sorted_by_count_ties_keep_first_seen_order() {
+    let items = vec![
+        item_with_cat(json!(1), "First seen"), // count 1, seen first
+        item_with_cat(json!(2), "Second"), // count 2
+        item_with_cat(json!(2), "Second 2"),
+        item_with_cat(json!(3), "Third"), // count 1, seen later than cat 1
+        item_with_cat(json!(4), "Fourth"), // count 1, seen last
+    ];
+    let rows = facet_rows(&items);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].cat_id, 2); // highest count first
+    assert_eq!(rows[0].count, 2);
+    // tie at count 1: first-seen order kept (cat 1, then cat 3, then cat 4)
+    assert_eq!(rows[1].cat_id, 1);
+    assert_eq!(rows[1].count, 1);
+    assert_eq!(rows[2].cat_id, 3);
+    assert_eq!(rows[2].count, 1);
+    assert_eq!(rows[3].cat_id, 4);
+    assert_eq!(rows[3].count, 1);
+}
+
+#[test]
+fn facet_rows_sample_is_first_title_truncated_to_60() {
+    let long_title: String = (0..200).map(|i| format!("w{}", i)).collect();
+    let items = vec![
+        item_with_cat(json!(42), &format!("   {}   ", long_title)), // first seen
+        item_with_cat(json!(42), "Later title must not replace the first"),
+    ];
+    let rows = facet_rows(&items);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sample.chars().count(), 60, "truncated to 60 chars");
+    assert!(rows[0].sample.starts_with("w0w1w2"), "starts with first title: {}", rows[0].sample);
+    assert!(!rows[0].sample.contains("Later"), "first-seen sample wins");
 }
 
 #[test]
