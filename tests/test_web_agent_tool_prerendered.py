@@ -12,6 +12,7 @@ import random
 import re
 import statistics
 import sys
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -569,3 +570,589 @@ def test_search_olx_help_documents_fallback_chain(monkeypatch, capsys):
     assert "window.__PRERENDERED_STATE__" in flat
     assert "anchor links" in flat
     assert "source" in flat
+
+
+# ---------------------------------------------------------------------------
+# 6. Multi-page pagination (--pages/--max-pages) + total listing metadata
+# ---------------------------------------------------------------------------
+
+PAGINATION_KEYS = {"total_available", "fetched", "pages_fetched"}
+
+
+def _paged_state(ads, *, page_number=0, total_elements=None, total_pages=None) -> dict:
+    """`_state()` with the pagination counters OLX ships next to the ads."""
+    listing = {"ads": list(ads), "pageNumber": page_number}
+    if total_elements is not None:
+        listing["totalElements"] = total_elements
+    if total_pages is not None:
+        listing["totalPages"] = total_pages
+    return {"listing": {"listing": listing}}
+
+
+def _api_item(oid, *, title=None, price=1000, currency="UAH") -> dict:
+    return {
+        "id": oid,
+        "title": title or f"Offer {oid}",
+        "url": f"https://www.olx.ua/d/uk/obyavlenie/offer-{oid}-ID{oid}.html",
+        "params": [
+            {"key": "price", "value": {"value": price, "currency": currency}},
+            {"key": "state", "value": {"label": "Вживане"}},
+        ],
+        "location": {"city": {"name": "Київ"}, "region": {"name": "Київська область"}},
+        "category": {"id": 458},
+        "promotion": {},
+        "business": False,
+    }
+
+
+def _query_params(url: str) -> dict[str, list[str]]:
+    return urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+
+
+def _html_calls(calls: list[str]) -> list[str]:
+    return [u for u in calls if "/api/v1/offers/" not in u]
+
+
+def _mock_api_pages(monkeypatch, pages: dict[int, list[dict]], *, total_elements=None) -> list[str]:
+    """API-only fake: `pages[offset]` items bundled with a `metadata.total_elements` block. Returns the fetched URLs."""
+    calls: list[str] = []
+
+    def fake(url, **kwargs):
+        calls.append(url)
+        offset = int(_query_params(url).get("offset", ["0"])[0])
+        payload: dict = {"data": pages.get(offset, [])}
+        if total_elements is not None:
+            payload["metadata"] = {"total_elements": total_elements}
+        return _fetch_resp(json.dumps(payload), url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    return calls
+
+
+def _mock_html_pages(monkeypatch, html_by_page: dict[int, str]) -> list[str]:
+    """API -> HTTP 403, search HTML -> `html_by_page[page]` (1-based `?page=`). Returns the fetched URLs."""
+    calls: list[str] = []
+
+    def fake(url, **kwargs):
+        calls.append(url)
+        if "/api/v1/offers/" in url:
+            raise wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
+        page = int(_query_params(url).get("page", ["1"])[0])
+        return _fetch_resp(html_by_page.get(page, ""), url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    return calls
+
+
+def test_pagination_api_three_pages_offsets_and_no_fourth_request(monkeypatch, capsys):
+    pages = {0: [_api_item(1), _api_item(2)], 2: [_api_item(3), _api_item(4)], 4: [_api_item(5), _api_item(6)]}
+    calls = _mock_api_pages(monkeypatch, pages, total_elements=6)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--pages", "3", "--limit", "2", "--format", "json"])
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)] == [1, 2, 3, 4, 5, 6]
+    assert [int(_query_params(u)["offset"][0]) for u in calls] == [0, 2, 4]
+    assert [int(_query_params(u)["limit"][0]) for u in calls] == [2, 2, 2]
+    assert len(calls) == 3  # total_elements reached on page 3 -> no 4th request
+    assert _warning_payload(err)["pagination"] == {"total_available": 6, "fetched": 6, "pages_fetched": 3}
+
+
+def test_pagination_html_state_three_pages_and_page_params(monkeypatch, capsys):
+    html = {
+        1: _state_html(_paged_state([_ad(1), _ad(2)], page_number=0, total_elements=6, total_pages=3)),
+        2: _state_html(_paged_state([_ad(3), _ad(4)], page_number=1, total_elements=6, total_pages=3)),
+        3: _state_html(_paged_state([_ad(5), _ad(6)], page_number=2, total_elements=6, total_pages=3)),
+    }
+    calls = _mock_html_pages(monkeypatch, html)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--pages", "3", "--limit", "2", "--format", "json"])
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)] == [1, 2, 3, 4, 5, 6]
+    html_calls = _html_calls(calls)
+    assert len(html_calls) == 3
+    assert "page=" not in html_calls[0]  # page 1 keeps today's exact URL
+    assert "page=2" in html_calls[1] and "page=3" in html_calls[2]
+    assert _warning_payload(err)["pagination"] == {"total_available": 6, "fetched": 6, "pages_fetched": 3}
+
+
+def test_pagination_html_promoted_duplicate_across_pages_kept_once(monkeypatch, capsys):
+    page1 = _state_html(_paged_state([_ad(1, title="First"), _ad(2, title="Original")], total_pages=2))
+    page2 = _state_html(
+        _paged_state([_ad(2, title="Promoted repeat", promo=True), _ad(3, title="Third")], page_number=1, total_pages=2)
+    )
+    _mock_html_pages(monkeypatch, {1: page1, 2: page2})
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "5", "--format", "json"])
+    assert rc == 0
+    rows = json.loads(out)
+    assert [r["id"] for r in rows] == [1, 2, 3]
+    assert rows[1]["t"] == "Original" and rows[1]["promo"] is False  # first (page 1) copy wins
+
+
+def test_pagination_stops_on_empty_page(monkeypatch, capsys):
+    html = {
+        1: _state_html(_paged_state([_ad(1), _ad(2)], total_pages=3)),
+        2: _state_html(_paged_state([], page_number=1, total_pages=3)),
+        3: _state_html(_paged_state([_ad(5)], page_number=2, total_pages=3)),
+    }
+    calls = _mock_html_pages(monkeypatch, html)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "3", "--limit", "5", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0 and err == ""
+    stats = json.loads(out)
+    assert stats["count"] == 2  # page 1 only
+    assert stats["fetched"] == 2 and stats["pages_fetched"] == 2  # the empty page 2 was still requested
+    assert stats["total_available"] is None
+    assert len(_html_calls(calls)) == 2  # page 3 was never requested
+
+
+def test_pagination_stops_when_a_page_adds_no_new_ids(monkeypatch, capsys):
+    html = {
+        1: _state_html(_paged_state([_ad(1), _ad(2)], total_pages=5)),
+        2: _state_html(_paged_state([_ad(1), _ad(2)], page_number=1, total_pages=5)),
+        3: _state_html(_paged_state([_ad(9)], page_number=2, total_pages=5)),
+    }
+    calls = _mock_html_pages(monkeypatch, html)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "4", "--limit", "5", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0 and err == ""
+    stats = json.loads(out)
+    assert stats["count"] == 2 and stats["fetched"] == 2 and stats["pages_fetched"] == 2
+    html_calls = _html_calls(calls)
+    assert len(html_calls) == 2
+    assert not any("page=3" in u for u in html_calls)
+
+
+def test_pagination_html_limit_caps_total_rows(monkeypatch, capsys):
+    # The HTML fallback caps total rows at --limit * --pages instead of slicing every page.
+    html = {
+        1: _state_html(_paged_state([_ad(1), _ad(2), _ad(3), _ad(4)], total_pages=3)),
+        2: _state_html(_paged_state([_ad(5), _ad(6), _ad(7), _ad(8)], page_number=1, total_pages=3)),
+    }
+    calls = _mock_html_pages(monkeypatch, html)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--pages", "3", "--limit", "1", "--format", "json"])
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)] == [1, 2, 3]  # cap of 1 * 3, not one row per page
+    assert len(_html_calls(calls)) == 1  # page 1 alone filled the cap
+    assert _warning_payload(err)["pagination"] == {"total_available": None, "fetched": 3, "pages_fetched": 1}
+
+    # 2 ads per page against a cap of 2 * 2 rows -> the second page is needed.
+    two_page = {
+        1: _state_html(_paged_state([_ad(1), _ad(2)])),
+        2: _state_html(_paged_state([_ad(3), _ad(4)], page_number=1)),
+    }
+    calls = _mock_html_pages(monkeypatch, two_page)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "2", "--format", "json"])
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)] == [1, 2, 3, 4]
+    assert len(_html_calls(calls)) == 2
+    assert _warning_payload(err)["pagination"] == {"total_available": None, "fetched": 4, "pages_fetched": 2}
+
+
+def test_pagination_stats_only_json_reports_metadata(monkeypatch, capsys):
+    _mock_api_pages(monkeypatch, {0: [_api_item(1), _api_item(2)], 2: [_api_item(3), _api_item(4)]}, total_elements=7)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "2", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0 and err == ""
+    stats = json.loads(out)
+    assert stats["count"] == 4
+    assert stats["total_available"] == 7 and stats["fetched"] == 4 and stats["pages_fetched"] == 2
+
+
+def test_pagination_summary_tsv_inserts_metadata_before_top(monkeypatch, capsys):
+    _mock_api_pages(
+        monkeypatch,
+        {
+            0: [_api_item(1, price=500), _api_item(2, price=100)],
+            2: [_api_item(3, price=300), _api_item(4, price=900)],
+        },
+        total_elements=7,
+    )
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "2", "--summary", "--format", "tsv"]
+    )
+    assert rc == 0 and err == ""
+    line = out.strip()
+    assert " total_available=7 fetched=4 pages_fetched=2" in line
+    assert line.index(" cats={") < line.index(" total_available=") < line.index(" top=")
+
+
+def test_pagination_listing_mode_keeps_stdout_shape_and_adds_diag_key(monkeypatch, capsys):
+    _mock_api_pages(monkeypatch, {0: [_api_item(1), _api_item(2)], 2: [_api_item(3), _api_item(4)]}, total_elements=7)
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "2", "--format", "json"])
+    assert rc == 0
+    rows = json.loads(out)  # still a plain list of offer rows
+    assert [r["id"] for r in rows] == [1, 2, 3, 4]
+    assert set(rows[0]) == API_ROW_KEYS | {"desc", "query"}
+    assert not any(PAGINATION_KEYS & set(r) for r in rows)
+    diag = _warning_payload(err)
+    assert list(diag) == ["pagination"]
+    assert diag["pagination"] == {"total_available": 7, "fetched": 4, "pages_fetched": 2}
+
+
+@pytest.mark.parametrize("flag", ["--pages", "--max-pages"])
+@pytest.mark.parametrize("bad", ["0", "-1", "abc"])
+def test_pagination_bad_page_counts_are_invalid_input(monkeypatch, capsys, flag, bad):
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", flag, bad])
+    assert rc == wat.EXIT_BLOCKED_INPUT
+    assert out == ""
+    payload = json.loads(err)
+    assert payload["error_code"] == "INVALID_INPUT"
+    assert flag in payload["message"]
+
+
+def test_pagination_pages_clamped_by_max_pages(monkeypatch, capsys):
+    calls = _mock_api_pages(monkeypatch, {0: [_api_item(1), _api_item(2)], 2: [_api_item(3)], 4: [_api_item(4)]})
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "5", "--max-pages", "2", "--limit", "2", "--format", "json"]
+    )
+    assert rc == 0
+    assert [int(_query_params(u)["offset"][0]) for u in calls] == [0, 2]
+    assert [r["id"] for r in json.loads(out)] == [1, 2, 3]
+    diag = _warning_payload(err)
+    assert any("clamped to --max-pages 2" in w for w in diag["warnings"])
+    assert diag["pagination"]["pages_fetched"] == 2
+
+
+def test_pagination_html_url_carries_sort_and_currency_only_when_non_default(monkeypatch, capsys):
+    html = _state_html(_paged_state([_ad(1, price=1000)]))
+    calls = _mock_html_pages(monkeypatch, {1: html})
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--sort", "price:asc", "--currency", "USD", "--format", "json"]
+    )
+    assert rc == 0 and json.loads(out)
+    url = _html_calls(calls)[0]
+    assert "search%5Border%5D=price%3Aasc" in url
+    assert "currency=USD" in url
+
+    calls = _mock_html_pages(monkeypatch, {1: html})
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--format", "json"])
+    assert rc == 0 and json.loads(out)
+    default_url = _html_calls(calls)[0]
+    assert default_url == wat.OLX_HTML_SEARCH_BASE + "/q-q/"
+    assert "search%5Border%5D" not in default_url
+    assert "currency=" not in default_url
+    assert "page=" not in default_url
+
+
+def test_pagination_html_category_filter_is_local_and_never_in_url(monkeypatch, capsys):
+    ads = [_ad(1, cat=458), _ad(2, cat=458), _ad(3, cat=78)]
+    calls = _mock_html_pages(monkeypatch, {1: _state_html(_paged_state(ads))})
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--category-id", "458", "--pages", "1", "--format", "json"]
+    )
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)] == [1, 2]
+    assert all("category_id" not in u for u in _html_calls(calls))
+
+
+def test_pagination_delay_is_slept_between_pages_only(monkeypatch, capsys):
+    sleeps: list[float] = []
+    monkeypatch.setattr(wat.time, "sleep", lambda s: sleeps.append(s))
+
+    _mock_api_pages(monkeypatch, {0: [_api_item(1)], 1: [_api_item(2)], 2: [_api_item(3)]})
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "3", "--limit", "1", "--delay", "0.5", "--format", "json"]
+    )
+    assert rc == 0 and [r["id"] for r in json.loads(out)] == [1, 2, 3]
+    assert sleeps == [0.5, 0.5]  # never before page 1, never after the last page
+
+    sleeps.clear()
+    _mock_api_pages(monkeypatch, {0: [_api_item(1)], 1: [_api_item(2)]})
+    rc, _, _ = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "1", "--delay", "0", "--format", "json"]
+    )
+    assert rc == 0 and sleeps == []
+
+    sleeps.clear()
+    html = {
+        1: _state_html(_paged_state([_ad(1)], total_pages=2)),
+        2: _state_html(_paged_state([_ad(2)], page_number=1, total_pages=2)),
+    }
+    _mock_html_pages(monkeypatch, html)
+    rc, _, _ = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "1", "--delay", "0.25", "--format", "json"]
+    )
+    assert rc == 0 and sleeps == [0.25]
+
+
+def test_pagination_html_total_is_reported_at_any_page_count(monkeypatch, capsys):
+    # The real fixture ships totalElements=131: --stats-only must surface it even at the default --pages 1.
+    _mock_fetch(monkeypatch, _fixture("olx_search_state.html"))
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "rtx 3090", "--pages", "1", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0 and err == ""
+    single = json.loads(out)
+    assert single["total_available"] == 131 and single["fetched"] == 4 and single["pages_fetched"] == 1
+    assert single["count"] == 4
+
+    page1 = _state_html(_paged_state([_ad(1), _ad(2)], total_elements=6, total_pages=3))
+    _mock_html_pages(
+        monkeypatch, {1: page1, 2: _state_html(_paged_state([_ad(3)], page_number=1, total_elements=6, total_pages=3))}
+    )
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--stats-only", "--format", "json"])
+    assert rc == 0 and err == ""
+    paged = json.loads(out)
+    assert paged["total_available"] == 6 and paged["fetched"] == 3 and paged["pages_fetched"] == 2
+
+
+def test_pagination_multi_query_stats_metadata_keys_match(monkeypatch, capsys):
+    table = {
+        "alpha": {0: [_api_item(1), _api_item(2)], 2: [_api_item(3)]},
+        "beta": {0: [_api_item(4)]},
+    }
+
+    def fake(url, **kwargs):
+        qs = _query_params(url)
+        name = qs["query"][0]
+        offset = int(qs.get("offset", ["0"])[0])
+        payload = {"data": table.get(name, {}).get(offset, []), "metadata": {"total_elements": 3}}
+        return _fetch_resp(json.dumps(payload), url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch,
+        capsys,
+        ["search-olx", "alpha", "beta", "--pages", "2", "--limit", "2", "--stats-only", "--format", "json", "--concurrency", "2"],
+    )
+    assert rc == 0 and err == ""
+    payload = json.loads(out)
+    total = payload["total"]
+    assert set(payload["by_query"]["alpha"]) == set(total) == set(payload["by_query"]["beta"])
+    assert total["total_available"] == 6 and total["fetched"] == 4 and total["pages_fetched"] == 4
+    assert payload["by_query"]["alpha"]["total_available"] == 3
+    assert payload["by_query"]["alpha"]["fetched"] == 3 and payload["by_query"]["alpha"]["pages_fetched"] == 2
+    # beta's page 2 came back empty -> the query stops there, but that page was still requested
+    assert payload["by_query"]["beta"]["fetched"] == 1 and payload["by_query"]["beta"]["pages_fetched"] == 2
+
+
+def test_pagination_default_flags_on_real_fixture_stay_single_page(monkeypatch, capsys):
+    calls = _mock_fetch(monkeypatch, _fixture("olx_search_state.html"))
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "rtx 3090", "--format", "json"])
+    assert rc == 0 and err == ""
+    rows = json.loads(out)
+    assert [r["id"] for r in rows] == [941734562, 944163580, 903467024, 942401821]
+    assert not any(PAGINATION_KEYS & set(r) for r in rows)
+    assert calls[1] == f"{wat.OLX_HTML_SEARCH_BASE}/q-rtx-3090/"  # no ?page= on the first page
+    assert len(calls) == 2
+
+
+def test_pagination_api_later_page_error_keeps_earlier_rows(monkeypatch, capsys):
+    def fake(url, **kwargs):
+        if _query_params(url).get("offset", ["0"])[0] != "0":
+            raise wat.ToolError("HTTP_500", "boom", wat.EXIT_ERROR, status=500)
+        return _fetch_resp(json.dumps({"data": [_api_item(1), _api_item(2)]}), url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "2", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0
+    stats = json.loads(out)
+    assert stats["count"] == 2  # page 1 survives a page-2 failure
+    assert stats["fetched"] == 2 and stats["pages_fetched"] == 1
+    assert stats["total_available"] is None
+    diag = _warning_payload(err)
+    assert any("pagination stopped at page 2" in w and "HTTP_500" in w for w in diag["warnings"])
+
+
+def test_pagination_api_later_page_403_does_not_fall_back_to_html(monkeypatch, capsys):
+    calls: list[str] = []
+
+    def fake(url, **kwargs):
+        calls.append(url)
+        if _query_params(url).get("offset", ["0"])[0] != "0":
+            raise wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
+        return _fetch_resp(json.dumps({"data": [_api_item(1), _api_item(2)]}), url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "2", "--format", "json"]
+    )
+    assert rc == 0
+    assert [r["id"] for r in json.loads(out)] == [1, 2]
+    assert not any(wat.OLX_HTML_SEARCH_BASE in u for u in calls)  # page-2 403 stops, it does not re-enter fallback
+    diag = _warning_payload(err)
+    assert any("pagination stopped at page 2" in w and "HTTP_403" in w for w in diag["warnings"])
+    assert diag["pagination"]["pages_fetched"] == 1
+
+
+def test_pagination_html_later_page_error_keeps_earlier_rows(monkeypatch, capsys):
+    def fake(url, **kwargs):
+        if "/api/v1/offers/" in url:
+            raise wat.ToolError("HTTP_403", "denied", wat.EXIT_ERROR, status=403)
+        if "page=2" in url:
+            raise wat.ToolError("HTTP_404", "nope", wat.EXIT_ERROR, status=404)
+        return _fetch_resp(_state_html(_paged_state([_ad(1), _ad(2)])), url)  # totalPages unknown
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "4", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0
+    stats = json.loads(out)
+    assert stats["count"] == 2  # page 1 survives a page-2 failure
+    assert stats["fetched"] == 2 and stats["pages_fetched"] == 1
+    diag = _warning_payload(err)
+    assert any("pagination stopped at page 2" in w and "HTTP_404" in w for w in diag["warnings"])
+
+
+def test_pagination_html_category_filter_counts_fetched_after_filtering(monkeypatch, capsys):
+    ads = [_ad(1, cat=458), _ad(2, cat=458), _ad(3, cat=78)]
+    _mock_html_pages(monkeypatch, {1: _state_html(_paged_state(ads, total_elements=3))})
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--category-id", "458", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0 and err == ""
+    stats = json.loads(out)
+    assert stats["count"] == 2 and stats["fetched"] == 2 and stats["pages_fetched"] == 1
+    assert stats["total_available"] == 3  # unfiltered totalElements, not the filtered row count
+
+
+def test_pagination_html_category_filter_keeps_rows_without_cat_id(monkeypatch, capsys):
+    obj = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "ListItem", "item": {"name": "A", "sku": "1", "url": "https://www.olx.ua/d/uk/obyavlenie/a-ID1.html", "offers": {"price": "1200", "priceCurrency": "UAH"}}},
+            {"@type": "ListItem", "item": {"name": "B", "sku": "2", "url": "https://www.olx.ua/d/uk/obyavlenie/b-ID2.html", "offers": {"price": "1800", "priceCurrency": "UAH"}}},
+        ],
+    }
+    html = f'<script type="application/ld+json">{json.dumps(obj)}</script>'
+    _mock_html_pages(monkeypatch, {1: html})
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--category-id", "458", "--format", "json"]
+    )
+    assert rc == 0
+    rows = json.loads(out)
+    assert [r["id"] for r in rows] == [1, 2]  # JSON-LD rows carry no category -> kept
+    assert all(r["cat_id"] is None for r in rows)
+
+
+def test_pagination_tsv_stats_prints_zero_total_available(monkeypatch, capsys):
+    monkeypatch.setattr(
+        wat, "fetch_url", lambda url, **kw: _fetch_resp(json.dumps({"data": [], "metadata": {"total_elements": 0}}), url)
+    )
+    rc, out, err = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--stats-only", "--format", "tsv"])
+    assert rc == 0 and err == ""
+    assert out.startswith("count=0 priced=0")
+    assert " total_available=0 fetched=0 pages_fetched=1" in out
+
+
+def test_pagination_promoted_row_is_replaced_by_later_organic_copy(monkeypatch, capsys):
+    page1 = _state_html(_paged_state([_ad(1, title="First"), _ad(2, title="Promoted first", promo=True)], total_pages=2))
+    page2 = _state_html(
+        _paged_state([_ad(2, title="Organic copy"), _ad(3, title="Third")], page_number=1, total_pages=2)
+    )
+    _mock_html_pages(monkeypatch, {1: page1, 2: page2})
+    rc, out, _ = _run_cli(monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "5", "--format", "json"])
+    assert rc == 0
+    rows = json.loads(out)
+    assert [r["id"] for r in rows] == [1, 2, 3]  # first-seen position kept
+    assert rows[1]["t"] == "Organic copy" and rows[1]["promo"] is False
+
+
+def test_pagination_offset_steps_from_requested_offset(monkeypatch, capsys):
+    calls = _mock_api_pages(monkeypatch, {5: [_api_item(1), _api_item(2)], 7: [_api_item(3), _api_item(4)]})
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--offset", "5", "--pages", "2", "--limit", "2", "--format", "json"]
+    )
+    assert rc == 0
+    assert [int(_query_params(u)["offset"][0]) for u in calls] == [5, 7]
+    assert [r["id"] for r in json.loads(out)] == [1, 2, 3, 4]
+
+
+def test_pagination_html_single_total_pages_stops_after_first_page(monkeypatch, capsys):
+    html = _state_html(_paged_state([_ad(1), _ad(2)], total_elements=2, total_pages=1))
+    calls = _mock_html_pages(monkeypatch, {1: html})
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "3", "--limit", "2", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0 and err == ""
+    stats = json.loads(out)
+    assert stats["count"] == 2 and stats["fetched"] == 2 and stats["pages_fetched"] == 1
+    assert stats["total_available"] == 2
+    assert len(_html_calls(calls)) == 1
+
+
+def test_pagination_skip_promoted_drops_promoted_copy_but_keeps_organic_later(monkeypatch, capsys):
+    page1 = _state_html(
+        _paged_state([_ad(1, title="First"), _ad(2, title="Promoted copy", promo=True), _ad(4, title="Fourth")], total_pages=2)
+    )
+    page2 = _state_html(
+        _paged_state([_ad(2, title="Organic copy"), _ad(3, title="Third")], page_number=1, total_pages=2)
+    )
+    _mock_html_pages(monkeypatch, {1: page1, 2: page2})
+    rc, out, _ = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "5", "--skip-promoted", "--format", "json"]
+    )
+    assert rc == 0
+    rows = json.loads(out)
+    assert [r["id"] for r in rows] == [1, 4, 2, 3]
+    id2 = [r for r in rows if r["id"] == 2]
+    assert len(id2) == 1 and id2[0]["promo"] is False and id2[0]["t"] == "Organic copy"
+    assert all(r["t"] != "Promoted copy" for r in rows)
+
+
+def test_pagination_api_page_scoped_total_is_ignored(monkeypatch, capsys):
+    pages = {0: [_api_item(1), _api_item(2)], 2: [_api_item(3), _api_item(4)]}
+    calls: list[str] = []
+
+    def fake(url, **kwargs):
+        calls.append(url)
+        offset = int(_query_params(url).get("offset", ["0"])[0])
+        # `total` is the size of this page only -> must not end pagination or become total_available.
+        return _fetch_resp(json.dumps({"data": pages.get(offset, []), "metadata": {"total": 2}}), url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "2", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0 and err == ""
+    assert [int(_query_params(u)["offset"][0]) for u in calls] == [0, 2]
+    stats = json.loads(out)
+    assert stats["total_available"] is None
+    assert stats["fetched"] == 4 and stats["pages_fetched"] == 2 and stats["count"] == 4
+
+
+def test_pagination_html_meta_is_refreshed_from_a_later_page(monkeypatch, capsys):
+    # Page 1 carries no counters; page 2 does -> totals are filled from page 2 and kept.
+    html = {
+        1: _state_html(_paged_state([_ad(1), _ad(2)])),
+        2: _state_html(_paged_state([_ad(3), _ad(4)], page_number=1, total_elements=9, total_pages=5)),
+        3: _state_html(_paged_state([_ad(5)], page_number=2, total_elements=9, total_pages=5)),
+    }
+    calls = _mock_html_pages(monkeypatch, html)
+    rc, out, err = _run_cli(
+        monkeypatch, capsys, ["search-olx", "q", "--pages", "2", "--limit", "2", "--stats-only", "--format", "json"]
+    )
+    assert rc == 0 and err == ""
+    stats = json.loads(out)
+    assert stats["total_available"] == 9 and stats["fetched"] == 4 and stats["pages_fetched"] == 2
+    assert len(_html_calls(calls)) == 2
+
+
+def test_pagination_multi_query_listing_diag_aggregates(monkeypatch, capsys):
+    table = {
+        "alpha": {0: [_api_item(1), _api_item(2)], 2: [_api_item(3)]},
+        "beta": {0: [_api_item(4), _api_item(5)], 2: [_api_item(6)]},
+    }
+
+    def fake(url, **kwargs):
+        qs = _query_params(url)
+        name = qs["query"][0]
+        offset = int(qs.get("offset", ["0"])[0])
+        payload = {"data": table.get(name, {}).get(offset, []), "metadata": {"total_elements": 3}}
+        return _fetch_resp(json.dumps(payload), url)
+
+    monkeypatch.setattr(wat, "fetch_url", fake)
+    rc, out, err = _run_cli(
+        monkeypatch,
+        capsys,
+        ["search-olx", "alpha", "beta", "--pages", "2", "--limit", "2", "--format", "json", "--concurrency", "2"],
+    )
+    assert rc == 0
+    assert sorted(r["id"] for r in json.loads(out)) == [1, 2, 3, 4, 5, 6]
+    diag = _warning_payload(err)
+    assert list(diag) == ["pagination"]
+    assert diag["pagination"] == {"total_available": 6, "fetched": 6, "pages_fetched": 4}
