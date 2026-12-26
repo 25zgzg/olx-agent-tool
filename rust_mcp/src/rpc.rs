@@ -202,7 +202,7 @@ pub fn tools_list() -> Value {
                 },
                 "state_file": {
                     "type": "string",
-                    "description": "Path to a local JSON file remembering offers between runs (no network). Missing file starts empty; the file is updated after each call. Enables 'only_new' filtering and automatic price-drop detection."
+                    "description": "Path to a local JSON file remembering offers between runs (no network). Missing file starts empty; the file is updated after each call. Enables 'only_new' filtering and automatic price-drop detection. State is saved only when all queries succeed."
                 },
                 "only_new": {
                     "type": "boolean",
@@ -731,22 +731,58 @@ fn save_state_file(path: &str, offers: &Map<String, Value>) -> Result<(), String
     std::fs::write(path, text).map_err(|e| format!("cannot write state file '{}': {}", path, e))
 }
 
-/// Insert/overwrite state entries for every fetched row: {p, u, t, seen},
+/// Insert/overwrite state entries for every fetched row: {p, u, t, seen, cur},
 /// where `seen` is `now_secs` unix seconds. Rows without a usable id are
 /// skipped; entries for offers not seen in this call are kept untouched.
+/// Missing values never destroy previous state: when the new row has no price,
+/// an empty url/title or an empty currency, the previous entry's value (if
+/// any) is kept instead of being overwritten with null/empty.
 fn merge_rows_into_state(offers: &mut Map<String, Value>, rows: &[Row], now_secs: u64) {
     for r in rows {
         let key = match state_id_key(&r.id) {
             Some(k) => k,
             None => continue,
         };
+        // Previous entry for this id, if any: reused for fields the refetch
+        // did not carry.
+        let prev = offers.get(&key).and_then(|v| v.as_object()).cloned();
         let mut e = Map::new();
         match r.p {
             Some(p) => { e.insert("p".into(), json!(p)); }
-            None => { e.insert("p".into(), Value::Null); }
+            None => {
+                match prev.as_ref().and_then(|pe| pe.get("p")) {
+                    Some(pv) => { e.insert("p".into(), pv.clone()); }
+                    None => { e.insert("p".into(), Value::Null); }
+                }
+            }
         }
-        e.insert("u".into(), json!(r.u));
-        e.insert("t".into(), json!(r.t));
+        e.insert(
+            "u".into(),
+            if r.u.is_empty() {
+                prev.as_ref().and_then(|pe| pe.get("u")).cloned().unwrap_or_else(|| json!(r.u))
+            } else {
+                json!(r.u)
+            },
+        );
+        e.insert(
+            "t".into(),
+            if r.t.is_empty() {
+                prev.as_ref().and_then(|pe| pe.get("t")).cloned().unwrap_or_else(|| json!(r.t))
+            } else {
+                json!(r.t)
+            },
+        );
+        // Currency: the row's code trimmed + uppercased; empty -> keep the
+        // previous entry's "cur" when present.
+        let cur = r.cur.trim().to_uppercase();
+        e.insert(
+            "cur".into(),
+            if cur.is_empty() {
+                prev.as_ref().and_then(|pe| pe.get("cur")).cloned().unwrap_or(Value::Null)
+            } else {
+                json!(cur)
+            },
+        );
         e.insert("seen".into(), json!(now_secs));
         offers.insert(key, Value::Object(e));
     }
@@ -756,8 +792,10 @@ fn merge_rows_into_state(offers: &mut Map<String, Value>, rows: &[Row], now_secs
 /// whose id already exists in `prev_offers` are dropped and the count is
 /// returned; price drops are then computed against the previous state for the
 /// REMAINING rows only: an entry {"id", "old_price", "new_price", "drop"} for
-/// every kept row whose previous price was numeric and the current price is
-/// lower. Rows with an untracked id (null/other) always survive only_new.
+/// every kept row whose previous price was numeric, the current price is
+/// lower AND the currency did not change (an entry without a "cur" key, e.g.
+/// from an older state file, is compared as before). Rows with an untracked id
+/// (null/other) always survive only_new.
 fn apply_state_to_rows(
     rows: &mut Vec<Row>,
     prev_offers: &Map<String, Value>,
@@ -790,6 +828,20 @@ fn apply_state_to_rows(
             Some(p) => p,
             None => continue,
         };
+        // Currency guard: a "drop" only counts within the same currency. The
+        // current row's currency is trimmed + uppercased (empty -> "UAH");
+        // when the previous entry carries a non-empty "cur" that differs, the
+        // row is skipped. Entries without a "cur" key (older state files) keep
+        // the legacy behavior and are always compared.
+        let row_cur = {
+            let c = r.cur.trim().to_uppercase();
+            if c.is_empty() { "UAH".to_string() } else { c }
+        };
+        if let Some(prev_cur) = prev.get("cur").and_then(|v| v.as_str()) {
+            if !prev_cur.is_empty() && prev_cur.to_uppercase() != row_cur {
+                continue;
+            }
+        }
         if new_p < old_p {
             let mut d = Map::new();
             d.insert("id".into(), r.id.clone());
@@ -2156,11 +2208,11 @@ mod tests {
         let mut offers = Map::new();
         offers.insert(
             "12345".to_string(),
-            json!({"p": 10000, "u": "https://www.olx.ua/x-ID1.html", "t": "Laptop", "seen": 1700000000}),
+            json!({"p": 10000, "u": "https://www.olx.ua/x-ID1.html", "t": "Laptop", "seen": 1700000000, "cur": "UAH"}),
         );
         offers.insert(
             "sku-7".to_string(),
-            json!({"p": null, "u": "https://www.olx.ua/y.html", "t": "Free", "seen": 1700000001}),
+            json!({"p": null, "u": "https://www.olx.ua/y.html", "t": "Free", "seen": 1700000001, "cur": null}),
         );
         save_state_file(p, &offers).expect("save ok");
         assert!(file.exists(), "parent dirs were created");
@@ -2246,16 +2298,92 @@ mod tests {
 
         assert_eq!(
             offers["1"],
-            json!({"p": 8000, "u": "https://www.olx.ua/new-url.html", "t": "New title", "seen": 200}),
+            json!({"p": 8000, "u": "https://www.olx.ua/new-url.html", "t": "New title", "seen": 200, "cur": "UAH"}),
             "seen row is overwritten with fresh values"
         );
         assert_eq!(offers["5"], json!({"p": 3000, "u": "keep-url", "t": "keep title", "seen": 50}),
             "unseen entry is kept");
-        assert_eq!(offers["2"], json!({"p": 500, "u": "", "t": "Fresh", "seen": 200}));
-        assert_eq!(offers["7"], json!({"p": null, "u": "", "t": "No price now", "seen": 200}));
-        assert_eq!(offers["sku-9"], json!({"p": 700, "u": "", "t": "String id", "seen": 200}));
+        assert_eq!(offers["2"], json!({"p": 500, "u": "", "t": "Fresh", "seen": 200, "cur": "UAH"}));
+        assert_eq!(offers["7"], json!({"p": null, "u": "", "t": "No price now", "seen": 200, "cur": "UAH"}));
+        assert_eq!(offers["sku-9"], json!({"p": 700, "u": "", "t": "String id", "seen": 200, "cur": "UAH"}));
         assert!(offers.get("9").is_none(), "null-id rows are skipped");
         assert_eq!(offers.len(), 5);
+    }
+
+    #[test]
+    fn merge_rows_into_state_keeps_old_values_when_new_missing() {
+        let mut offers = Map::new();
+        offers.insert(
+            "1".to_string(),
+            json!({"p": 10000, "u": "https://olx.ua/a", "t": "Old", "seen": 1, "cur": "UAH"}),
+        );
+        // Refetch carries almost nothing: no price, empty url/title/currency.
+        let mut r = warn_row(1, "", None, None);
+        r.cur = String::new();
+        assert!(r.p.is_none() && r.u.is_empty() && r.t.is_empty(), "row really lacks values");
+
+        merge_rows_into_state(&mut offers, &[r], 200);
+
+        assert_eq!(
+            offers["1"],
+            json!({"p": 10000, "u": "https://olx.ua/a", "t": "Old", "seen": 200, "cur": "UAH"}),
+            "missing values keep the previous entry; only 'seen' is refreshed"
+        );
+    }
+
+    #[test]
+    fn merge_rows_into_state_updates_when_new_present() {
+        let mut offers = Map::new();
+        offers.insert(
+            "1".to_string(),
+            json!({"p": 9999, "u": "old-url", "t": "old title", "seen": 1, "cur": "EUR"}),
+        );
+        let mut r = warn_row(1, "New title", Some(8000), None);
+        r.u = "https://olx.ua/b".to_string();
+        r.cur = "USD".to_string();
+
+        merge_rows_into_state(&mut offers, &[r], 200);
+
+        assert_eq!(
+            offers["1"],
+            json!({"p": 8000, "u": "https://olx.ua/b", "t": "New title", "seen": 200, "cur": "USD"}),
+            "present values overwrite the previous entry, including 'cur'"
+        );
+    }
+
+    #[test]
+    fn apply_state_to_rows_skips_drop_on_currency_change() {
+        let mut prev = Map::new();
+        prev.insert("1".to_string(), json!({"p": 10000, "cur": "UAH"}));
+        // Older state file entry: no "cur" key at all.
+        prev.insert("2".to_string(), json!({"p": 10000}));
+
+        let mut row_usd = warn_row(1, "Cheaper in USD", Some(300), None);
+        row_usd.cur = "USD".to_string();
+        let row_uah = warn_row(1, "Cheaper in UAH", Some(8000), None);
+        let row_legacy = warn_row(2, "Cheaper, prev has no cur", Some(8000), None);
+
+        // Previous currency UAH, row now USD: not a comparable price drop.
+        let mut rows_usd = vec![row_usd];
+        let (dropped, drops) = apply_state_to_rows(&mut rows_usd, &prev, false);
+        assert_eq!(dropped, 0);
+        assert!(drops.is_empty(), "currency changed: drop detection is skipped");
+
+        // Same currency: the drop is detected.
+        let mut rows_uah = vec![row_uah];
+        let (_, drops_uah) = apply_state_to_rows(&mut rows_uah, &prev, false);
+        assert_eq!(
+            drops_uah,
+            vec![json!({"id": 1, "old_price": 10000, "new_price": 8000, "drop": 2000})],
+        );
+
+        // Backward compatibility: entry without "cur" behaves as before.
+        let mut rows_legacy = vec![row_legacy];
+        let (_, drops_legacy) = apply_state_to_rows(&mut rows_legacy, &prev, false);
+        assert_eq!(
+            drops_legacy,
+            vec![json!({"id": 2, "old_price": 10000, "new_price": 8000, "drop": 2000})],
+        );
     }
 
     #[test]
