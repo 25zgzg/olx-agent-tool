@@ -520,6 +520,24 @@ fn push_word(out: &mut Vec<String>, raw: &str) {
     }
 }
 
+/// Parse the optional 'min_price'/'max_price' bounds and validate their
+/// relationship: each may be absent, equal values are allowed, but a
+/// 'min_price' greater than 'max_price' is invalid (the search would silently
+/// return nothing). Shared by olx_search and olx_price_stats.
+fn parse_price_bounds(args: &Map<String, Value>) -> Result<(Option<i64>, Option<i64>), String> {
+    let min_price = opt_int_arg(args, "min_price")?;
+    let max_price = opt_int_arg(args, "max_price")?;
+    if let (Some(min), Some(max)) = (min_price, max_price) {
+        if min > max {
+            return Err(format!(
+                "'min_price' must not exceed 'max_price' (min_price={}, max_price={})",
+                min, max
+            ));
+        }
+    }
+    Ok((min_price, max_price))
+}
+
 /// Parse the 'query'/'queries' arguments. Returns (queries, used_multi_flag):
 /// - both 'query' and 'queries' present (non-null) -> error;
 /// - 'queries': a non-empty array of non-empty strings (each trimmed), at most
@@ -948,8 +966,7 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
             return Err(invalid("'region_id' must be >= 1"));
         }
     }
-    let min_price = opt_int_arg(args, "min_price").map_err(|e| invalid(&e))?;
-    let max_price = opt_int_arg(args, "max_price").map_err(|e| invalid(&e))?;
+    let (min_price, max_price) = parse_price_bounds(args).map_err(|e| invalid(&e))?;
     let category_id = opt_int_arg(args, "category_id").map_err(|e| invalid(&e))?;
     let sort = opt_str_arg(args, "sort").map_err(|e| invalid(&e))?.unwrap_or_else(|| DEFAULT_SORT.to_string());
     let skip_promoted = opt_bool_arg(args, "skip_promoted", false).map_err(|e| invalid(&e))?;
@@ -1105,8 +1122,7 @@ fn run_olx_price_stats(args: &Map<String, Value>) -> Result<Value, String> {
             return Err(invalid("'region_id' must be >= 1"));
         }
     }
-    let min_price = opt_int_arg(args, "min_price").map_err(|e| invalid(&e))?;
-    let max_price = opt_int_arg(args, "max_price").map_err(|e| invalid(&e))?;
+    let (min_price, max_price) = parse_price_bounds(args).map_err(|e| invalid(&e))?;
     let category_id = opt_int_arg(args, "category_id").map_err(|e| invalid(&e))?;
     let sort = opt_str_arg(args, "sort").map_err(|e| invalid(&e))?.unwrap_or_else(|| DEFAULT_SORT.to_string());
     let skip_promoted = opt_bool_arg(args, "skip_promoted", false).map_err(|e| invalid(&e))?;
@@ -1777,6 +1793,114 @@ mod tests {
         assert_invalid_tool_call(74, "olx_price_stats", r#"{"query":"x","desc_chars":100}"#);
         assert_invalid_tool_call(75, "olx_price_stats", r#"{"query":"x","currency":"US"}"#);
         assert_invalid_tool_call(76, "olx_price_stats", r#"{}"#); // missing query/queries
+    }
+
+    #[test]
+    fn search_rejects_min_price_above_max_price() {
+        // no network needed: validation fails before any fetch
+        let resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"olx_search","arguments":{"query":"x","min_price":1000,"max_price":100}}}"#,
+        )
+        .expect("response");
+        let v = parse(&resp);
+        assert_eq!(v["result"]["isError"], json!(true));
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("'min_price' must not exceed 'max_price' (min_price=1000, max_price=100)"),
+            "exact message with both values: {}",
+            text
+        );
+        let err: Value = serde_json::from_str(text).expect("tool error is JSON");
+        assert_eq!(err["code"], json!("INVALID_INPUT"));
+        assert_eq!(err["retryable"], json!(false));
+    }
+
+    #[test]
+    fn price_stats_rejects_min_price_above_max_price() {
+        // no network needed: validation fails before any fetch
+        let resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"olx_price_stats","arguments":{"query":"x","min_price":1000,"max_price":100}}}"#,
+        )
+        .expect("response");
+        let v = parse(&resp);
+        assert_eq!(v["result"]["isError"], json!(true));
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("'min_price' must not exceed 'max_price' (min_price=1000, max_price=100)"),
+            "exact message with both values: {}",
+            text
+        );
+        let err: Value = serde_json::from_str(text).expect("tool error is JSON");
+        assert_eq!(err["code"], json!("INVALID_INPUT"));
+        assert_eq!(err["retryable"], json!(false));
+    }
+
+    #[test]
+    fn search_accepts_equal_and_single_sided_price_bounds_offline() {
+        // Offline acceptance proof: 'state_file' pointing at a directory fails
+        // the state load AFTER all argument validation, so a STATE_ERROR (never
+        // INVALID_INPUT) shows the price bounds were accepted — without any
+        // network call.
+        let corrupt_state = std::env::temp_dir(); // a directory: the read fails
+        let state_path = serde_json::to_value(&corrupt_state).expect("path as JSON string");
+        let cases = [
+            // equal bounds are allowed
+            json!({"query": "x", "min_price": 1000, "max_price": 1000, "state_file": state_path}),
+            // only 'min_price'
+            json!({"query": "x", "min_price": 500, "state_file": state_path}),
+            // only 'max_price'
+            json!({"query": "x", "max_price": 1500, "state_file": state_path}),
+        ];
+        for (i, args) in cases.iter().enumerate() {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": 92 + i as i64,
+                "method": "tools/call",
+                "params": {"name": "olx_search", "arguments": args},
+            });
+            let resp = handle_line(&serde_json::to_string(&line).expect("serialize request"))
+                .expect("response");
+            let v = parse(&resp);
+            assert_eq!(v["result"]["isError"], json!(true), "case {}", i);
+            let text = v["result"]["content"][0]["text"].as_str().unwrap();
+            let err: Value = serde_json::from_str(text).expect("tool error is JSON");
+            assert_ne!(err["code"], json!("INVALID_INPUT"), "bounds must be accepted: {}", text);
+            assert_eq!(err["code"], json!("STATE_ERROR"), "validation passed, state load failed: {}", text);
+        }
+    }
+
+    #[test]
+    fn parse_price_bounds_variants() {
+        // pure validator: no fetch, exercises the exact bounds logic
+        let args = |s: &str| serde_json::from_str::<Map<String, Value>>(s).expect("args parse");
+        // both bounds present and ordered -> accepted unchanged
+        assert_eq!(
+            parse_price_bounds(&args(r#"{"min_price":100,"max_price":500}"#)).expect("ordered bounds ok"),
+            (Some(100), Some(500))
+        );
+        // equal bounds are allowed
+        assert_eq!(
+            parse_price_bounds(&args(r#"{"min_price":1000,"max_price":1000}"#)).expect("equal bounds ok"),
+            (Some(1000), Some(1000))
+        );
+        // single-sided bounds are unaffected
+        assert_eq!(
+            parse_price_bounds(&args(r#"{"min_price":500}"#)).expect("min only ok"),
+            (Some(500), None)
+        );
+        assert_eq!(
+            parse_price_bounds(&args(r#"{"max_price":1500}"#)).expect("max only ok"),
+            (None, Some(1500))
+        );
+        // neither bound present
+        assert_eq!(parse_price_bounds(&args("{}")).expect("no bounds ok"), (None, None));
+        // inverted bounds rejected with both values in the message
+        assert_eq!(
+            parse_price_bounds(&args(r#"{"min_price":1000,"max_price":100}"#)).unwrap_err(),
+            "'min_price' must not exceed 'max_price' (min_price=1000, max_price=100)"
+        );
+        // wrong types still surface as type errors from opt_int_arg
+        assert!(parse_price_bounds(&args(r#"{"min_price":"1000"}"#)).is_err());
     }
 
     #[test]

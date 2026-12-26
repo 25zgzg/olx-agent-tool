@@ -71,7 +71,7 @@ Search OLX.ua listings by keyword. Primary path is the JSON API `https://www.olx
 | `limit` | integer | 1..50 | 20 | Offers per page (clamped) |
 | `pages` | integer | 1..10 | 1 | Pages to fetch (clamped) |
 | `offset` | integer | ≥0 | 0 | API path only; the HTML fallback ignores it (listed in `unapplied_filters`) |
-| `min_price`, `max_price` | integer | ≥0 | — | Price bounds |
+| `min_price`, `max_price` | integer | ≥0 | — | Price bounds; `min_price` must not exceed `max_price` (`INVALID_INPUT`) |
 | `currency` | string | 3 ASCII letters | `UAH` | Trimmed and uppercased; anything else is `INVALID_INPUT` |
 | `category_id` | integer | — | — | OLX category filter |
 | `city_id`, `region_id` | integer | ≥1 | — | API path only; the HTML fallback lists them in `unapplied_filters` |
@@ -172,7 +172,7 @@ Returns `{query, scanned, facets: [{cat_id, count, sample}]}` — `sample` is th
 ## Tests
 
 ```bash
-cargo test --offline   # 153 passed, 0 failed
+cargo test --offline   # 163 passed, 0 failed
 ```
 
 All tests use inline fixtures and call the pure parsing/validation functions only — no network access (host validation is tested without DNS resolution). Fixture names and coverage live in `src/olx_tests.rs` plus inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`, `src/fetch.rs`.
