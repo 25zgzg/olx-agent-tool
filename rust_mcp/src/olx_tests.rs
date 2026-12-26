@@ -4,9 +4,10 @@
 use serde_json::{json, Value};
 
 use crate::olx::{
-    api_search_pairs, compute_has_more, drop_excluded, drop_promoted, ensure_listing_data, facet_rows,
-    olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
-    parse_olx_prerendered_state, pick_offer_item, resolve_fields, row_to_mcp_fields, synthetic_id,
+    api_search_pairs, compute_has_more, compute_price_stats, drop_excluded, drop_promoted,
+    ensure_listing_data, facet_rows, olx_api_total, parse_api_page, parse_olx_html_detail,
+    parse_olx_html_search, parse_olx_item, parse_olx_prerendered_state, pick_offer_item,
+    price_stats_with_top, py_round, resolve_fields, row_to_mcp_fields, synthetic_id,
     title_matches_any, truncate_desc, Row, DEFAULT_CURRENCY, DEFAULT_SORT,
 };
 
@@ -972,4 +973,264 @@ fn row_to_mcp_fields_truncates_description() {
     // desc_chars = 0 -> unlimited, full text
     let v2 = row_to_mcp_fields(&row, &fields, 0);
     assert_eq!(v2["description"], json!("a".repeat(30)));
+}
+
+// ---------------------------------------------------------------------------
+// Price statistics: compute_price_stats + price_stats_with_top
+// Expected values verified against Python's statistics/round/Counter
+// (statistics.quantiles(n=4, method="exclusive"), banker's rounding).
+// ---------------------------------------------------------------------------
+
+/// Minimal Row for stats tests: id/t/c/u/code empty like Python dicts that
+/// only set the fields the fixture needs (null/empty defaults everywhere).
+fn stats_row(p: Option<i64>, cur: &str) -> Row {
+    Row {
+        id: Value::Null,
+        t: String::new(),
+        p,
+        cur: cur.to_string(),
+        c: String::new(),
+        cat_id: None,
+        cond: String::new(),
+        promo: false,
+        biz: false,
+        d: String::new(),
+        u: String::new(),
+        code: String::new(),
+        search_url: String::new(),
+        desc: None,
+        source: None,
+        api_fallback_reason: None,
+        characteristics: Vec::new(),
+        photos: Vec::new(),
+        seller: None,
+        negotiable: None,
+        delivery: None,
+    }
+}
+
+#[test]
+fn py_round_is_half_to_even() {
+    // Python's round(): halves go to the nearest even integer (not away from zero).
+    assert_eq!(py_round(0.5), 0);
+    assert_eq!(py_round(1.5), 2);
+    assert_eq!(py_round(2.5), 2);
+    assert_eq!(py_round(3.5), 4);
+    assert_eq!(py_round(-0.5), 0);
+    assert_eq!(py_round(-1.5), -2);
+    assert_eq!(py_round(-2.5), -2);
+    // non-halves behave normally
+    assert_eq!(py_round(0.4), 0);
+    assert_eq!(py_round(0.6), 1);
+    assert_eq!(py_round(-0.6), -1);
+}
+
+#[test]
+fn compute_price_stats_empty() {
+    assert_eq!(compute_price_stats(&[], "UAH"), json!({"count": 0, "priced": 0, "cur": "UAH", "cats": {}}));
+}
+
+#[test]
+fn compute_price_stats_mixed_currencies_and_unpriced() {
+    // p=100 UAH cat 7 / p=200 UAH / p=300 USD (excluded) / p=None UAH
+    let mut a = stats_row(Some(100), "UAH");
+    a.t = "A".into();
+    a.c = "Kyiv".into();
+    a.u = "u1".into();
+    a.code = "c1".into();
+    a.cat_id = Some(json!(7));
+    let mut b = stats_row(Some(200), "UAH");
+    b.t = "B".into();
+    b.c = "Lviv".into();
+    b.u = "u2".into();
+    b.code = "c2".into();
+    let mut c = stats_row(Some(300), "USD");
+    c.t = "C".into();
+    c.c = "Kyiv".into();
+    c.u = "u3".into();
+    c.code = "c3".into();
+    let mut d = stats_row(None, "UAH");
+    d.t = "D".into();
+    d.c = "Lviv".into();
+    d.u = "u4".into();
+    d.code = "c4".into();
+    let rows = vec![a, b, c, d];
+    assert_eq!(
+        compute_price_stats(&rows, "UAH"),
+        json!({
+            "count": 4, "priced": 2, "cur": "UAH",
+            "min": 100, "max": 200, "avg": 150, "median": 150, "mid_range": [100, 200],
+            "cats": {"7": 1},
+        })
+    );
+}
+
+#[test]
+fn compute_price_stats_three_prices() {
+    let rows: Vec<Row> = [100, 200, 300].iter().map(|p| stats_row(Some(*p), "UAH")).collect();
+    assert_eq!(
+        compute_price_stats(&rows, "UAH"),
+        json!({
+            "count": 3, "priced": 3, "cur": "UAH",
+            "min": 100, "max": 300, "avg": 200, "median": 200, "mid_range": [100, 300],
+            "cats": {},
+        })
+    );
+}
+
+#[test]
+fn compute_price_stats_median_and_avg_round_half_to_even() {
+    // [1,2]: median 1.5 -> round -> 2; avg 1.5 -> 2; mid_range [1,2]
+    let rows: Vec<Row> = [1, 2].iter().map(|p| stats_row(Some(*p), "UAH")).collect();
+    assert_eq!(
+        compute_price_stats(&rows, "UAH"),
+        json!({
+            "count": 2, "priced": 2, "cur": "UAH",
+            "min": 1, "max": 2, "avg": 2, "median": 2, "mid_range": [1, 2],
+            "cats": {},
+        })
+    );
+    // [2,3]: avg 2.5 -> round -> 2 (half-even); median 2.5 -> 2; mid_range [2,3]
+    let rows: Vec<Row> = [2, 3].iter().map(|p| stats_row(Some(*p), "UAH")).collect();
+    assert_eq!(
+        compute_price_stats(&rows, "UAH"),
+        json!({
+            "count": 2, "priced": 2, "cur": "UAH",
+            "min": 2, "max": 3, "avg": 2, "median": 2, "mid_range": [2, 3],
+            "cats": {},
+        })
+    );
+}
+
+#[test]
+fn compute_price_stats_quantiles_from_four_prices() {
+    // [10,20,30,40]: quantiles n=4 = [12.5, 25.0, 37.5] -> mid_range [12, 38]
+    let rows: Vec<Row> = [10, 20, 30, 40].iter().map(|p| stats_row(Some(*p), "UAH")).collect();
+    assert_eq!(
+        compute_price_stats(&rows, "UAH"),
+        json!({
+            "count": 4, "priced": 4, "cur": "UAH",
+            "min": 10, "max": 40, "avg": 25, "median": 25, "mid_range": [12, 38],
+            "cats": {},
+        })
+    );
+}
+
+#[test]
+fn compute_price_stats_quantiles_from_five_prices() {
+    // [1,2,3,4,5]: quantiles n=4 = [1.5, 3.0, 4.5] -> mid_range [2, 4]
+    let rows: Vec<Row> = [1, 2, 3, 4, 5].iter().map(|p| stats_row(Some(*p), "UAH")).collect();
+    assert_eq!(
+        compute_price_stats(&rows, "UAH"),
+        json!({
+            "count": 5, "priced": 5, "cur": "UAH",
+            "min": 1, "max": 5, "avg": 3, "median": 3, "mid_range": [2, 4],
+            "cats": {},
+        })
+    );
+}
+
+#[test]
+fn compute_price_stats_cats_top5_with_skips_and_ties() {
+    // counts: 10x3, 7x2, 8/9/"11" x1 each, 12 dropped by the 5-key cap;
+    // null/bool/array/object cat_ids are skipped entirely.
+    let fixtures: [(Option<i64>, Option<Value>); 13] = [
+        (Some(10), Some(json!(7))),
+        (Some(20), Some(json!(7))),
+        (Some(30), Some(json!(8))),
+        (Some(40), Some(json!(9))),
+        (Some(50), Some(json!(10))),
+        (Some(60), Some(json!(10))),
+        (Some(70), Some(json!(10))),
+        (Some(80), Some(json!("11"))),
+        (Some(90), Some(json!(12))),
+        (Some(100), None),
+        (Some(110), Some(json!(true))),
+        (Some(120), Some(json!([1, 2]))),
+        (Some(130), Some(json!({"a": 1}))),
+    ];
+    let rows: Vec<Row> = fixtures
+        .into_iter()
+        .map(|(p, cat)| {
+            let mut r = stats_row(p, "UAH");
+            r.cat_id = cat;
+            r
+        })
+        .collect();
+    assert_eq!(
+        compute_price_stats(&rows, "UAH"),
+        json!({
+            "count": 13, "priced": 13, "cur": "UAH",
+            "min": 10, "max": 130, "avg": 70, "median": 70, "mid_range": [35, 105],
+            "cats": {"10": 3, "7": 2, "8": 1, "9": 1, "11": 1},
+        })
+    );
+}
+
+#[test]
+fn compute_price_stats_cur_echoes_currency_argument_as_passed() {
+    // 'cur' is the raw argument (not uppercased); all rows priced in USD -> none count
+    let rows: Vec<Row> = [100, 200, 300].iter().map(|p| stats_row(Some(*p), "UAH")).collect();
+    assert_eq!(
+        compute_price_stats(&rows, "usd"),
+        json!({"count": 3, "priced": 0, "cur": "usd", "cats": {}})
+    );
+}
+
+#[test]
+fn price_stats_with_top_ordering_ties_cur_fallback_and_cap() {
+    // T3 p=300 UAH cat1 / T1 p=100 UAH c="" cat2 / T2 p=100 cur="" T2 lviv cat2 /
+    // T4 p=200 USD / T5 unpriced. Cheapest first, ties keep original order,
+    // empty cur falls back to the query currency in top rows only.
+    let mut t3 = stats_row(Some(300), "UAH");
+    t3.t = "T3".into();
+    t3.c = "Kyiv".into();
+    t3.u = "u1".into();
+    t3.code = "k1".into();
+    t3.cat_id = Some(json!(1));
+    let mut t1 = stats_row(Some(100), "UAH");
+    t1.t = "T1".into();
+    t1.u = "u2".into();
+    t1.code = "k2".into();
+    t1.cat_id = Some(json!(2));
+    let mut t2 = stats_row(Some(100), "");
+    t2.t = "T2".into();
+    t2.c = "Lviv".into();
+    t2.u = "u3".into();
+    t2.code = "k3".into();
+    t2.cat_id = Some(json!(2));
+    let mut t4 = stats_row(Some(200), "USD");
+    t4.t = "T4".into();
+    t4.c = "Lviv".into();
+    t4.u = "u4".into();
+    t4.code = "k4".into();
+    let mut t5 = stats_row(None, "UAH");
+    t5.t = "T5".into();
+    let rows = vec![t3, t1, t2, t4, t5];
+
+    let stats_base = json!({
+        "count": 5, "priced": 3, "cur": "UAH",
+        "min": 100, "max": 300, "avg": 167, "median": 100, "mid_range": [100, 300],
+        "cats": {"2": 2, "1": 1},
+    });
+    let top3 = json!([
+        {"id": null, "t": "T1", "p": 100, "cur": "UAH", "c": "", "u": "u2", "code": "k2"},
+        {"id": null, "t": "T2", "p": 100, "cur": "UAH", "c": "Lviv", "u": "u3", "code": "k3"},
+        {"id": null, "t": "T3", "p": 300, "cur": "UAH", "c": "Kyiv", "u": "u1", "code": "k1"},
+    ]);
+
+    // top=5 and top=20 (capped by the number of priced rows) give the same list
+    for top in [5, 20] {
+        let mut expected = stats_base.as_object().unwrap().clone();
+        expected.insert("top".into(), top3.clone());
+        assert_eq!(price_stats_with_top(&rows, "UAH", top), Value::Object(expected), "top={}", top);
+    }
+    // top=2: first two only
+    let mut expected2 = stats_base.as_object().unwrap().clone();
+    expected2.insert("top".into(), Value::Array(top3.as_array().unwrap()[..2].to_vec()));
+    assert_eq!(price_stats_with_top(&rows, "UAH", 2), Value::Object(expected2));
+    // top=0: empty list
+    let mut expected0 = stats_base.as_object().unwrap().clone();
+    expected0.insert("top".into(), json!([]));
+    assert_eq!(price_stats_with_top(&rows, "UAH", 0), Value::Object(expected0));
 }

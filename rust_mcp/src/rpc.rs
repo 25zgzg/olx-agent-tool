@@ -11,8 +11,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::olx::{
-    resolve_fields, row_to_mcp_fields, SearchOutcome, SearchRequest, detail_olx, olx_facets,
-    search_olx, ALLOWED_FIELDS, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
+    price_stats_with_top, resolve_fields, row_to_mcp_fields, Row, SearchOutcome, SearchRequest,
+    detail_olx, olx_facets, search_olx, ALLOWED_FIELDS, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
 };
 use crate::urls::is_olx_url;
 
@@ -199,6 +199,99 @@ pub fn tools_list() -> Value {
             ]
         }
     });
+    let olx_price_stats = json!({
+        "name": "olx_price_stats",
+        "description": "Search OLX.ua listings and return price statistics for the results instead of the listings: count, priced, min/max/avg/median, p25-p75 range (mid_range), top-5 category counts (cats) and the cheapest 'top' offers (id/t/p/cur/c/u/code). Same search arguments as olx_search minus 'fields'. One 'query' returns the stats object directly; multiple 'queries' return aggregate stats under 'stats.total', per-query stats under 'stats.by_query' and one 'results' entry per query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords, e.g. \"i7-3632qm\"."
+                },
+                "queries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Multiple search queries in one call (1..10). Use instead of 'query'; returns per-query stats under 'stats.by_query' and 'results'."
+                },
+                "exclude_words": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Drop offers whose title contains any of these words (case-insensitive) before computing stats."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 20,
+                    "description": "Offers per page (1..50)."
+                },
+                "pages": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "default": 1,
+                    "description": "Pages to fetch (1..10)."
+                },
+                "min_price": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Lower price bound in UAH."
+                },
+                "max_price": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Upper price bound in UAH."
+                },
+                "category_id": {
+                    "type": "integer",
+                    "description": "OLX category id filter."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Offers to skip on the API path (HTML fallback ignores it)."
+                },
+                "currency": {
+                    "type": "string",
+                    "default": "UAH",
+                    "description": "Currency code for prices/stats, e.g. UAH or USD."
+                },
+                "city_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "OLX city id filter (API path only; HTML fallback reports it as unapplied)."
+                },
+                "region_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "OLX region id filter (API path only; HTML fallback reports it as unapplied)."
+                },
+                "sort": {
+                    "type": "string",
+                    "default": "created_at:desc",
+                    "description": "Sort order, e.g. \"created_at:desc\", \"price:asc\"."
+                },
+                "skip_promoted": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Drop promoted (highlighted) offers before computing stats."
+                },
+                "top": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 20,
+                    "default": 5,
+                    "description": "Number of cheapest offers to include in 'top' (0..20; 0 returns an empty 'top' list)."
+                }
+            },
+            "anyOf": [
+                { "required": ["query"] },
+                { "required": ["queries"] }
+            ]
+        }
+    });
     let olx_detail = json!({
         "name": "olx_detail",
         "description": "Fetch one OLX offer's details. Provide the listing URL and/or the offer id. Returns compact fields (default: id, title, price, currency, city, date, url, condition, seller, negotiable, delivery, description); use 'fields' and 'desc_chars' to control the output size.",
@@ -283,7 +376,7 @@ pub fn tools_list() -> Value {
             "required": ["query"]
         }
     });
-    json!({ "tools": [olx_search, olx_detail, olx_details_batch, olx_facets] })
+    json!({ "tools": [olx_search, olx_price_stats, olx_detail, olx_details_batch, olx_facets] })
 }
 
 // ---------------------------------------------------------------------------
@@ -651,6 +744,118 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     Ok(payload)
 }
 
+/// olx_price_stats: same search arguments as olx_search minus 'fields', plus
+/// 'top' (0..20, default 5). Returns price statistics instead of listings.
+/// Single query: {query, returned, source, unapplied_filters, stats}.
+/// Multiple queries: {queries, returned, stats: {total, by_query}, results}.
+fn run_olx_price_stats(args: &Map<String, Value>) -> Result<Value, String> {
+    let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
+    let (queries, used_multi) = parse_queries(args).map_err(|e| invalid(&e))?;
+    let exclude_words = parse_word_list(args, "exclude_words").map_err(|e| invalid(&e))?;
+    if args.contains_key("fields") && !args["fields"].is_null() {
+        return Err(invalid("'fields' is only available in olx_search"));
+    }
+    if args.contains_key("desc_chars") && !args["desc_chars"].is_null() {
+        return Err(invalid("'desc_chars' is only available in olx_detail"));
+    }
+    let top = opt_int_arg(args, "top").map_err(|e| invalid(&e))?.unwrap_or(5);
+    if top < 0 || top > 20 {
+        return Err(invalid("'top' must be between 0 and 20"));
+    }
+    let limit = opt_int_arg(args, "limit").map_err(|e| invalid(&e))?.unwrap_or(20);
+    let pages = opt_int_arg(args, "pages").map_err(|e| invalid(&e))?.unwrap_or(1);
+    let offset = opt_int_arg(args, "offset").map_err(|e| invalid(&e))?.unwrap_or(0);
+    if offset < 0 {
+        return Err(invalid("'offset' must be >= 0"));
+    }
+    let currency = opt_str_arg(args, "currency").map_err(|e| invalid(&e))?
+        .unwrap_or_else(|| "UAH".to_string());
+    let currency = currency.trim().to_uppercase();
+    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(invalid("'currency' must be a 3-letter code, e.g. \"UAH\" or \"USD\""));
+    }
+    let city_id = opt_int_arg(args, "city_id").map_err(|e| invalid(&e))?;
+    if let Some(v) = city_id {
+        if v < 1 {
+            return Err(invalid("'city_id' must be >= 1"));
+        }
+    }
+    let region_id = opt_int_arg(args, "region_id").map_err(|e| invalid(&e))?;
+    if let Some(v) = region_id {
+        if v < 1 {
+            return Err(invalid("'region_id' must be >= 1"));
+        }
+    }
+    let min_price = opt_int_arg(args, "min_price").map_err(|e| invalid(&e))?;
+    let max_price = opt_int_arg(args, "max_price").map_err(|e| invalid(&e))?;
+    let category_id = opt_int_arg(args, "category_id").map_err(|e| invalid(&e))?;
+    let sort = opt_str_arg(args, "sort").map_err(|e| invalid(&e))?.unwrap_or_else(|| DEFAULT_SORT.to_string());
+    let skip_promoted = opt_bool_arg(args, "skip_promoted", false).map_err(|e| invalid(&e))?;
+
+    let mut all_rows: Vec<Row> = Vec::new();
+    let mut results: Vec<Value> = Vec::new();
+    let mut total_returned = 0usize;
+    for q in &queries {
+        let req = SearchRequest {
+            query: q.clone(),
+            exclude_words: exclude_words.clone(),
+            limit,
+            pages,
+            offset,
+            currency: currency.clone(),
+            min_price,
+            max_price,
+            category_id,
+            city_id,
+            region_id,
+            sort: sort.clone(),
+            skip_promoted,
+            timeout: DEFAULT_TIMEOUT_SECS,
+        };
+        match search_olx(&req) {
+            Ok(outcome) => {
+                let stats = price_stats_with_top(&outcome.rows, &currency, top);
+                total_returned += outcome.rows.len();
+                all_rows.extend(outcome.rows.iter().cloned());
+                let mut entry = Map::new();
+                entry.insert("query".into(), json!(q));
+                entry.insert("returned".into(), json!(outcome.rows.len()));
+                entry.insert("source".into(), json!(outcome.source));
+                let unapplied: Vec<Value> = outcome.unapplied_filters.iter().map(|s| json!(s)).collect();
+                entry.insert("unapplied_filters".into(), Value::Array(unapplied));
+                entry.insert("stats".into(), stats);
+                results.push(Value::Object(entry));
+            }
+            Err(e) => {
+                if used_multi {
+                    return Err(olx_error_json(
+                        &e.code,
+                        &format!("query \"{}\": {}", q, e.message),
+                        e.status,
+                    ));
+                }
+                return Err(olx_error_json(&e.code, &e.message, e.status));
+            }
+        }
+    }
+    if used_multi {
+        let mut by_query = Map::new();
+        for (q, entry) in queries.iter().zip(results.iter()) {
+            by_query.insert(q.clone(), entry["stats"].clone());
+        }
+        let mut stats = Map::new();
+        stats.insert("total".into(), price_stats_with_top(&all_rows, &currency, top));
+        stats.insert("by_query".into(), Value::Object(by_query));
+        let mut m = Map::new();
+        m.insert("queries".into(), Value::Array(queries.iter().map(|q| json!(q)).collect()));
+        m.insert("returned".into(), json!(total_returned));
+        m.insert("stats".into(), Value::Object(stats));
+        m.insert("results".into(), Value::Array(results));
+        return Ok(Value::Object(m));
+    }
+    Ok(results.into_iter().next().expect("single query produced a result"))
+}
+
 fn run_olx_detail(args: &Map<String, Value>) -> Result<Value, String> {
     let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
     let url = opt_str_arg(args, "url").map_err(|e| invalid(&e))?;
@@ -894,6 +1099,10 @@ fn dispatch_tools_call(params: &Value, req_id: &Value) -> Result<Value, Value> {
             Ok(payload) => Ok(tool_ok_result(&payload)),
             Err(msg) => Ok(tool_error_result(&msg)),
         },
+        "olx_price_stats" => match run_olx_price_stats(&args_map) {
+            Ok(payload) => Ok(tool_ok_result(&payload)),
+            Err(msg) => Ok(tool_error_result(&msg)),
+        },
         "olx_detail" => match run_olx_detail(&args_map) {
             Ok(payload) => Ok(tool_ok_result(&payload)),
             Err(msg) => Ok(tool_error_result(&msg)),
@@ -963,15 +1172,16 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_four_tools() {
+    fn tools_list_has_five_tools() {
         let resp = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).expect("response");
         let v = parse(&resp);
         let tools = v["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
         assert_eq!(tools[0]["name"], json!("olx_search"));
-        assert_eq!(tools[1]["name"], json!("olx_detail"));
-        assert_eq!(tools[2]["name"], json!("olx_details_batch"));
-        assert_eq!(tools[3]["name"], json!("olx_facets"));
+        assert_eq!(tools[1]["name"], json!("olx_price_stats"));
+        assert_eq!(tools[2]["name"], json!("olx_detail"));
+        assert_eq!(tools[3]["name"], json!("olx_details_batch"));
+        assert_eq!(tools[4]["name"], json!("olx_facets"));
         // olx_search takes either 'query' or 'queries'; facets still require 'query'
         assert!(tools[0]["inputSchema"].get("required").is_none());
         assert_eq!(
@@ -980,13 +1190,23 @@ mod tests {
         );
         assert!(tools[0]["inputSchema"]["properties"].get("queries").is_some());
         assert!(tools[0]["inputSchema"]["properties"].get("exclude_words").is_some());
+        // olx_price_stats: same anyOf, 'top' 0..20 default 5, no fields/desc_chars
+        assert_eq!(
+            tools[1]["inputSchema"]["anyOf"],
+            json!([{"required": ["query"]}, {"required": ["queries"]}])
+        );
+        assert_eq!(tools[1]["inputSchema"]["properties"]["top"]["minimum"], json!(0));
+        assert_eq!(tools[1]["inputSchema"]["properties"]["top"]["maximum"], json!(20));
+        assert_eq!(tools[1]["inputSchema"]["properties"]["top"]["default"], json!(5));
+        assert!(tools[1]["inputSchema"]["properties"].get("fields").is_none());
+        assert!(tools[1]["inputSchema"]["properties"].get("desc_chars").is_none());
         // olx_details_batch requires 'targets', capped at 10 items
-        assert_eq!(tools[2]["inputSchema"]["required"], json!(["targets"]));
-        assert_eq!(tools[2]["inputSchema"]["properties"]["targets"]["maxItems"], json!(10));
-        assert_eq!(tools[2]["inputSchema"]["properties"]["targets"]["minItems"], json!(1));
-        assert!(tools[2]["inputSchema"]["properties"].get("fields").is_some());
-        assert!(tools[2]["inputSchema"]["properties"].get("desc_chars").is_some());
-        assert_eq!(tools[3]["inputSchema"]["required"], json!(["query"]));
+        assert_eq!(tools[3]["inputSchema"]["required"], json!(["targets"]));
+        assert_eq!(tools[3]["inputSchema"]["properties"]["targets"]["maxItems"], json!(10));
+        assert_eq!(tools[3]["inputSchema"]["properties"]["targets"]["minItems"], json!(1));
+        assert!(tools[3]["inputSchema"]["properties"].get("fields").is_some());
+        assert!(tools[3]["inputSchema"]["properties"].get("desc_chars").is_some());
+        assert_eq!(tools[4]["inputSchema"]["required"], json!(["query"]));
     }
 
     #[test]
@@ -1124,6 +1344,17 @@ mod tests {
         assert_invalid_tool_call(38, "olx_search", r#"{"query":"x","currency":"12A"}"#);
         assert_invalid_tool_call(39, "olx_search", r#"{"query":"x","city_id":0}"#);
         assert_invalid_tool_call(40, "olx_search", r#"{"query":"x","region_id":0}"#);
+    }
+
+    #[test]
+    fn price_stats_rejects_invalid_args() {
+        // no network needed: validation fails before any fetch
+        assert_invalid_tool_call(71, "olx_price_stats", r#"{"query":"x","top":-1}"#);
+        assert_invalid_tool_call(72, "olx_price_stats", r#"{"query":"x","top":21}"#);
+        assert_invalid_tool_call(73, "olx_price_stats", r#"{"query":"x","fields":["title"]}"#);
+        assert_invalid_tool_call(74, "olx_price_stats", r#"{"query":"x","desc_chars":100}"#);
+        assert_invalid_tool_call(75, "olx_price_stats", r#"{"query":"x","currency":"US"}"#);
+        assert_invalid_tool_call(76, "olx_price_stats", r#"{}"#); // missing query/queries
     }
 
     #[test]

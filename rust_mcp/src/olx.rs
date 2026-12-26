@@ -1731,6 +1731,173 @@ pub fn drop_excluded(rows: &mut Vec<Row>, words: &[String]) -> usize {
     before - rows.len()
 }
 
+// ---------------------------------------------------------------------------
+// Price statistics (ports compute_price_stats + summary "top" from
+// web_agent_tool.py)
+// ---------------------------------------------------------------------------
+
+/// Python's round(): banker's rounding (round-half-to-even). Rust's f64::round()
+/// rounds halves away from zero, so it must not be used here.
+pub fn py_round(x: f64) -> i64 {
+    let f = x.floor();
+    let frac = x - f;
+    if frac < 0.5 {
+        f as i64
+    } else if frac > 0.5 {
+        f as i64 + 1
+    } else if (f as i64) % 2 == 0 {
+        f as i64
+    } else {
+        f as i64 + 1
+    }
+}
+
+/// Python's statistics.median() on a sorted slice: the middle value, or the
+/// mean of the middle two for even counts.
+fn py_median(sorted: &[i64]) -> f64 {
+    let n = sorted.len();
+    if n % 2 == 0 {
+        (sorted[n / 2 - 1] as f64 + sorted[n / 2] as f64) / 2.0
+    } else {
+        sorted[n / 2] as f64
+    }
+}
+
+/// Python's statistics.quantiles(data, n=4, method="exclusive") on a sorted
+/// slice: m = ld + 1; for each i in 1..n: j = i*m//n clamped to 1..ld-1,
+/// delta = i*m - j*n, cut = (data[j-1]*(n-delta) + data[j]*delta) / n.
+fn py_quantiles_excl(sorted: &[i64], n: usize) -> Vec<f64> {
+    let ld = sorted.len();
+    let m = ld + 1;
+    let mut out = Vec::with_capacity(n - 1);
+    for i in 1..n {
+        let im = i * m;
+        let mut j = im / n;
+        j = j.clamp(1, ld - 1);
+        let delta = im - j * n;
+        let a = sorted[j - 1] as f64;
+        let b = sorted[j] as f64;
+        out.push((a * (n - delta) as f64 + b * delta as f64) / n as f64);
+    }
+    out
+}
+
+/// The row's own currency code, falling back to the query currency when the
+/// row's code is empty (Python's `o.get("cur") or currency`).
+fn effective_currency<'a>(row_cur: &'a str, currency: &'a str) -> &'a str {
+    if row_cur.is_empty() {
+        currency
+    } else {
+        row_cur
+    }
+}
+
+/// Port of compute_price_stats(offers, currency) from web_agent_tool.py:
+/// count/priced/cur plus min/max/avg/median/mid_range when at least one price
+/// is present, and the top-5 category counts. A price counts only when the
+/// row's currency (empty -> query currency) matches the query currency
+/// case-insensitively. avg/median/mid_range use Python's banker's rounding
+/// (py_round). The "cur" field echoes the currency argument as passed.
+pub fn compute_price_stats(rows: &[Row], currency: &str) -> Value {
+    let target = currency.to_uppercase();
+    let mut prices: Vec<i64> = Vec::new();
+    // (key, count) in first-seen order; most_common(5) = count descending with
+    // ties in first-seen order (Python's Counter.most_common).
+    let mut cats_order: Vec<(String, i64)> = Vec::new();
+    for r in rows {
+        // Count cat_id; only hashable scalars (bool/null/array/object skipped).
+        if let Some(v) = &r.cat_id {
+            let key = match v {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) => Some(s.clone()),
+                _ => None,
+            };
+            if let Some(key) = key {
+                if let Some(entry) = cats_order.iter_mut().find(|(k, _)| *k == key) {
+                    entry.1 += 1;
+                } else {
+                    cats_order.push((key, 1));
+                }
+            }
+        }
+        if let Some(p) = r.p {
+            if effective_currency(&r.cur, currency).to_uppercase() == target {
+                prices.push(p);
+            }
+        }
+    }
+    prices.sort();
+    cats_order.sort_by(|a, b| b.1.cmp(&a.1)); // stable: ties keep first-seen order
+    cats_order.truncate(5);
+    let mut cats = Map::new();
+    for (key, count) in &cats_order {
+        cats.insert(key.clone(), json!(count));
+    }
+    if prices.is_empty() {
+        let mut m = Map::new();
+        m.insert("count".into(), json!(rows.len()));
+        m.insert("priced".into(), json!(0));
+        m.insert("cur".into(), json!(currency));
+        m.insert("cats".into(), Value::Object(cats));
+        return Value::Object(m);
+    }
+    let n = prices.len();
+    let last = *prices.last().expect("prices non-empty");
+    let qs = if n >= 4 {
+        py_quantiles_excl(&prices, 4)
+    } else {
+        vec![prices[0] as f64, py_median(&prices), last as f64]
+    };
+    let sum: i64 = prices.iter().sum();
+    let mut m = Map::new();
+    m.insert("count".into(), json!(rows.len()));
+    m.insert("priced".into(), json!(n));
+    m.insert("cur".into(), json!(currency));
+    m.insert("min".into(), json!(prices[0]));
+    m.insert("max".into(), json!(last));
+    m.insert("avg".into(), json!(py_round(sum as f64 / n as f64)));
+    m.insert("median".into(), json!(py_round(py_median(&prices))));
+    m.insert("mid_range".into(), json!([py_round(qs[0]), py_round(qs[2])]));
+    m.insert("cats".into(), Value::Object(cats));
+    Value::Object(m)
+}
+
+/// compute_price_stats plus the summary-mode "top" rows from web_agent_tool.py:
+/// the `top` cheapest rows priced in the query currency, sorted by price
+/// ascending (stable: ties keep original order), each with id/t/p/cur/c/u/code.
+/// `top` <= 0 -> empty array; "cur" falls back to the query currency when a
+/// row's own code is empty.
+pub fn price_stats_with_top(rows: &[Row], currency: &str, top: i64) -> Value {
+    let mut result = compute_price_stats(rows, currency);
+    let mut top_rows: Vec<Value> = Vec::new();
+    if top > 0 {
+        let target = currency.to_uppercase();
+        let mut priced: Vec<&Row> = rows
+            .iter()
+            .filter(|r| {
+                r.p.is_some() && effective_currency(&r.cur, currency).to_uppercase() == target
+            })
+            .collect();
+        priced.sort_by(|a, b| a.p.cmp(&b.p)); // stable: ties keep original order
+        for r in priced.iter().take(top as usize) {
+            let mut m = Map::new();
+            m.insert("id".into(), r.id.clone());
+            m.insert("t".into(), json!(r.t));
+            m.insert("p".into(), json!(r.p));
+            m.insert("cur".into(), json!(effective_currency(&r.cur, currency)));
+            m.insert("c".into(), json!(r.c));
+            m.insert("u".into(), json!(r.u));
+            m.insert("code".into(), json!(r.code));
+            top_rows.push(Value::Object(m));
+        }
+    }
+    result
+        .as_object_mut()
+        .expect("stats result is an object")
+        .insert("top".into(), Value::Array(top_rows));
+    result
+}
+
 /// Search one query: API first, HTML listing fallback on 403/bot-block (page 1 only).
 pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
     // --limit is per page; --pages is capped so a typo cannot turn into a request burst.
