@@ -5,11 +5,12 @@ use serde_json::{json, Value};
 
 use crate::olx::{
     api_search_pairs, classify_api_item_status, classify_missing_listing, compute_has_more,
-    compute_price_stats, drop_excluded, drop_promoted, ensure_listing_data, facet_rows,
+    compute_price_stats, compute_row_warnings, detail_keyword_warnings, drop_excluded,
+    drop_promoted, ensure_listing_data, facet_rows, keyword_warning_hint, keyword_warnings,
     olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
     parse_olx_prerendered_state, pick_offer_item, price_stats_with_top, py_round, resolve_fields,
-    row_to_mcp_fields, synthetic_id, title_matches_any, truncate_desc, Row, DEFAULT_CURRENCY,
-    DEFAULT_SORT,
+    row_to_mcp_fields, synthetic_id, title_matches_any, truncate_desc, Row, RowWarning,
+    DEFAULT_CURRENCY, DEFAULT_SORT,
 };
 
 // ---------------------------------------------------------------------------
@@ -1307,4 +1308,189 @@ fn price_stats_with_top_ordering_ties_cur_fallback_and_cap() {
     let mut expected0 = stats_base.as_object().unwrap().clone();
     expected0.insert("top".into(), json!([]));
     assert_eq!(price_stats_with_top(&rows, "UAH", 0), Value::Object(expected0));
+}
+
+// ---------------------------------------------------------------------------
+// Honest warning hints: keyword scan + row warnings (additive, never filters)
+// ---------------------------------------------------------------------------
+
+/// Row for warnings tests: id/title/price/currency/desc as given, defaults
+/// like test_row elsewhere.
+fn warn_row(id: i64, title: &str, p: Option<i64>, cur: &str, desc: Option<&str>) -> Row {
+    Row {
+        id: json!(id),
+        t: title.to_string(),
+        p,
+        cur: cur.to_string(),
+        c: String::new(),
+        cat_id: None,
+        cond: String::new(),
+        promo: false,
+        biz: false,
+        d: String::new(),
+        u: format!("https://www.olx.ua/uk/obyavlenie/x-ID{}.html", id),
+        code: String::new(),
+        search_url: String::new(),
+        desc: desc.map(|s| s.to_string()),
+        source: None,
+        api_fallback_reason: None,
+        characteristics: Vec::new(),
+        photos: Vec::new(),
+        seller: None,
+        negotiable: None,
+        delivery: None,
+    }
+}
+
+#[test]
+fn keyword_warnings_detects_codes_case_insensitive() {
+    // PARTS: every substring, any case
+    assert_eq!(keyword_warnings("НА ЗАПЧАСТИНИ"), vec!["PARTS"]);
+    assert_eq!(keyword_warnings("продам під розбір"), vec!["PARTS"]);
+    assert_eq!(keyword_warnings("Розбір мотора"), vec!["PARTS"]);
+    // BARTER: both Ukrainian and Russian spellings
+    assert_eq!(keyword_warnings("Обмін можливий"), vec!["BARTER"]);
+    assert_eq!(keyword_warnings("обмен"), vec!["BARTER"]);
+    // PREPAYMENT: all spellings
+    for text in ["Передоплата", "передплата", "попередня оплата", "завдаток", "аванс"] {
+        assert_eq!(keyword_warnings(text), vec!["PREPAYMENT"], "{}", text);
+    }
+    // clean text: no codes
+    assert_eq!(keyword_warnings("Ноутбук Dell у відмінному стані"), Vec::<&str>::new());
+    // multiple hits come back in the fixed order PARTS, BARTER, PREPAYMENT
+    assert_eq!(
+        keyword_warnings("Ноутбук на запчастини, обмін, передоплата"),
+        vec!["PARTS", "BARTER", "PREPAYMENT"]
+    );
+    assert_eq!(
+        keyword_warnings("передоплата, обмін, під розбір"),
+        vec!["PARTS", "BARTER", "PREPAYMENT"],
+        "fixed order regardless of text order"
+    );
+    // dedup: "під розбір" contains "розбір" but PARTS appears once
+    assert_eq!(keyword_warnings("на запчастини під розбір"), vec!["PARTS"]);
+}
+
+#[test]
+fn keyword_warning_hint_covers_known_codes() {
+    for code in ["PARTS", "BARTER", "PREPAYMENT", "PRICE_MUCH_BELOW_MEDIAN"] {
+        assert!(!keyword_warning_hint(code).is_empty(), "hint for {}", code);
+    }
+    assert_eq!(keyword_warning_hint("UNKNOWN"), "", "unknown code -> empty hint");
+}
+
+#[test]
+fn compute_row_warnings_price_threshold() {
+    // 5 priced rows in UAH: [1000, 10000, 11000, 12000, 13000] sorted.
+    // Median 11000 -> threshold 5500: only the 1000 row is flagged.
+    let rows = vec![
+        warn_row(1, "Ноутбук Dell", Some(10000), "UAH", None),
+        warn_row(2, "Ноутбук б/в", Some(1000), "UAH", None),
+        warn_row(3, "Ноутбук Asus", Some(11000), "UAH", None),
+        warn_row(4, "Ноутбук Lenovo", Some(12000), "UAH", None),
+        warn_row(5, "Ноутбук Acer", Some(13000), "UAH", None),
+    ];
+    let warnings = compute_row_warnings(&rows, "UAH");
+    assert_eq!(warnings.len(), 1, "only the below-half row is flagged");
+    assert_eq!(warnings[0].id, json!(2));
+    assert_eq!(warnings[0].code, "PRICE_MUCH_BELOW_MEDIAN");
+    assert_eq!(warnings[0].hint, keyword_warning_hint("PRICE_MUCH_BELOW_MEDIAN"));
+    // exactly at half the median is NOT flagged (strict <)
+    let rows2 = vec![
+        warn_row(1, "A", Some(2000), "UAH", None),
+        warn_row(2, "B", Some(4000), "UAH", None),
+        warn_row(3, "C", Some(6000), "UAH", None),
+        warn_row(4, "D", Some(3000), "UAH", None), // median 3500, half 1750
+    ];
+    assert_eq!(
+        compute_row_warnings(&rows2, "UAH").iter().filter(|w| w.code == "PRICE_MUCH_BELOW_MEDIAN").count(),
+        0
+    );
+    // 2000 < 1750 is false, so nothing fires; add a truly low row to confirm
+    let mut rows3 = rows2.clone();
+    rows3.push(warn_row(5, "E", Some(100), "UAH", None));
+    let w3 = compute_row_warnings(&rows3, "UAH");
+    assert_eq!(w3.len(), 1, "median of 5 sorted [100,2000,3000,4000,6000] is 3000, half 1500");
+    assert_eq!(w3[0].id, json!(5));
+}
+
+#[test]
+fn compute_row_warnings_few_prices_and_mixed_currency() {
+    // fewer than 3 priced rows -> no price warning at all
+    let rows = vec![
+        warn_row(1, "Ноутбук", Some(1000), "UAH", None),
+        warn_row(2, "Ноутбук", Some(2000), "UAH", None),
+        warn_row(3, "Ноутбук", None, "UAH", None),
+    ];
+    assert_eq!(compute_row_warnings(&rows, "UAH"), Vec::<RowWarning>::new());
+    // mixed currency: USD rows are excluded from the median sample and never
+    // flagged, even at a tiny price
+    let rows2 = vec![
+        warn_row(1, "Ноутбук", Some(10000), "UAH", None),
+        warn_row(2, "Ноутбук", Some(11000), "UAH", None),
+        warn_row(3, "Ноутбук", Some(12000), "UAH", None),
+        warn_row(4, "Ноутбук", Some(500), "USD", None), // ignored
+    ];
+    let warnings = compute_row_warnings(&rows2, "UAH");
+    assert!(
+        !warnings.iter().any(|w| w.id == json!(4)),
+        "USD row must be ignored"
+    );
+    // rows with an empty currency fall back to the query currency
+    let rows3 = vec![
+        warn_row(1, "Ноутбук", Some(10000), "", None),
+        warn_row(2, "Ноутбук", Some(11000), "", None),
+        warn_row(3, "Ноутбук", Some(12000), "", None),
+        warn_row(4, "Ноутбук", Some(100), "", None), // empty cur -> UAH sample
+    ];
+    let warnings3 = compute_row_warnings(&rows3, "UAH");
+    assert_eq!(warnings3.len(), 1, "empty-currency rows join the UAH sample");
+    assert_eq!(warnings3[0].id, json!(4));
+    // empty row list -> no warnings
+    assert_eq!(compute_row_warnings(&[], "UAH"), Vec::<RowWarning>::new());
+}
+
+#[test]
+fn compute_row_warnings_keywords_and_order() {
+    let rows = vec![
+        warn_row(1, "Ноутбук Dell", Some(10000), "UAH", None),
+        warn_row(2, "Ноутбук б/в", Some(1000), "UAH", None), // PRICE only
+        warn_row(3, "Ноутбук Asus", Some(11000), "UAH", None),
+        warn_row(4, "Двигун на запчастини", Some(12000), "UAH", Some("Продаю на запчастини, обмін можливий")),
+        warn_row(5, "Ноутбук Acer", Some(13000), "UAH", None),
+    ];
+    let before: Vec<Value> = rows.iter().map(|r| r.to_json()).collect();
+    let warnings = compute_row_warnings(&rows, "UAH");
+    // original row order preserved: row 2 (price) before row 4 (keywords);
+    // within a row PRICE_MUCH_BELOW_MEDIAN precedes keyword codes
+    let ids: Vec<Value> = warnings.iter().map(|w| w.id.clone()).collect();
+    assert_eq!(ids, vec![json!(2), json!(4), json!(4)]);
+    assert_eq!(warnings[0].code, "PRICE_MUCH_BELOW_MEDIAN");
+    assert_eq!(warnings[1].code, "PARTS");
+    assert_eq!(warnings[2].code, "BARTER");
+    // rows are never modified by warning computation
+    let after: Vec<Value> = rows.iter().map(|r| r.to_json()).collect();
+    assert_eq!(before, after, "compute_row_warnings must not touch rows");
+    // a row that is both far below median and keyword-flagged: PRICE first
+    let rows2 = vec![
+        warn_row(1, "Ноутбук", Some(10000), "UAH", None),
+        warn_row(2, "Ноутбук", Some(11000), "UAH", None),
+        warn_row(3, "Ноутбук", Some(12000), "UAH", None),
+        warn_row(4, "Дешевий на запчастини", Some(500), "UAH", None),
+    ];
+    let warnings2 = compute_row_warnings(&rows2, "UAH");
+    assert_eq!(warnings2.len(), 2, "one row, two codes");
+    assert_eq!(warnings2[0].code, "PRICE_MUCH_BELOW_MEDIAN");
+    assert_eq!(warnings2[1].code, "PARTS");
+}
+
+#[test]
+fn detail_keyword_warnings_from_title_and_desc() {
+    let clean = warn_row(1, "Ноутбук Dell", Some(100), "UAH", Some("Відмінний стан"));
+    assert_eq!(detail_keyword_warnings(&clean), Vec::<&str>::new());
+    let flagged = warn_row(2, "Ноутбук на запчастини", Some(100), "UAH", Some("Обмін можливий, передоплата"));
+    assert_eq!(detail_keyword_warnings(&flagged), vec!["PARTS", "BARTER", "PREPAYMENT"]);
+    // title-only match (desc None)
+    let title_only = warn_row(3, "Продам під розбір", None, "UAH", None);
+    assert_eq!(detail_keyword_warnings(&title_only), vec!["PARTS"]);
 }

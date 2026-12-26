@@ -11,7 +11,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::olx::{
-    price_stats_with_top, resolve_fields, row_to_mcp_fields, Row, SearchOutcome, SearchRequest,
+    compute_row_warnings, detail_keyword_warnings, keyword_warning_hint, price_stats_with_top,
+    resolve_fields, row_to_mcp_fields, Row, RowWarning, SearchOutcome, SearchRequest,
     detail_olx, olx_facets, search_olx, ALLOWED_FIELDS, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
     DetailOutcome,
 };
@@ -32,6 +33,9 @@ pub const INTERNAL_ERROR: i64 = -32603;
 const DETAIL_MAX_DESC_CHARS: usize = 400;
 // Upper bound accepted from the caller for 'desc_chars'.
 const DETAIL_DESC_CHARS_MAX: i64 = 4000;
+// Maximum number of warning entries emitted per search response (token
+// economy); 'warnings_total' always carries the full count.
+const WARNINGS_CAP: usize = 20;
 
 // ---------------------------------------------------------------------------
 // Response builders
@@ -111,7 +115,7 @@ fn tool_ok_result(payload: &Value) -> Value {
 pub fn tools_list() -> Value {
     let olx_search = json!({
         "name": "olx_search",
-        "description": "Search OLX.ua listings by keyword. Use 'query' for one keyword or 'queries' for up to 10 in one call (returns a 'results' array); 'exclude_words' drops offers whose title contains any listed word (removed counts appear in 'filtered'). Returns compact offer rows with default fields id, title, price, city, url (use 'fields' to request others). Uses the OLX JSON API with an HTML fallback when the API blocks the request.",
+        "description": "Search OLX.ua listings by keyword. Use 'query' for one keyword or 'queries' for up to 10 in one call (returns a 'results' array); 'exclude_words' drops offers whose title contains any listed word (removed counts appear in 'filtered'). Returns compact offer rows with default fields id, title, price, city, url (use 'fields' to request others). Each response also carries additive 'warnings' hints (rows far below the sample median price, spare-parts/dismantling, barter or prepayment mentions; multi-query responses merge them top-level with a 'query' key, capped at 20 with 'warnings_total') — hints never filter rows. Uses the OLX JSON API with an HTML fallback when the API blocks the request.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -295,7 +299,7 @@ pub fn tools_list() -> Value {
     });
     let olx_detail = json!({
         "name": "olx_detail",
-        "description": "Fetch one OLX offer's details. Provide the listing URL and/or the offer id. Returns compact fields (default: id, title, price, currency, city, date, url, status, condition, seller, negotiable, delivery, description) plus a 'status' field: active, removed or not_found. Use 'fields' and 'desc_chars' to control the output size.",
+        "description": "Fetch one OLX offer's details. Provide the listing URL and/or the offer id. Returns compact fields (default: id, title, price, currency, city, date, url, status, condition, seller, negotiable, delivery, description) plus a 'status' field: active, removed or not_found, and additive 'warnings' hints (spare-parts/dismantling, barter or prepayment mentions in title/description) — hints only, never filters. Use 'fields' and 'desc_chars' to control the output size.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -624,9 +628,52 @@ fn parse_detail_target(v: &Value) -> Result<DetailTarget, String> {
 // Tool implementations
 // ---------------------------------------------------------------------------
 
+/// JSON entry for one row warning: id/code/hint, plus a "query" key when the
+/// warning came from a named query (multi-query merged list).
+fn warning_entry_json(w: &RowWarning, query: Option<&str>) -> Value {
+    let mut m = Map::new();
+    if let Some(q) = query {
+        m.insert("query".into(), json!(q));
+    }
+    m.insert("id".into(), w.id.clone());
+    m.insert("code".into(), json!(w.code));
+    m.insert("hint".into(), json!(w.hint));
+    Value::Object(m)
+}
+
+/// Fold per-query search payloads' warnings into one merged, query-tagged list
+/// for the multi-query response: every entry gains a "query" key, the merged
+/// array is capped at `cap`, and the returned total is the full count across
+/// all queries (before the cap). Payload keys are left untouched — the caller
+/// decides whether to strip them.
+fn merge_warning_entries(per_query: &[(String, Value)], cap: usize) -> (Vec<Value>, usize) {
+    let mut out: Vec<Value> = Vec::new();
+    let mut total = 0usize;
+    for (q, payload) in per_query {
+        total += payload.get("warnings_total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        if let Some(arr) = payload.get("warnings").and_then(|v| v.as_array()) {
+            for w in arr {
+                if out.len() >= cap {
+                    break;
+                }
+                if let Value::Object(mo) = w {
+                    let mut entry = mo.clone();
+                    entry.insert("query".into(), json!(q));
+                    out.push(Value::Object(entry));
+                }
+            }
+        }
+    }
+    (out, total)
+}
+
 /// Build the success payload for one search outcome. With `query` set, the
 /// payload also carries the queried keyword (multi-query 'results' entries).
-fn search_result_payload(query: &str, outcome: &SearchOutcome, fields: &[String]) -> Value {
+/// Warnings are additive honest hints (price far below the sample median,
+/// spare parts/dismantling, barter, prepayment mentions) — the 'warnings'
+/// array is capped at WARNINGS_CAP entries, 'warnings_total' is the full
+/// count; rows are never removed because of them.
+fn search_result_payload(query: &str, outcome: &SearchOutcome, fields: &[String], currency: &str) -> Value {
     let mut m = Map::new();
     m.insert("total_available".into(), outcome.total_available.map(|v| json!(v)).unwrap_or(Value::Null));
     m.insert("fetched".into(), json!(outcome.fetched));
@@ -643,6 +690,10 @@ fn search_result_payload(query: &str, outcome: &SearchOutcome, fields: &[String]
     m.insert("has_more".into(), json!(outcome.has_more));
     let unapplied: Vec<Value> = outcome.unapplied_filters.iter().map(|s| json!(s)).collect();
     m.insert("unapplied_filters".into(), Value::Array(unapplied));
+    let warnings = compute_row_warnings(&outcome.rows, currency);
+    let entries: Vec<Value> = warnings.iter().take(WARNINGS_CAP).map(|w| warning_entry_json(w, None)).collect();
+    m.insert("warnings".into(), Value::Array(entries));
+    m.insert("warnings_total".into(), json!(warnings.len()));
     m.insert("query".into(), json!(query));
     Value::Object(m)
 }
@@ -692,6 +743,7 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     let resolved_fields = resolve_fields(fields.as_deref(), false);
 
     let mut results: Vec<Value> = Vec::new();
+    let mut per_query_warnings: Vec<(String, Value)> = Vec::new();
     let mut total_returned = 0usize;
     let mut total_filtered = 0usize;
     for q in &queries {
@@ -713,9 +765,12 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
         };
         match search_olx(&req) {
             Ok(outcome) => {
-                let payload = search_result_payload(q, &outcome, &resolved_fields);
+                let payload = search_result_payload(q, &outcome, &resolved_fields, &currency);
                 total_returned += payload["returned"].as_u64().unwrap_or(0) as usize;
                 total_filtered += payload["filtered"].as_u64().unwrap_or(0) as usize;
+                if used_multi {
+                    per_query_warnings.push((q.clone(), payload.clone()));
+                }
                 results.push(payload);
             }
             Err(e) => {
@@ -735,9 +790,13 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
         m.insert("results".into(), Value::Array(results));
         m.insert("returned".into(), json!(total_returned));
         m.insert("filtered".into(), json!(total_filtered));
+        let (merged, warnings_total) = merge_warning_entries(&per_query_warnings, WARNINGS_CAP);
+        m.insert("warnings".into(), Value::Array(merged));
+        m.insert("warnings_total".into(), json!(warnings_total));
         return Ok(Value::Object(m));
     }
-    // Single query: keep today's response shape (no per-query "query" key).
+    // Single query: keep today's response shape (no per-query "query" key);
+    // its per-result "warnings"/"warnings_total" stay as they are.
     let mut payload = results.into_iter().next().expect("single query produced a result");
     if let Value::Object(map) = &mut payload {
         map.remove("query");
@@ -891,6 +950,8 @@ fn detail_payload(
                     m.insert("title".into(), json!(r.t));
                 }
             }
+            // Additive hint slot; removed listings carry no warning entries.
+            m.insert("warnings".into(), Value::Array(Vec::new()));
             Value::Object(m)
         }
         "not_found" => {
@@ -898,6 +959,7 @@ fn detail_payload(
             m.insert("status".into(), json!("not_found"));
             m.insert("id".into(), id.map(|v| json!(v)).unwrap_or(Value::Null));
             m.insert("url".into(), url.map(|v| json!(v)).unwrap_or(Value::Null));
+            m.insert("warnings".into(), Value::Array(Vec::new()));
             Value::Object(m)
         }
         _ => {
@@ -908,6 +970,16 @@ fn detail_payload(
             };
             if let Some(m) = obj.as_object_mut() {
                 m.insert("status".into(), json!("active"));
+                // Additive keyword hints (spare parts/dismantling, barter,
+                // prepayment) from title + description; empty when none match.
+                let warns: Vec<Value> = match &outcome.row {
+                    Some(row) => detail_keyword_warnings(row)
+                        .into_iter()
+                        .map(|code| json!({"code": code, "hint": keyword_warning_hint(code)}))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                m.insert("warnings".into(), Value::Array(warns));
             }
             obj
         }
@@ -1506,6 +1578,8 @@ mod tests {
         assert_eq!(payload["title"], json!("Laptop Dell"));
         assert_eq!(payload["price"], json!(25000));
         assert!(payload.get("url").is_none(), "only requested fields plus status");
+        // no keyword matches in "Laptop Dell" / "Excellent laptop"
+        assert_eq!(payload["warnings"], json!([]), "empty warnings array for clean rows");
     }
 
     #[test]
@@ -1531,6 +1605,7 @@ mod tests {
                 "id": 111,
                 "url": url,
                 "title": "Laptop Dell",
+                "warnings": [],
             })
         );
         assert!(payload.get("price").is_none(), "no invented price");
@@ -1556,11 +1631,15 @@ mod tests {
                 "status": "removed",
                 "id": 999,
                 "url": "https://www.olx.ua/uk/obyavlenie/x-ID2.html",
+                "warnings": [],
             })
         );
         // Nothing known -> nulls, no title
         let payload2 = detail_payload(&outcome, &[], 0, None, None);
-        assert_eq!(payload2, json!({"status": "removed", "id": null, "url": null}));
+        assert_eq!(
+            payload2,
+            json!({"status": "removed", "id": null, "url": null, "warnings": []})
+        );
     }
 
     #[test]
@@ -1582,10 +1661,143 @@ mod tests {
                 "status": "not_found",
                 "id": 42,
                 "url": "https://www.olx.ua/uk/obyavlenie/x-ID3.html",
+                "warnings": [],
             })
         );
         let payload2 = detail_payload(&outcome, &[], 0, None, None);
-        assert_eq!(payload2, json!({"status": "not_found", "id": null, "url": null}));
+        assert_eq!(
+            payload2,
+            json!({"status": "not_found", "id": null, "url": null, "warnings": []})
+        );
+    }
+
+    /// Minimal search Row for warnings tests.
+    fn warn_row(id: i64, title: &str, price: Option<i64>, desc: Option<&str>) -> Row {
+        Row {
+            id: json!(id),
+            t: title.to_string(),
+            p: price,
+            cur: "UAH".to_string(),
+            c: String::new(),
+            cat_id: None,
+            cond: String::new(),
+            promo: false,
+            biz: false,
+            d: String::new(),
+            u: String::new(),
+            code: String::new(),
+            search_url: String::new(),
+            desc: desc.map(|s| s.to_string()),
+            source: Some("api".to_string()),
+            api_fallback_reason: None,
+            characteristics: Vec::new(),
+            photos: Vec::new(),
+            seller: None,
+            negotiable: None,
+            delivery: None,
+        }
+    }
+
+    #[test]
+    fn search_result_payload_includes_warnings_and_total() {
+        // prices [1000, 10000, 11000, 12000, 13000] -> median 11000, threshold
+        // 5500: only the 1000 row is PRICE_MUCH_BELOW_MEDIAN; the "на
+        // запчастини" title adds PARTS.
+        let outcome = SearchOutcome {
+            total_available: Some(5),
+            fetched: 5,
+            pages_fetched: 1,
+            rows: vec![
+                warn_row(1, "Ноутбук", Some(1000), None),
+                warn_row(2, "Двигун на запчастини", Some(10000), None),
+                warn_row(3, "Ноутбук Asus", Some(11000), None),
+                warn_row(4, "Ноутбук Lenovo", Some(12000), None),
+                warn_row(5, "Ноутбук Acer", Some(13000), None),
+            ],
+            source: "api".to_string(),
+            filtered: 0,
+            has_more: false,
+            unapplied_filters: vec![],
+        };
+        let payload = search_result_payload("laptop", &outcome, &[], "UAH");
+        assert_eq!(payload["warnings_total"], json!(2));
+        assert_eq!(
+            payload["warnings"],
+            json!([
+                {"id": 1, "code": "PRICE_MUCH_BELOW_MEDIAN",
+                 "hint": "Price is less than half the sample median; check condition, completeness or scam risk before contacting."},
+                {"id": 2, "code": "PARTS",
+                 "hint": "Mentions spare parts or dismantling; may be a non-working item — ask before buying."},
+            ])
+        );
+        // warnings are hints only: all five rows are still returned
+        assert_eq!(payload["returned"], json!(5));
+        assert_eq!(payload["query"], json!("laptop"));
+    }
+
+    #[test]
+    fn merge_warning_entries_tags_query_and_caps() {
+        let pa = json!({
+            "warnings": [{"id": 1, "code": "PARTS", "hint": "h"}, {"id": 2, "code": "BARTER", "hint": "h"}],
+            "warnings_total": 3,
+        });
+        let pb = json!({
+            "warnings": [{"id": 3, "code": "PREPAYMENT", "hint": "h"}],
+            "warnings_total": 1,
+        });
+        // cap 2: only the first two entries survive, each tagged with its query
+        let (merged, total) = merge_warning_entries(
+            &[("a".to_string(), pa.clone()), ("b".to_string(), pb.clone())],
+            2,
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["query"], json!("a"));
+        assert_eq!(merged[0]["code"], json!("PARTS"));
+        assert_eq!(merged[1]["query"], json!("a"));
+        assert_eq!(merged[1]["code"], json!("BARTER"));
+        // total is the full count across queries, before the cap
+        assert_eq!(total, 4);
+
+        // no cap pressure: everything is merged and tagged
+        let (merged2, total2) = merge_warning_entries(
+            &[("a".to_string(), pa.clone()), ("b".to_string(), pb.clone())],
+            20,
+        );
+        assert_eq!(merged2.len(), 3);
+        assert_eq!(merged2[2]["query"], json!("b"));
+        assert_eq!(merged2[2]["code"], json!("PREPAYMENT"));
+        assert_eq!(total2, 4);
+    }
+
+    #[test]
+    fn detail_payload_active_includes_keyword_warnings() {
+        let url = "https://www.olx.ua/uk/obyavlenie/x-ID4.html";
+        let outcome = DetailOutcome {
+            status: "active".to_string(),
+            row: Some(warn_row(
+                444,
+                "Ноутбук на запчастини",
+                Some(25000),
+                Some("Обмін можливий"),
+            )),
+        };
+        let payload = detail_payload(
+            &outcome,
+            &crate::olx::resolve_fields(None, true),
+            400,
+            Some(444),
+            Some(url),
+        );
+        assert_eq!(payload["status"], json!("active"));
+        assert_eq!(
+            payload["warnings"],
+            json!([
+                {"code": "PARTS",
+                 "hint": "Mentions spare parts or dismantling; may be a non-working item — ask before buying."},
+                {"code": "BARTER",
+                 "hint": "Mentions barter/exchange; the seller may not accept a cash sale."},
+            ])
+        );
     }
 
     #[test]

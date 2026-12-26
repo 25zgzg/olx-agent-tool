@@ -1901,6 +1901,107 @@ pub fn price_stats_with_top(rows: &[Row], currency: &str, top: i64) -> Value {
     result
 }
 
+// ---------------------------------------------------------------------------
+// Honest warning hints (additive: rows are never filtered or removed)
+// ---------------------------------------------------------------------------
+
+/// Case-insensitive keyword scan over text (title + description). Returns
+/// codes deduped in fixed order PARTS, BARTER, PREPAYMENT. These are hints for
+/// the calling agent — matching rows must never be dropped because of them.
+pub fn keyword_warnings(text: &str) -> Vec<&'static str> {
+    let lower = text.to_lowercase();
+    let mut codes: Vec<&'static str> = Vec::new();
+    if ["на запчастини", "під розбір", "розбір"].iter().any(|w| lower.contains(w)) {
+        codes.push("PARTS");
+    }
+    if lower.contains("обмін") || lower.contains("обмен") {
+        codes.push("BARTER");
+    }
+    if ["передоплата", "передплата", "попередня оплата", "завдаток", "аванс"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        codes.push("PREPAYMENT");
+    }
+    codes
+}
+
+/// Human-readable hint for a warning code; empty string for unknown codes.
+pub fn keyword_warning_hint(code: &str) -> &'static str {
+    match code {
+        "PARTS" => "Mentions spare parts or dismantling; may be a non-working item — ask before buying.",
+        "BARTER" => "Mentions barter/exchange; the seller may not accept a cash sale.",
+        "PREPAYMENT" => "Mentions prepayment/deposit; risk of scam — prefer cash on inspection or cash on delivery.",
+        "PRICE_MUCH_BELOW_MEDIAN" => "Price is less than half the sample median; check condition, completeness or scam risk before contacting.",
+        _ => "",
+    }
+}
+
+/// One warning attached to a search row: the row id, the code, and its hint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowWarning {
+    pub id: Value,
+    pub code: &'static str,
+    pub hint: &'static str,
+}
+
+/// Whether a row is priced in the query currency: the row's own code (trimmed,
+/// uppercased), falling back to the query currency when empty.
+fn row_in_target_currency(row_cur: &str, currency: &str, target: &str) -> bool {
+    let trimmed = row_cur.trim();
+    let effective = if trimmed.is_empty() { currency.trim() } else { trimmed };
+    effective.to_uppercase() == target
+}
+
+/// Build additive warnings for search rows (never used to filter rows). The
+/// price rule needs at least 3 rows priced in the query currency; a row is
+/// flagged PRICE_MUCH_BELOW_MEDIAN when its price is positive and below half
+/// the sorted median of that sample. Keyword warnings come from title +
+/// (optional) description. Within a row, PRICE_MUCH_BELOW_MEDIAN is listed
+/// first, then keyword codes in their fixed order; rows without warnings are
+/// skipped and the original row order is preserved.
+pub fn compute_row_warnings(rows: &[Row], currency: &str) -> Vec<RowWarning> {
+    let target = currency.trim().to_uppercase();
+    let mut prices: Vec<i64> = Vec::new();
+    for r in rows {
+        if let Some(p) = r.p {
+            if row_in_target_currency(&r.cur, currency, &target) {
+                prices.push(p);
+            }
+        }
+    }
+    prices.sort();
+    let median: Option<f64> = if prices.len() >= 3 { Some(py_median(&prices)) } else { None };
+    let mut out: Vec<RowWarning> = Vec::new();
+    for r in rows {
+        let text = format!("{}\n{}", r.t, r.desc.as_deref().unwrap_or(""));
+        let mut codes: Vec<&'static str> = Vec::new();
+        if let Some(m) = median {
+            if let Some(p) = r.p {
+                if row_in_target_currency(&r.cur, currency, &target) && p > 0 && (p as f64) < 0.5 * m {
+                    codes.push("PRICE_MUCH_BELOW_MEDIAN");
+                }
+            }
+        }
+        codes.extend(keyword_warnings(&text));
+        for code in codes {
+            out.push(RowWarning {
+                id: r.id.clone(),
+                code,
+                hint: keyword_warning_hint(code),
+            });
+        }
+    }
+    out
+}
+
+/// Keyword warnings for one detail row (title + description). Same codes and
+/// order as keyword_warnings; feeds the detail payload's additive 'warnings'.
+pub fn detail_keyword_warnings(row: &Row) -> Vec<&'static str> {
+    let text = format!("{}\n{}", row.t, row.desc.as_deref().unwrap_or(""));
+    keyword_warnings(&text)
+}
+
 /// Search one query: API first, HTML listing fallback on 403/bot-block (page 1 only).
 pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
     // --limit is per page; --pages is capped so a typo cannot turn into a request burst.
