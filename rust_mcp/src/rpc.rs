@@ -55,10 +55,10 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     Value::Object(m)
 }
 
-/// Structured tool-error JSON: code, message, retryable, hint (+ status when known).
-/// retryable/hint come from crate::olx::error_hint so the agent can decide
-/// whether to retry the same request or change the arguments.
-fn olx_error_json(code: &str, message: &str, status: Option<u16>) -> String {
+/// Structured tool-error object: code, message, retryable, hint (+ status when
+/// known). retryable/hint come from crate::olx::error_hint so the agent can
+/// decide whether to retry the same request or change the arguments.
+fn error_value(code: &str, message: &str, status: Option<u16>) -> Value {
     let (retryable, hint) = crate::olx::error_hint(code);
     let mut m = Map::new();
     m.insert("code".into(), json!(code));
@@ -68,7 +68,13 @@ fn olx_error_json(code: &str, message: &str, status: Option<u16>) -> String {
     if let Some(s) = status {
         m.insert("status".into(), json!(s));
     }
-    serde_json::to_string(&Value::Object(m)).unwrap_or_else(|_| "{}".to_string())
+    Value::Object(m)
+}
+
+/// Structured tool-error JSON: code, message, retryable, hint (+ status when known).
+fn olx_error_json(code: &str, message: &str, status: Option<u16>) -> String {
+    serde_json::to_string(&error_value(code, message, status))
+        .unwrap_or_else(|_| "{}".to_string())
 }
 
 fn tool_error_result(message: &str) -> Value {
@@ -227,6 +233,35 @@ pub fn tools_list() -> Value {
             ]
         }
     });
+    let olx_details_batch = json!({
+        "name": "olx_details_batch",
+        "description": "Fetch details for up to 10 OLX offers (ids or URLs) in one call. Per-item errors are returned inside results; the batch does not fail if one target fails.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "targets": {
+                    "type": "array",
+                    "items": { "anyOf": [ { "type": "string" }, { "type": "integer" } ] },
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "description": "Offer ids (numeric or numeric string) or OLX listing URLs (http/https, host olx.ua or *.olx.ua). 1..10 items."
+                },
+                "fields": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, description, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery. Also accepts a comma-separated string. Default: id, title, price, currency, city, date, url, condition, seller, negotiable, delivery, description."
+                },
+                "desc_chars": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4000,
+                    "default": 400,
+                    "description": "Max description characters (0 = unlimited)."
+                }
+            },
+            "required": ["targets"]
+        }
+    });
     let olx_facets = json!({
         "name": "olx_facets",
         "description": "Find OLX.ua category ids for a keyword query (top categories by number of matching offers). Use the returned cat_id as category_id in olx_search.",
@@ -248,7 +283,7 @@ pub fn tools_list() -> Value {
             "required": ["query"]
         }
     });
-    json!({ "tools": [olx_search, olx_detail, olx_facets] })
+    json!({ "tools": [olx_search, olx_detail, olx_details_batch, olx_facets] })
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +459,74 @@ fn parse_queries(args: &Map<String, Value>) -> Result<(Vec<String>, bool), Strin
 }
 
 // ---------------------------------------------------------------------------
+// olx_details_batch argument parsing (pure helpers, offline-testable)
+// ---------------------------------------------------------------------------
+
+/// One olx_details_batch target after parsing: an offer id or a listing URL.
+#[derive(Debug, PartialEq, Eq)]
+enum DetailTarget {
+    Id(i64),
+    Url(String),
+}
+
+/// Validate the 'targets' argument shape: must be a non-empty array of at most
+/// 10 items. The items themselves are validated per item by parse_detail_target.
+fn parse_detail_targets(args: &Map<String, Value>) -> Result<Vec<Value>, String> {
+    match args.get("targets") {
+        None | Some(Value::Null) => Err("Missing required argument 'targets'".to_string()),
+        Some(Value::Array(a)) => {
+            if a.is_empty() {
+                return Err("'targets' must contain at least 1 target".to_string());
+            }
+            if a.len() > 10 {
+                return Err("'targets' supports at most 10 targets".to_string());
+            }
+            Ok(a.clone())
+        }
+        Some(_) => Err("'targets' must be an array of strings or integers".to_string()),
+    }
+}
+
+/// Parse one target value into an offer id or a listing URL (pure: no network).
+/// - strings starting with http:// or https:// (case-insensitive) are URLs and
+///   must pass is_olx_url, like olx_detail's 'url';
+/// - otherwise the value must be a numeric offer id >= 1: an ASCII-digit string
+///   (trimmed) or an integer JSON number (not a bool). Overflow is rejected;
+/// - anything else is invalid input.
+fn parse_detail_target(v: &Value) -> Result<DetailTarget, String> {
+    const BAD_TARGET: &str = "target must be a numeric offer id or an http(s) URL";
+    match v {
+        Value::String(raw) => {
+            let t = raw.trim();
+            let lower = t.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                if !is_olx_url(t) {
+                    return Err(format!(
+                        "Invalid URL '{}': only http/https URLs on olx.ua or *.olx.ua are allowed",
+                        t
+                    ));
+                }
+                return Ok(DetailTarget::Url(t.to_string()));
+            }
+            if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+                return Err(BAD_TARGET.to_string());
+            }
+            match t.parse::<i64>() {
+                Ok(id) if id >= 1 => Ok(DetailTarget::Id(id)),
+                Ok(_) => Err("'id' must be >= 1".to_string()),
+                Err(_) => Err(format!("Target '{}' is not a valid integer", t)),
+            }
+        }
+        // integer JSON numbers only; bools are a separate variant, floats fail is_i64
+        Value::Number(n) if n.is_i64() => match n.as_i64() {
+            Some(id) if id >= 1 => Ok(DetailTarget::Id(id)),
+            _ => Err("'id' must be >= 1".to_string()),
+        },
+        _ => Err(BAD_TARGET.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tool implementations
 // ---------------------------------------------------------------------------
 
@@ -576,6 +679,69 @@ fn run_olx_detail(args: &Map<String, Value>) -> Result<Value, String> {
         Ok(row) => Ok(row_to_mcp_fields(&row, &resolved_fields, desc_chars as usize)),
         Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
     }
+}
+
+/// Fetch one batch target and build its per-item result entry (ok/item on
+/// success, ok:false/error on fetch failure). Never aborts the batch caller.
+fn batch_detail_entry(
+    target: &Value,
+    id: Option<i64>,
+    url: Option<&str>,
+    fields: &[String],
+    desc_chars: usize,
+) -> (Value, bool) {
+    match detail_olx(id, url, desc_chars, DEFAULT_TIMEOUT_SECS) {
+        Ok(row) => (
+            json!({"target": target.clone(), "ok": true, "item": row_to_mcp_fields(&row, fields, desc_chars)}),
+            true,
+        ),
+        Err(e) => (
+            json!({"target": target.clone(), "ok": false, "error": error_value(&e.code, &e.message, e.status)}),
+            false,
+        ),
+    }
+}
+
+/// olx_details_batch: fetch details for up to 10 targets sequentially. All
+/// arguments are validated up front; per-target failures (bad target value,
+/// fetch/parse errors) are reported inside 'results' without stopping the loop.
+fn run_olx_details_batch(args: &Map<String, Value>) -> Result<Value, String> {
+    let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
+    let raw_targets = parse_detail_targets(args).map_err(|e| invalid(&e))?;
+    let fields = parse_fields_arg(args).map_err(|e| invalid(&e))?;
+    let desc_chars = opt_int_arg(args, "desc_chars").map_err(|e| invalid(&e))?
+        .unwrap_or(DETAIL_MAX_DESC_CHARS as i64);
+    if desc_chars < 0 || desc_chars > DETAIL_DESC_CHARS_MAX {
+        return Err(invalid("'desc_chars' must be between 0 and 4000 (0 = unlimited)"));
+    }
+    let resolved_fields = resolve_fields(fields.as_deref(), true);
+
+    let mut results: Vec<Value> = Vec::new();
+    let mut ok_count = 0usize;
+    let mut failed_count = 0usize;
+    for target in &raw_targets {
+        let (entry, ok) = match parse_detail_target(target) {
+            Ok(DetailTarget::Id(id)) => batch_detail_entry(target, Some(id), None, &resolved_fields, desc_chars as usize),
+            Ok(DetailTarget::Url(url)) => batch_detail_entry(target, None, Some(&url), &resolved_fields, desc_chars as usize),
+            Err(msg) => (
+                json!({"target": target.clone(), "ok": false, "error": error_value("INVALID_INPUT", &msg, None)}),
+                false,
+            ),
+        };
+        if ok {
+            ok_count += 1;
+        } else {
+            failed_count += 1;
+        }
+        results.push(entry);
+    }
+
+    let mut m = Map::new();
+    m.insert("count".into(), json!(raw_targets.len()));
+    m.insert("ok".into(), json!(ok_count));
+    m.insert("failed".into(), json!(failed_count));
+    m.insert("results".into(), Value::Array(results));
+    Ok(Value::Object(m))
 }
 
 fn run_olx_facets(args: &Map<String, Value>) -> Result<Value, String> {
@@ -732,6 +898,10 @@ fn dispatch_tools_call(params: &Value, req_id: &Value) -> Result<Value, Value> {
             Ok(payload) => Ok(tool_ok_result(&payload)),
             Err(msg) => Ok(tool_error_result(&msg)),
         },
+        "olx_details_batch" => match run_olx_details_batch(&args_map) {
+            Ok(payload) => Ok(tool_ok_result(&payload)),
+            Err(msg) => Ok(tool_error_result(&msg)),
+        },
         "olx_facets" => match run_olx_facets(&args_map) {
             Ok(payload) => Ok(tool_ok_result(&payload)),
             Err(msg) => Ok(tool_error_result(&msg)),
@@ -793,14 +963,15 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_three_tools() {
+    fn tools_list_has_four_tools() {
         let resp = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).expect("response");
         let v = parse(&resp);
         let tools = v["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
         assert_eq!(tools[0]["name"], json!("olx_search"));
         assert_eq!(tools[1]["name"], json!("olx_detail"));
-        assert_eq!(tools[2]["name"], json!("olx_facets"));
+        assert_eq!(tools[2]["name"], json!("olx_details_batch"));
+        assert_eq!(tools[3]["name"], json!("olx_facets"));
         // olx_search takes either 'query' or 'queries'; facets still require 'query'
         assert!(tools[0]["inputSchema"].get("required").is_none());
         assert_eq!(
@@ -809,7 +980,13 @@ mod tests {
         );
         assert!(tools[0]["inputSchema"]["properties"].get("queries").is_some());
         assert!(tools[0]["inputSchema"]["properties"].get("exclude_words").is_some());
-        assert_eq!(tools[2]["inputSchema"]["required"], json!(["query"]));
+        // olx_details_batch requires 'targets', capped at 10 items
+        assert_eq!(tools[2]["inputSchema"]["required"], json!(["targets"]));
+        assert_eq!(tools[2]["inputSchema"]["properties"]["targets"]["maxItems"], json!(10));
+        assert_eq!(tools[2]["inputSchema"]["properties"]["targets"]["minItems"], json!(1));
+        assert!(tools[2]["inputSchema"]["properties"].get("fields").is_some());
+        assert!(tools[2]["inputSchema"]["properties"].get("desc_chars").is_some());
+        assert_eq!(tools[3]["inputSchema"]["required"], json!(["query"]));
     }
 
     #[test]
@@ -1013,6 +1190,98 @@ mod tests {
         .expect("response");
         let v = parse(&resp);
         assert_eq!(v["result"]["isError"], json!(true));
+    }
+
+    #[test]
+    fn details_batch_invalid_targets_shape_gives_tool_error() {
+        // no network needed: shape validation fails before any fetch
+        assert_invalid_tool_call(60, "olx_details_batch", r#"{}"#); // missing
+        assert_invalid_tool_call(61, "olx_details_batch", r#"{"targets":null}"#);
+        assert_invalid_tool_call(62, "olx_details_batch", r#"{"targets":[]}"#); // empty
+        assert_invalid_tool_call(63, "olx_details_batch", r#"{"targets":"12345"}"#); // non-array
+        assert_invalid_tool_call(64, "olx_details_batch", r#"{"targets":12345}"#);
+        let eleven = r#"["a","b","c","d","e","f","g","h","i","j","k"]"#;
+        assert_invalid_tool_call(65, "olx_details_batch", &format!("{{\"targets\":{}}}", eleven));
+    }
+
+    #[test]
+    fn details_batch_validates_fields_and_desc_chars() {
+        // same validators as olx_detail, checked before any fetch
+        assert_invalid_tool_call(66, "olx_details_batch", r#"{"targets":[1],"desc_chars":-1}"#);
+        assert_invalid_tool_call(67, "olx_details_batch", r#"{"targets":[1],"desc_chars":5000}"#);
+        assert_invalid_tool_call(68, "olx_details_batch", r#"{"targets":[1],"fields":["bogus"]}"#);
+        assert_invalid_tool_call(69, "olx_details_batch", r#"{"targets":[1],"fields":5}"#);
+    }
+
+    #[test]
+    fn details_batch_bad_targets_give_per_item_errors_without_network() {
+        // every target fails parsing, so the loop never touches the network
+        let resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"olx_details_batch","arguments":{"targets":["abc",""]}}}"#,
+        )
+        .expect("response");
+        let v = parse(&resp);
+        assert!(v["result"]["isError"].is_null(), "batch itself must not fail: {}", resp);
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).expect("batch payload is JSON");
+        assert_eq!(payload["count"], json!(2));
+        assert_eq!(payload["ok"], json!(0));
+        assert_eq!(payload["failed"], json!(2));
+        let results = payload["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 2);
+        for (r, expected_target) in results.iter().zip([json!("abc"), json!("")]) {
+            assert_eq!(r["target"], expected_target, "targets keep their order and original value");
+            assert_eq!(r["ok"], json!(false));
+            assert!(r.get("item").is_none());
+            assert_eq!(r["error"]["code"], json!("INVALID_INPUT"));
+            assert_eq!(r["error"]["retryable"], json!(false));
+        }
+    }
+
+    #[test]
+    fn parse_detail_target_accepts_ids_and_olx_urls() {
+        // id as digit string (with surrounding whitespace)
+        assert_eq!(parse_detail_target(&json!("12345")), Ok(DetailTarget::Id(12345)));
+        assert_eq!(parse_detail_target(&json!("  12345  ")), Ok(DetailTarget::Id(12345)));
+        // id as integer JSON number
+        assert_eq!(parse_detail_target(&json!(12345)), Ok(DetailTarget::Id(12345)));
+        // i64::MAX stays valid
+        assert_eq!(parse_detail_target(&json!(i64::MAX)), Ok(DetailTarget::Id(i64::MAX)));
+        // URL (case-insensitive scheme prefix preserved as given)
+        assert_eq!(
+            parse_detail_target(&json!("https://www.olx.ua/uk/obyavlenie/laptop-dell-xps-13-ID11UZjS.html")),
+            Ok(DetailTarget::Url("https://www.olx.ua/uk/obyavlenie/laptop-dell-xps-13-ID11UZjS.html".to_string()))
+        );
+        assert_eq!(
+            parse_detail_target(&json!("  HTTP://OLX.UA/uk/obyavlenie/x-IDabc.html ")),
+            Ok(DetailTarget::Url("HTTP://OLX.UA/uk/obyavlenie/x-IDabc.html".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_detail_target_rejects_garbage() {
+        // garbage / wrong types
+        assert!(parse_detail_target(&json!("abc")).is_err());
+        assert!(parse_detail_target(&json!("")).is_err());
+        assert!(parse_detail_target(&json!("   ")).is_err());
+        assert!(parse_detail_target(&json!("12a34")).is_err());
+        assert!(parse_detail_target(&json!(true)).is_err());
+        assert!(parse_detail_target(&json!(false)).is_err());
+        assert!(parse_detail_target(&json!(null)).is_err());
+        assert!(parse_detail_target(&json!({"id": 1})).is_err());
+        assert!(parse_detail_target(&json!([123])).is_err());
+        // floats are not integer ids
+        assert!(parse_detail_target(&json!(1.5)).is_err());
+        // negative numbers rejected
+        assert!(parse_detail_target(&json!(-5)).is_err());
+        assert!(parse_detail_target(&json!("-5")).is_err());
+        // zero rejected (olx_detail requires id >= 1)
+        assert!(parse_detail_target(&json!(0)).is_err());
+        // non-olx http(s) URL rejected
+        assert!(parse_detail_target(&json!("https://example.com/x.html")).is_err());
+        // i64 overflow
+        assert!(parse_detail_target(&json!("99999999999999999999999")).is_err());
+        assert!(parse_detail_target(&json!("9223372036854775808")).is_err()); // i64::MAX + 1
     }
 
     #[test]
