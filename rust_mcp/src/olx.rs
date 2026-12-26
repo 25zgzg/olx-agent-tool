@@ -611,11 +611,46 @@ pub struct OlxError {
     pub code: String,
     pub message: String,
     pub status: Option<u16>,
+    pub retryable: bool,
+    pub hint: String,
+}
+
+/// Whether a tool error code can be retried as-is, plus a short hint for the agent.
+pub fn error_hint(code: &str) -> (bool, &'static str) {
+    match code {
+        "NETWORK_ERROR" | "DNS_ERROR" | "HTTP_429" => (
+            true,
+            "Transient network or HTTP error. Retry the same request after a short pause.",
+        ),
+        "BOT_BLOCKED" | "HTTP_403" => (
+            false,
+            "OLX refused or rate-limited the request. Wait a bit, or pass a listing URL to use the HTML fallback.",
+        ),
+        "INVALID_INPUT" | "INVALID_URL" | "INVALID_SCHEME" | "BAD_URL" | "SSRF_BLOCKED" => (
+            false,
+            "Fix the arguments and retry.",
+        ),
+        "NO_LISTING_DATA" | "API_INVALID_RESPONSE" | "INVALID_JSON" | "PRERENDERED_STATE_ERROR" => {
+            (false, "The response could not be parsed as a listing. Try another URL or retry later.")
+        }
+        _ if code.starts_with("HTTP_5") => (
+            true,
+            "Transient network or HTTP error. Retry the same request after a short pause.",
+        ),
+        _ => (false, ""),
+    }
 }
 
 impl OlxError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_string(), message: message.into(), status: None }
+        let (retryable, hint) = error_hint(code);
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            status: None,
+            retryable,
+            hint: hint.to_string(),
+        }
     }
 
     pub fn is_bot_blocked(&self) -> bool {
@@ -624,7 +659,14 @@ impl OlxError {
 
     /// Wrap a fetch error so 403/bot-block keeps its status for the fallback decision.
     pub fn from_fetch(e: FetchError) -> Self {
-        Self { code: e.code, message: e.message, status: e.status }
+        let (retryable, hint) = error_hint(&e.code);
+        Self {
+            code: e.code,
+            message: e.message,
+            status: e.status,
+            retryable,
+            hint: hint.to_string(),
+        }
     }
 }
 

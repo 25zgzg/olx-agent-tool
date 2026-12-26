@@ -52,6 +52,22 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     Value::Object(m)
 }
 
+/// Structured tool-error JSON: code, message, retryable, hint (+ status when known).
+/// retryable/hint come from crate::olx::error_hint so the agent can decide
+/// whether to retry the same request or change the arguments.
+fn olx_error_json(code: &str, message: &str, status: Option<u16>) -> String {
+    let (retryable, hint) = crate::olx::error_hint(code);
+    let mut m = Map::new();
+    m.insert("code".into(), json!(code));
+    m.insert("message".into(), json!(message));
+    m.insert("retryable".into(), json!(retryable));
+    m.insert("hint".into(), json!(hint));
+    if let Some(s) = status {
+        m.insert("status".into(), json!(s));
+    }
+    serde_json::to_string(&Value::Object(m)).unwrap_or_else(|_| "{}".to_string())
+}
+
 fn tool_error_result(message: &str) -> Value {
     let mut content_item = Map::new();
     content_item.insert("type".into(), json!("text"));
@@ -200,17 +216,20 @@ fn opt_bool_arg(args: &Map<String, Value>, key: &str, default: bool) -> Result<b
 // ---------------------------------------------------------------------------
 
 fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
-    let query = opt_str_arg(args, "query")?.ok_or("Missing required argument 'query'")?;
+    let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
+    let query = opt_str_arg(args, "query")
+        .map_err(|e| invalid(&e))?
+        .ok_or_else(|| invalid("Missing required argument 'query'"))?;
     if query.trim().is_empty() {
-        return Err("'query' must not be empty".to_string());
+        return Err(invalid("'query' must not be empty"));
     }
-    let limit = opt_int_arg(args, "limit")?.unwrap_or(20);
-    let pages = opt_int_arg(args, "pages")?.unwrap_or(1);
-    let min_price = opt_int_arg(args, "min_price")?;
-    let max_price = opt_int_arg(args, "max_price")?;
-    let category_id = opt_int_arg(args, "category_id")?;
-    let sort = opt_str_arg(args, "sort")?.unwrap_or_else(|| DEFAULT_SORT.to_string());
-    let skip_promoted = opt_bool_arg(args, "skip_promoted", false)?;
+    let limit = opt_int_arg(args, "limit").map_err(|e| invalid(&e))?.unwrap_or(20);
+    let pages = opt_int_arg(args, "pages").map_err(|e| invalid(&e))?.unwrap_or(1);
+    let min_price = opt_int_arg(args, "min_price").map_err(|e| invalid(&e))?;
+    let max_price = opt_int_arg(args, "max_price").map_err(|e| invalid(&e))?;
+    let category_id = opt_int_arg(args, "category_id").map_err(|e| invalid(&e))?;
+    let sort = opt_str_arg(args, "sort").map_err(|e| invalid(&e))?.unwrap_or_else(|| DEFAULT_SORT.to_string());
+    let skip_promoted = opt_bool_arg(args, "skip_promoted", false).map_err(|e| invalid(&e))?;
 
     let req = SearchRequest {
         query,
@@ -233,45 +252,30 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
             m.insert("items".into(), Value::Array(items));
             Ok(Value::Object(m))
         }
-        Err(e) => {
-            let mut m = Map::new();
-            m.insert("code".into(), json!(e.code));
-            m.insert("message".into(), json!(e.message));
-            if let Some(s) = e.status {
-                m.insert("status".into(), json!(s));
-            }
-            Err(serde_json::to_string(&Value::Object(m)).unwrap_or_else(|_| format!("{{\"code\":\"{}\",\"message\":\"{}\"}}", e.code, e.message)))
-        }
+        Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
     }
 }
 
 fn run_olx_detail(args: &Map<String, Value>) -> Result<Value, String> {
-    let url = opt_str_arg(args, "url")?;
-    let id = opt_int_arg(args, "id")?;
+    let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
+    let url = opt_str_arg(args, "url").map_err(|e| invalid(&e))?;
+    let id = opt_int_arg(args, "id").map_err(|e| invalid(&e))?;
     if url.is_none() && id.is_none() {
-        return Err("At least one of 'url' or 'id' is required".to_string());
+        return Err(invalid("At least one of 'url' or 'id' is required"));
     }
     if let Some(u) = &url {
         if !is_olx_url(u) {
-            return Err(format!("Invalid URL '{}': only http/https URLs on olx.ua or *.olx.ua are allowed", u));
+            return Err(invalid(&format!("Invalid URL '{}': only http/https URLs on olx.ua or *.olx.ua are allowed", u)));
         }
     }
     if let Some(i) = id {
         if i < 1 {
-            return Err("'id' must be >= 1".to_string());
+            return Err(invalid("'id' must be >= 1"));
         }
     }
     match detail_olx(id, url.as_deref(), DETAIL_MAX_DESC_CHARS, DEFAULT_TIMEOUT_SECS) {
         Ok(row) => Ok(row.to_mcp_json(true)),
-        Err(e) => {
-            let mut m = Map::new();
-            m.insert("code".into(), json!(e.code));
-            m.insert("message".into(), json!(e.message));
-            if let Some(s) = e.status {
-                m.insert("status".into(), json!(s));
-            }
-            Err(serde_json::to_string(&Value::Object(m)).unwrap_or_else(|_| format!("{{\"code\":\"{}\",\"message\":\"{}\"}}", e.code, e.message)))
-        }
+        Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
     }
 }
 
@@ -492,6 +496,21 @@ mod tests {
         assert_eq!(v["result"]["isError"], json!(true));
         let text = v["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("query"));
+        // structured error with retry guidance
+        let err: Value = serde_json::from_str(text).expect("tool error is JSON");
+        assert_eq!(err["code"], json!("INVALID_INPUT"));
+        assert_eq!(err["retryable"], json!(false));
+        assert!(!err["hint"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn transient_error_json_is_retryable() {
+        let text = olx_error_json("HTTP_429", "rate limited", Some(429));
+        let v: Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(v["code"], json!("HTTP_429"));
+        assert_eq!(v["retryable"], json!(true));
+        assert!(!v["hint"].as_str().unwrap().is_empty());
+        assert_eq!(v["status"], json!(429));
     }
 
     #[test]
