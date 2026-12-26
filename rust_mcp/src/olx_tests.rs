@@ -4,9 +4,9 @@
 use serde_json::{json, Value};
 
 use crate::olx::{
-    ensure_listing_data, olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search,
-    parse_olx_item, parse_olx_prerendered_state, pick_offer_item, synthetic_id, truncate_desc,
-    DEFAULT_CURRENCY, DEFAULT_SORT,
+    compute_has_more, drop_promoted, ensure_listing_data, olx_api_total, parse_api_page,
+    parse_olx_html_detail, parse_olx_html_search, parse_olx_item, parse_olx_prerendered_state,
+    pick_offer_item, synthetic_id, truncate_desc, Row, DEFAULT_CURRENCY, DEFAULT_SORT,
 };
 
 // ---------------------------------------------------------------------------
@@ -513,4 +513,51 @@ fn ensure_listing_data_rejects_markerless_page() {
         800,
     );
     assert!(ensure_listing_data(&ok).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Search metadata: has_more + local promoted filtering
+// ---------------------------------------------------------------------------
+
+fn test_row(id: i64, promo: bool) -> Row {
+    Row {
+        id: json!(id),
+        t: format!("Row {}", id),
+        p: Some(100),
+        cur: DEFAULT_CURRENCY.to_string(),
+        c: String::new(),
+        cat_id: None,
+        cond: String::new(),
+        promo,
+        biz: false,
+        d: String::new(),
+        u: format!("https://www.olx.ua/uk/obyavlenie/x-ID{}.html", id),
+        code: String::new(),
+        search_url: String::new(),
+        desc: None,
+        source: None,
+        api_fallback_reason: None,
+    }
+}
+
+#[test]
+fn compute_has_more_variants() {
+    // Known total with room left -> more exists.
+    assert!(compute_has_more(Some(42), 0, 20, false));
+    // Known total reached -> no more.
+    assert!(!compute_has_more(Some(42), 20, 22, true));
+    // No total, last page was full -> assume more.
+    assert!(compute_has_more(None, 0, 20, true));
+    // No total, last page was short -> stop.
+    assert!(!compute_has_more(None, 0, 20, false));
+}
+
+#[test]
+fn drop_promoted_removes_promoted_rows() {
+    let mut rows = vec![test_row(1, true), test_row(2, false), test_row(3, true)];
+    let removed = drop_promoted(&mut rows);
+    assert_eq!(removed, 2);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, json!(2));
+    assert!(!rows[0].promo);
 }

@@ -1249,6 +1249,28 @@ pub struct SearchOutcome {
     pub fetched: usize,
     pub pages_fetched: usize,
     pub rows: Vec<Row>,
+    pub source: String,
+    pub filtered: usize,
+    pub has_more: bool,
+    pub unapplied_filters: Vec<String>,
+}
+
+/// Whether more offers may exist beyond what was collected:
+/// with a known total, compare the collected+offset against it; without one,
+/// trust whether the last fetched page was full.
+pub fn compute_has_more(total_available: Option<i64>, start_offset: i64, collected: usize, last_page_full: bool) -> bool {
+    match total_available {
+        Some(t) => start_offset + (collected as i64) < t,
+        None => last_page_full,
+    }
+}
+
+/// Remove promoted rows locally (the JSON API ignores skip_promoted).
+/// Returns the number of rows removed.
+pub fn drop_promoted(rows: &mut Vec<Row>) -> usize {
+    let before = rows.len();
+    rows.retain(|r| !r.promo);
+    before - rows.len()
 }
 
 /// Search one query: API first, HTML listing fallback on 403/bot-block (page 1 only).
@@ -1265,6 +1287,7 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut total_available: Option<i64> = None;
     let mut pages_fetched = 0usize;
+    let mut last_page_full = false;
     let mut first_page_err: Option<OlxError> = None;
 
     for page_idx in 0..pages {
@@ -1282,6 +1305,7 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
         ) {
             Ok(page) => {
                 pages_fetched += 1;
+                last_page_full = page.items.len() >= limit_eff as usize;
                 if total_available.is_none() {
                     total_available = page.total_available;
                 }
@@ -1325,7 +1349,19 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
         return Err(e);
     }
 
-    Ok(SearchOutcome { total_available, fetched: rows.len(), pages_fetched, rows })
+    // The JSON API ignores skip_promoted, so drop promoted rows locally.
+    let filtered = if req.skip_promoted { drop_promoted(&mut rows) } else { 0 };
+    let has_more = compute_has_more(total_available, 0, rows.len() + filtered, last_page_full);
+    Ok(SearchOutcome {
+        total_available,
+        fetched: rows.len(),
+        pages_fetched,
+        rows,
+        source: "api".to_string(),
+        filtered,
+        has_more,
+        unapplied_filters: vec![],
+    })
 }
 
 /// HTML-listing fallback used when the API bot-blocks page 1.
@@ -1350,6 +1386,7 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
     let mut total_available: Option<i64> = None;
     let mut total_pages: Option<i64> = None;
     let mut pages_fetched = 0usize;
+    let mut last_page_full = false;
 
     for page_no in 1..=pages {
         let mut page_qparams = qparams.clone();
@@ -1396,6 +1433,7 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
             req.skip_promoted,
         )?;
         let page_rows_empty = page_rows.is_empty();
+        last_page_full = page_rows.len() >= limit_eff as usize;
         let mut new_ids = 0;
         for r in page_rows {
             let rid_key = r.id.to_string();
@@ -1419,16 +1457,35 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
         }
     }
     rows.truncate(row_cap as usize);
-    if let Some(cat) = req.category_id {
+    let filtered = if let Some(cat) = req.category_id {
         // The HTML listing has no category query param (OLX answers 404): filter locally by cat_id.
         let want = cat.to_string();
+        let before = rows.len();
         rows.retain(|r| match &r.cat_id {
             None => true,
             Some(v) => val_to_string(v) == want,
         });
+        before - rows.len()
+    } else {
+        0
+    };
+    let mut unapplied_filters: Vec<String> = Vec::new();
+    if req.category_id.is_some() && rows.iter().any(|r| r.cat_id.is_none()) {
+        // Rows without a parsed cat_id cannot be checked against the filter; they were kept.
+        unapplied_filters.push("category_id (rows without cat_id kept)".to_string());
     }
+    let has_more = compute_has_more(total_available, 0, rows.len() + filtered, last_page_full);
     let fetched = rows.len();
-    Ok(SearchOutcome { total_available, fetched, pages_fetched, rows })
+    Ok(SearchOutcome {
+        total_available,
+        fetched,
+        pages_fetched,
+        rows,
+        source: "html_fallback".to_string(),
+        filtered,
+        has_more,
+        unapplied_filters,
+    })
 }
 
 /// Blocker: a parsed HTML page with no listing markers at all (no JSON-LD

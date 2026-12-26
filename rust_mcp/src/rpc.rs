@@ -249,7 +249,13 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
             m.insert("fetched".into(), json!(outcome.fetched));
             m.insert("pages_fetched".into(), json!(outcome.pages_fetched));
             let items: Vec<Value> = outcome.rows.iter().map(|r| r.to_mcp_json(false)).collect();
+            m.insert("returned".into(), json!(items.len()));
             m.insert("items".into(), Value::Array(items));
+            m.insert("source".into(), json!(outcome.source));
+            m.insert("filtered".into(), json!(outcome.filtered));
+            m.insert("has_more".into(), json!(outcome.has_more));
+            let unapplied: Vec<Value> = outcome.unapplied_filters.iter().map(|s| json!(s)).collect();
+            m.insert("unapplied_filters".into(), Value::Array(unapplied));
             Ok(Value::Object(m))
         }
         Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
