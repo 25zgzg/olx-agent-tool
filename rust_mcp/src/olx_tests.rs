@@ -4,11 +4,12 @@
 use serde_json::{json, Value};
 
 use crate::olx::{
-    api_search_pairs, compute_has_more, compute_price_stats, drop_excluded, drop_promoted,
-    ensure_listing_data, facet_rows, olx_api_total, parse_api_page, parse_olx_html_detail,
-    parse_olx_html_search, parse_olx_item, parse_olx_prerendered_state, pick_offer_item,
-    price_stats_with_top, py_round, resolve_fields, row_to_mcp_fields, synthetic_id,
-    title_matches_any, truncate_desc, Row, DEFAULT_CURRENCY, DEFAULT_SORT,
+    api_search_pairs, classify_api_item_status, classify_missing_listing, compute_has_more,
+    compute_price_stats, drop_excluded, drop_promoted, ensure_listing_data, facet_rows,
+    olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
+    parse_olx_prerendered_state, pick_offer_item, price_stats_with_top, py_round, resolve_fields,
+    row_to_mcp_fields, synthetic_id, title_matches_any, truncate_desc, Row, DEFAULT_CURRENCY,
+    DEFAULT_SORT,
 };
 
 // ---------------------------------------------------------------------------
@@ -722,6 +723,79 @@ fn ensure_listing_data_rejects_markerless_page() {
         800,
     );
     assert!(ensure_listing_data(&ok).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// classify_missing_listing / classify_api_item_status — detail listing status
+// ---------------------------------------------------------------------------
+
+#[test]
+fn classify_missing_listing_removal_markers() {
+    assert_eq!(
+        classify_missing_listing("<html><body>Оголошення ВИДАЛЕНО</body></html>"),
+        Some("removed"),
+        "case-insensitive"
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body>Це оголошення видалено адміном</body></html>"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body>ОГОЛОШЕННЯ ЗНЯТО</body></html>"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body>объявление удалено</body></html>"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body>This listing is no longer available</body></html>"),
+        Some("removed")
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body>The announcement has been removed by the user</body></html>"),
+        Some("removed")
+    );
+}
+
+#[test]
+fn classify_missing_listing_not_found_markers() {
+    assert_eq!(
+        classify_missing_listing("<html><body>ОГОЛОШЕННЯ НЕ ЗНАЙДЕНО</body></html>"),
+        Some("not_found")
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body>404: page not found</body></html>"),
+        Some("not_found")
+    );
+    assert_eq!(
+        classify_missing_listing("<html><body>Страница не найдена</body></html>"),
+        Some("not_found")
+    );
+}
+
+#[test]
+fn classify_missing_listing_removal_wins_over_not_found() {
+    // A page carrying both markers is a removal, not a missing page.
+    let html = "<html><body>Оголошення не знайдено... оголошення видалено</body></html>";
+    assert_eq!(classify_missing_listing(html), Some("removed"));
+}
+
+#[test]
+fn classify_missing_listing_ordinary_page_is_none() {
+    // Ordinary product page with JSON-LD and price: no markers at all.
+    let html = r#"<html><body><script type="application/ld+json">{"@type":"Product","name":"Laptop"}</script><p>25000 UAH</p></body></html>"#;
+    assert_eq!(classify_missing_listing(html), None);
+    assert_eq!(classify_missing_listing("<html><body>nothing useful</body></html>"), None);
+}
+
+#[test]
+fn classify_api_item_status_variants() {
+    assert_eq!(classify_api_item_status(&json!({"id": 1})), "active", "no status -> active");
+    assert_eq!(classify_api_item_status(&json!({"status": "active"})), "active");
+    assert_eq!(classify_api_item_status(&json!({"status": "archiveD"})), "removed", "case-insensitive");
+    assert_eq!(classify_api_item_status(&json!({"status": "expired"})), "removed");
+    assert_eq!(classify_api_item_status(&json!({"status": 42})), "active", "non-string status -> active");
 }
 
 // ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::olx::{
     price_stats_with_top, resolve_fields, row_to_mcp_fields, Row, SearchOutcome, SearchRequest,
     detail_olx, olx_facets, search_olx, ALLOWED_FIELDS, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
+    DetailOutcome,
 };
 use crate::urls::is_olx_url;
 
@@ -294,7 +295,7 @@ pub fn tools_list() -> Value {
     });
     let olx_detail = json!({
         "name": "olx_detail",
-        "description": "Fetch one OLX offer's details. Provide the listing URL and/or the offer id. Returns compact fields (default: id, title, price, currency, city, date, url, condition, seller, negotiable, delivery, description); use 'fields' and 'desc_chars' to control the output size.",
+        "description": "Fetch one OLX offer's details. Provide the listing URL and/or the offer id. Returns compact fields (default: id, title, price, currency, city, date, url, status, condition, seller, negotiable, delivery, description) plus a 'status' field: active, removed or not_found. Use 'fields' and 'desc_chars' to control the output size.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -310,7 +311,7 @@ pub fn tools_list() -> Value {
                 "fields": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, description, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery. Also accepts a comma-separated string. Default: id, title, price, currency, city, date, url, condition, seller, negotiable, delivery, description."
+                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, status, description, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery. Also accepts a comma-separated string. Default: id, title, price, currency, city, date, url, status, condition, seller, negotiable, delivery, description."
                 },
                 "desc_chars": {
                     "type": "integer",
@@ -328,7 +329,7 @@ pub fn tools_list() -> Value {
     });
     let olx_details_batch = json!({
         "name": "olx_details_batch",
-        "description": "Fetch details for up to 10 OLX offers (ids or URLs) in one call. Per-item errors are returned inside results; the batch does not fail if one target fails.",
+        "description": "Fetch details for up to 10 OLX offers (ids or URLs) in one call. Each item carries 'status': active, removed or not_found; removed/not_found items are still ok:true. Per-item errors are returned inside results; the batch does not fail if one target fails.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -342,7 +343,7 @@ pub fn tools_list() -> Value {
                 "fields": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, description, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery. Also accepts a comma-separated string. Default: id, title, price, currency, city, date, url, condition, seller, negotiable, delivery, description."
+                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, status, description, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery. Also accepts a comma-separated string. Default: id, title, price, currency, city, date, url, status, condition, seller, negotiable, delivery, description."
                 },
                 "desc_chars": {
                     "type": "integer",
@@ -856,6 +857,63 @@ fn run_olx_price_stats(args: &Map<String, Value>) -> Result<Value, String> {
     Ok(results.into_iter().next().expect("single query produced a result"))
 }
 
+/// Build the MCP payload for one detail lookup from its outcome. Active rows
+/// use the normal field mapping plus "status" (always present, even when the
+/// caller did not request it); removed/not_found listings get an honest
+/// minimal object — no invented price or description.
+fn detail_payload(
+    outcome: &DetailOutcome,
+    resolved_fields: &[String],
+    desc_chars: usize,
+    id: Option<i64>,
+    url: Option<&str>,
+) -> Value {
+    match outcome.status.as_str() {
+        "removed" => {
+            let mut m = Map::new();
+            m.insert("status".into(), json!("removed"));
+            let row = outcome.row.as_ref();
+            let row_id = row
+                .map(|r| &r.id)
+                .filter(|v| !matches!(v, Value::Null))
+                .cloned();
+            m.insert(
+                "id".into(),
+                row_id.unwrap_or_else(|| id.map(|v| json!(v)).unwrap_or(Value::Null)),
+            );
+            let row_url = row.filter(|r| !r.u.is_empty()).map(|r| json!(r.u.clone()));
+            m.insert(
+                "url".into(),
+                row_url.or_else(|| url.map(|v| json!(v))).unwrap_or(Value::Null),
+            );
+            if let Some(r) = row {
+                if !r.t.is_empty() {
+                    m.insert("title".into(), json!(r.t));
+                }
+            }
+            Value::Object(m)
+        }
+        "not_found" => {
+            let mut m = Map::new();
+            m.insert("status".into(), json!("not_found"));
+            m.insert("id".into(), id.map(|v| json!(v)).unwrap_or(Value::Null));
+            m.insert("url".into(), url.map(|v| json!(v)).unwrap_or(Value::Null));
+            Value::Object(m)
+        }
+        _ => {
+            // "active": normal field mapping; the row always exists here.
+            let mut obj = match &outcome.row {
+                Some(row) => row_to_mcp_fields(row, resolved_fields, desc_chars),
+                None => Value::Object(Map::new()),
+            };
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("status".into(), json!("active"));
+            }
+            obj
+        }
+    }
+}
+
 fn run_olx_detail(args: &Map<String, Value>) -> Result<Value, String> {
     let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
     let url = opt_str_arg(args, "url").map_err(|e| invalid(&e))?;
@@ -881,13 +939,21 @@ fn run_olx_detail(args: &Map<String, Value>) -> Result<Value, String> {
     }
     let resolved_fields = resolve_fields(fields.as_deref(), true);
     match detail_olx(id, url.as_deref(), desc_chars as usize, DEFAULT_TIMEOUT_SECS) {
-        Ok(row) => Ok(row_to_mcp_fields(&row, &resolved_fields, desc_chars as usize)),
+        Ok(outcome) => Ok(detail_payload(
+            &outcome,
+            &resolved_fields,
+            desc_chars as usize,
+            id,
+            url.as_deref(),
+        )),
         Err(e) => Err(olx_error_json(&e.code, &e.message, e.status)),
     }
 }
 
 /// Fetch one batch target and build its per-item result entry (ok/item on
 /// success, ok:false/error on fetch failure). Never aborts the batch caller.
+/// ok stays true for removed/not_found outcomes: the lookup succeeded and the
+/// item carries its own 'status'.
 fn batch_detail_entry(
     target: &Value,
     id: Option<i64>,
@@ -896,8 +962,12 @@ fn batch_detail_entry(
     desc_chars: usize,
 ) -> (Value, bool) {
     match detail_olx(id, url, desc_chars, DEFAULT_TIMEOUT_SECS) {
-        Ok(row) => (
-            json!({"target": target.clone(), "ok": true, "item": row_to_mcp_fields(&row, fields, desc_chars)}),
+        Ok(outcome) => (
+            json!({
+                "target": target.clone(),
+                "ok": true,
+                "item": detail_payload(&outcome, fields, desc_chars, id, url),
+            }),
             true,
         ),
         Err(e) => (
@@ -1370,7 +1440,7 @@ mod tests {
         // parse_fields_arg is the shared validator for olx_search/olx_detail,
         // so this stays offline: acceptance and rejection without any fetch.
         let args: Map<String, Value> = serde_json::from_str(
-            r#"{"fields":["characteristics","photos","seller","negotiable","delivery"]}"#,
+            r#"{"fields":["characteristics","photos","seller","negotiable","delivery","status"]}"#,
         )
         .expect("args parse");
         let parsed = parse_fields_arg(&args).expect("new detail field names are accepted");
@@ -1382,6 +1452,7 @@ mod tests {
                 "seller".to_string(),
                 "negotiable".to_string(),
                 "delivery".to_string(),
+                "status".to_string(),
             ])
         );
 
@@ -1389,6 +1460,132 @@ mod tests {
         let bad: Map<String, Value> =
             serde_json::from_str(r#"{"fields":["zzz"]}"#).expect("args parse");
         assert!(parse_fields_arg(&bad).is_err());
+    }
+
+    fn detail_test_row(id: i64, title: &str, url: &str) -> Row {
+        Row {
+            id: json!(id),
+            t: title.to_string(),
+            p: Some(25000),
+            cur: "UAH".to_string(),
+            c: String::new(),
+            cat_id: None,
+            cond: String::new(),
+            promo: false,
+            biz: false,
+            d: String::new(),
+            u: url.to_string(),
+            code: String::new(),
+            search_url: String::new(),
+            desc: Some("Excellent laptop".to_string()),
+            source: Some("api".to_string()),
+            api_fallback_reason: None,
+            characteristics: Vec::new(),
+            photos: Vec::new(),
+            seller: None,
+            negotiable: None,
+            delivery: None,
+        }
+    }
+
+    #[test]
+    fn detail_payload_active_has_status_and_fields() {
+        let url = "https://www.olx.ua/uk/obyavlenie/x-ID1.html";
+        let outcome = DetailOutcome {
+            status: "active".to_string(),
+            row: Some(detail_test_row(111, "Laptop Dell", url)),
+        };
+        let fields = vec![
+            "id".to_string(),
+            "title".to_string(),
+            "price".to_string(),
+        ];
+        let payload = detail_payload(&outcome, &fields, 0, Some(111), Some(url));
+        assert_eq!(payload["status"], json!("active"), "status is always present");
+        assert_eq!(payload["id"], json!(111));
+        assert_eq!(payload["title"], json!("Laptop Dell"));
+        assert_eq!(payload["price"], json!(25000));
+        assert!(payload.get("url").is_none(), "only requested fields plus status");
+    }
+
+    #[test]
+    fn detail_payload_removed_is_minimal_and_honest() {
+        let url = "https://www.olx.ua/uk/obyavlenie/x-ID1.html";
+        let outcome = DetailOutcome {
+            status: "removed".to_string(),
+            row: Some(detail_test_row(111, "Laptop Dell", url)),
+        };
+        // Resolved fields and desc_chars are irrelevant for removed: the
+        // payload must not invent price/description.
+        let payload = detail_payload(
+            &outcome,
+            &crate::olx::resolve_fields(None, true),
+            400,
+            Some(999),
+            None,
+        );
+        assert_eq!(
+            payload,
+            json!({
+                "status": "removed",
+                "id": 111,
+                "url": url,
+                "title": "Laptop Dell",
+            })
+        );
+        assert!(payload.get("price").is_none(), "no invented price");
+        assert!(payload.get("description").is_none(), "no invented description");
+    }
+
+    #[test]
+    fn detail_payload_removed_without_row_falls_back_to_args() {
+        let outcome = DetailOutcome {
+            status: "removed".to_string(),
+            row: None,
+        };
+        let payload = detail_payload(
+            &outcome,
+            &[],
+            0,
+            Some(999),
+            Some("https://www.olx.ua/uk/obyavlenie/x-ID2.html"),
+        );
+        assert_eq!(
+            payload,
+            json!({
+                "status": "removed",
+                "id": 999,
+                "url": "https://www.olx.ua/uk/obyavlenie/x-ID2.html",
+            })
+        );
+        // Nothing known -> nulls, no title
+        let payload2 = detail_payload(&outcome, &[], 0, None, None);
+        assert_eq!(payload2, json!({"status": "removed", "id": null, "url": null}));
+    }
+
+    #[test]
+    fn detail_payload_not_found() {
+        let outcome = DetailOutcome {
+            status: "not_found".to_string(),
+            row: None,
+        };
+        let payload = detail_payload(
+            &outcome,
+            &[],
+            0,
+            Some(42),
+            Some("https://www.olx.ua/uk/obyavlenie/x-ID3.html"),
+        );
+        assert_eq!(
+            payload,
+            json!({
+                "status": "not_found",
+                "id": 42,
+                "url": "https://www.olx.ua/uk/obyavlenie/x-ID3.html",
+            })
+        );
+        let payload2 = detail_payload(&outcome, &[], 0, None, None);
+        assert_eq!(payload2, json!({"status": "not_found", "id": null, "url": null}));
     }
 
     #[test]

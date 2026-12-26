@@ -35,14 +35,14 @@ pub const DEFAULT_RETRIES: i32 = 2;
 pub const SEARCH_DEFAULT_FIELDS: &[&str] = &["id", "title", "price", "city", "url"];
 /// Default `fields` for olx_detail when the caller passes none.
 pub const DETAIL_DEFAULT_FIELDS: &[&str] = &[
-    "id", "title", "price", "currency", "city", "date", "url", "condition",
-    "seller", "negotiable", "delivery", "description",
+    "id", "title", "price", "currency", "city", "date", "url", "status",
+    "condition", "seller", "negotiable", "delivery", "description",
 ];
 /// Every field name accepted by the `fields` selector of olx_search/olx_detail.
 pub const ALLOWED_FIELDS: &[&str] = &[
     "id", "title", "price", "currency", "city", "date", "url", "description",
-    "condition", "category_id", "promoted", "business", "search_url", "source",
-    "characteristics", "photos", "seller", "negotiable", "delivery",
+    "status", "condition", "category_id", "promoted", "business", "search_url",
+    "source", "characteristics", "photos", "seller", "negotiable", "delivery",
 ];
 
 // ---------------------------------------------------------------------------
@@ -244,6 +244,9 @@ pub fn row_to_mcp_fields(row: &Row, fields: &[String], desc_chars: usize) -> Val
             "city" => { m.insert("city".into(), json!(row.c)); }
             "date" => { m.insert("date".into(), json!(row.d)); }
             "url" => { m.insert("url".into(), json!(row.u)); }
+            // Only rows from the API/HTML active path reach field mapping; the
+            // removed/not_found statuses are handled one layer up (detail_payload).
+            "status" => { m.insert("status".into(), json!("active")); }
             "description" => {
                 let desc = row.desc.as_deref().unwrap_or("");
                 let out = if desc_chars > 0 { truncate_desc(desc, desc_chars) } else { desc.to_string() };
@@ -2151,21 +2154,144 @@ pub(crate) fn ensure_listing_data(row: &Row) -> Result<(), OlxError> {
     Ok(())
 }
 
-/// Detail one offer: by id via the API, falling back to HTML when the API bot-blocks and a url is given.
+/// One successful detail lookup: `status` is the listing state
+/// ("active" | "removed" | "not_found"); `row` is None only for not_found.
+pub struct DetailOutcome {
+    pub status: String,
+    pub row: Option<Row>,
+}
+
+/// Case-insensitive HTML page fragments that mean "the listing existed but is
+/// gone" (checked against the lowercased body, removal first).
+const REMOVAL_MARKERS: &[&str] = &[
+    "оголошення видалено",
+    "оголошення вже видалено",
+    "це оголошення видалено",
+    "оголошення знято",
+    "оголошення зняте",
+    "оголошення більше не доступне",
+    "оголошення неактуальне",
+    "объявление удалено",
+    "объявление снято",
+    "listing has been removed",
+    "this listing is no longer available",
+    "announcement has been removed",
+    "offer is no longer available",
+];
+
+/// Case-insensitive HTML page fragments that mean "no such listing" (checked
+/// against the lowercased body, only when no removal marker is present).
+const NOT_FOUND_MARKERS: &[&str] = &[
+    "оголошення не знайдено",
+    "сторінка не знайдена",
+    "объявление не найдено",
+    "страница не найдена",
+    "page not found",
+];
+
+/// Classify a raw HTML body of a page whose listing did not parse: Some
+/// ("removed") when it carries a removal marker, Some ("not_found") for a
+/// not-found marker, None when the page says nothing useful (caller decides,
+/// e.g. NO_LISTING_DATA). Case-insensitive; removal markers win.
+pub fn classify_missing_listing(raw_html: &str) -> Option<&'static str> {
+    let body = raw_html.to_lowercase();
+    if REMOVAL_MARKERS.iter().any(|m| body.contains(m)) {
+        return Some("removed");
+    }
+    if NOT_FOUND_MARKERS.iter().any(|m| body.contains(m)) {
+        return Some("not_found");
+    }
+    None
+}
+
+/// Classify one API offer item: a dead/deleted status string -> "removed",
+/// anything else (including a missing status) -> "active".
+pub fn classify_api_item_status(item: &Value) -> &'static str {
+    let status = item
+        .get("status")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    match status.as_str() {
+        "removed" | "archived" | "inactive" | "blocked" | "deleted" | "expired" => "removed",
+        _ => "active",
+    }
+}
+
+/// HTML-only detail path: fetch the page and classify it as active / removed /
+/// not_found instead of failing on 404 or markerless bodies.
+fn html_detail_outcome(
+    url: &str,
+    max_desc_chars: usize,
+    timeout: u64,
+) -> Result<DetailOutcome, OlxError> {
+    let resp = match fetch_url(url, timeout, DEFAULT_RETRIES, MAX_BYTES) {
+        Ok(resp) => resp,
+        Err(e) if e.code == "HTTP_404" || e.status == Some(404) => {
+            return Ok(DetailOutcome {
+                status: "not_found".to_string(),
+                row: None,
+            });
+        }
+        Err(e) => return Err(OlxError::from_fetch(e)),
+    };
+    let row = parse_olx_html_detail(&resp.body, &resp.final_url, max_desc_chars);
+    if ensure_listing_data(&row).is_ok() {
+        // Listing parsed: a removal marker on the page still means "removed".
+        let status = if classify_missing_listing(&resp.body) == Some("removed") {
+            "removed"
+        } else {
+            "active"
+        };
+        return Ok(DetailOutcome {
+            status: status.to_string(),
+            row: Some(row),
+        });
+    }
+    // No listing data: the page may still explain why (removed / not found);
+    // keep whatever partial row was parsed so the caller can report it.
+    match classify_missing_listing(&resp.body) {
+        Some(status) => Ok(DetailOutcome {
+            status: status.to_string(),
+            row: Some(row),
+        }),
+        None => Err(ensure_listing_data(&row).expect_err("row was just rejected")),
+    }
+}
+
+/// Detail one offer: by id via the API, falling back to HTML when the API
+/// bot-blocks or 404s and a url is given. Returns the listing status
+/// ("active" | "removed" | "not_found") together with the parsed row.
 pub fn detail_olx(
     id: Option<i64>,
     url: Option<&str>,
     max_desc_chars: usize,
     timeout: u64,
-) -> Result<Row, OlxError> {
+) -> Result<DetailOutcome, OlxError> {
     if let Some(id) = id {
         match fetch_offer_by_id(id, timeout) {
             Ok(item) => {
                 let mut row = parse_olx_item(&item, max_desc_chars, true)
                     .map_err(|e| OlxError::new("API_INVALID_RESPONSE", format!("Malformed OLX API payload: {}", e)))?;
                 row.source = Some("api".to_string());
-                return Ok(row);
+                let status = classify_api_item_status(&item).to_string();
+                return Ok(DetailOutcome {
+                    status,
+                    row: Some(row),
+                });
             }
+            // API says the offer does not exist: with a url we can still look
+            // at the HTML page (it may carry a "removed" marker); otherwise
+            // report not_found.
+            Err(e) if e.code == "HTTP_404" || e.status == Some(404) => match url {
+                Some(u) => return html_detail_outcome(u, max_desc_chars, timeout),
+                None => {
+                    return Ok(DetailOutcome {
+                        status: "not_found".to_string(),
+                        row: None,
+                    });
+                }
+            },
             Err(e) if e.is_bot_blocked() => {
                 let target = match url {
                     Some(u) => u,
@@ -2176,20 +2302,15 @@ pub fn detail_olx(
                         ));
                     }
                 };
-                let resp = fetch_url(target, timeout, DEFAULT_RETRIES, MAX_BYTES)
-                    .map_err(OlxError::from_fetch)?;
-                let mut row = parse_olx_html_detail(&resp.body, &resp.final_url, max_desc_chars);
-                row.api_fallback_reason = Some(e.code);
-                ensure_listing_data(&row)?;
-                return Ok(row);
+                let mut outcome = html_detail_outcome(target, max_desc_chars, timeout)?;
+                if let Some(row) = &mut outcome.row {
+                    row.api_fallback_reason = Some(e.code);
+                }
+                return Ok(outcome);
             }
             Err(e) => return Err(e),
         }
     }
     // url-only path: HTML listing page -> JSON-LD / meta fallback
-    let target = url.unwrap_or("");
-    let resp = fetch_url(target, timeout, DEFAULT_RETRIES, MAX_BYTES).map_err(OlxError::from_fetch)?;
-    let row = parse_olx_html_detail(&resp.body, &resp.final_url, max_desc_chars);
-    ensure_listing_data(&row)?;
-    Ok(row)
+    html_detail_outcome(url.unwrap_or(""), max_desc_chars, timeout)
 }
