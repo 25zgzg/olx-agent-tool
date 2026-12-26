@@ -7,10 +7,11 @@ use crate::olx::{
     api_search_pairs, classify_api_item_status, classify_missing_listing, compute_has_more,
     compute_price_stats, compute_row_warnings, detail_keyword_warnings, drop_excluded,
     drop_promoted, ensure_listing_data, facet_rows, keyword_warning_hint, keyword_warnings,
-    olx_api_total, parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
-    parse_olx_prerendered_state, pick_offer_item, price_stats_with_top, py_round, resolve_fields,
-    row_to_mcp_fields, synthetic_id, title_matches_any, truncate_desc, Row, RowWarning,
-    DEFAULT_CURRENCY, DEFAULT_SORT,
+    mark_near_duplicates, normalize_city, normalize_seller, normalize_title, olx_api_total,
+    parse_api_page, parse_olx_html_detail, parse_olx_html_search, parse_olx_item,
+    parse_olx_prerendered_state, pick_offer_item, prices_similar, price_stats_with_top, py_round,
+    resolve_fields, row_to_mcp_fields, synthetic_id, title_matches_any, titles_similar,
+    truncate_desc, Row, RowWarning, DEFAULT_CURRENCY, DEFAULT_SORT,
 };
 
 // ---------------------------------------------------------------------------
@@ -826,6 +827,7 @@ fn test_row(id: i64, promo: bool) -> Row {
         seller: None,
         negotiable: None,
         delivery: None,
+        dup_of: None,
     }
 }
 
@@ -1081,6 +1083,7 @@ fn stats_row(p: Option<i64>, cur: &str) -> Row {
         seller: None,
         negotiable: None,
         delivery: None,
+        dup_of: None,
     }
 }
 
@@ -1339,6 +1342,7 @@ fn warn_row(id: i64, title: &str, p: Option<i64>, cur: &str, desc: Option<&str>)
         seller: None,
         negotiable: None,
         delivery: None,
+        dup_of: None,
     }
 }
 
@@ -1493,4 +1497,169 @@ fn detail_keyword_warnings_from_title_and_desc() {
     // title-only match (desc None)
     let title_only = warn_row(3, "Продам під розбір", None, "UAH", None);
     assert_eq!(detail_keyword_warnings(&title_only), vec!["PARTS"]);
+}
+
+// ---------------------------------------------------------------------------
+// Near-duplicate helpers: normalize_* / titles_similar / prices_similar /
+// mark_near_duplicates
+// ---------------------------------------------------------------------------
+
+fn near_row(id: i64, title: &str, price: Option<i64>, city: &str, seller: Option<&str>) -> Row {
+    Row {
+        id: json!(id),
+        t: title.to_string(),
+        p: price,
+        cur: DEFAULT_CURRENCY.to_string(),
+        c: city.to_string(),
+        cat_id: None,
+        cond: String::new(),
+        promo: false,
+        biz: false,
+        d: String::new(),
+        u: format!("https://www.olx.ua/uk/obyavlenie/x-ID{}.html", id),
+        code: String::new(),
+        search_url: String::new(),
+        desc: None,
+        source: None,
+        api_fallback_reason: None,
+        characteristics: Vec::new(),
+        photos: Vec::new(),
+        seller: seller.map(|s| s.to_string()),
+        negotiable: None,
+        delivery: None,
+        dup_of: None,
+    }
+}
+
+#[test]
+fn normalize_title_strips_case_and_punctuation() {
+    assert_eq!(normalize_title("Ноутбук! Dell-XPS 13"), "ноутбукdellxps13");
+    assert_eq!(normalize_title("  LENOVO ThinkPad "), "lenovothinkpad");
+    assert_eq!(normalize_title(""), "");
+}
+
+#[test]
+fn normalize_city_and_seller() {
+    assert_eq!(normalize_city("  Київ "), "київ");
+    assert_eq!(normalize_city(""), "");
+    assert_eq!(normalize_seller(Some("  Anna ")), Some("anna".to_string()));
+    assert_eq!(normalize_seller(None), None);
+    assert_eq!(normalize_seller(Some("   ")), None, "blank seller counts as missing");
+}
+
+#[test]
+fn titles_similar_cases() {
+    // equal after normalization
+    assert!(titles_similar("Ноутбук Dell XPS 13", "НОУТБУК DELL xps 13"));
+    // one contains the other
+    assert!(titles_similar("Laptop Dell", "Laptop Dell XPS 13 i7"));
+    assert!(titles_similar("Laptop Dell XPS 13 i7", "Laptop Dell"));
+    // close Levenshtein distance
+    assert!(titles_similar("Ноутбук Dell", "Ноутбук Dellx"));
+    // empty titles are never similar
+    assert!(!titles_similar("", "Ноутбук"));
+    assert!(!titles_similar("Ноутбук", ""));
+    assert!(!titles_similar("", ""));
+    // clearly different titles
+    assert!(!titles_similar("Ноутбук", "Холодильник"));
+    assert!(!titles_similar("iPhone 13", "Samsung Galaxy S21"));
+}
+
+#[test]
+fn prices_similar_cases() {
+    // within max(1, larger/20)
+    assert!(prices_similar(Some(1000), Some(1010)));
+    assert!(prices_similar(Some(1000), Some(1050)), "diff 50 == 1000/20");
+    assert!(prices_similar(Some(10), Some(11)), "floor of 1 for small prices");
+    // 1051: diff 51 <= max(1, 1051/20) = 52, still within tolerance
+    assert!(prices_similar(Some(1000), Some(1051)));
+    // outside tolerance (tolerance 52 for max 1053)
+    assert!(!prices_similar(Some(1000), Some(1053)), "diff 53 > 52");
+    assert!(!prices_similar(Some(10), Some(12)));
+    // missing price on either side never matches
+    assert!(!prices_similar(None, Some(100)));
+    assert!(!prices_similar(Some(100), None));
+    assert!(!prices_similar(None, None));
+}
+
+#[test]
+fn mark_near_duplicates_two_rows() {
+    let mut rows = vec![
+        near_row(1, "Ноутбук Dell XPS 13", Some(25000), "Київ", Some("Anna")),
+        near_row(2, "Ноутбук Dell XPS 13", Some(25100), "Київ", Some("anna")),
+    ];
+    let marked = mark_near_duplicates(&mut rows);
+    assert_eq!(marked, 1, "two near-duplicates -> one marked row");
+    assert!(rows[0].dup_of.is_none(), "first occurrence stays canonical");
+    assert_eq!(rows[1].dup_of, Some(json!(1)), "dup_of points at the first row's id");
+    assert_eq!(rows.len(), 2, "rows are never removed");
+}
+
+#[test]
+fn mark_near_duplicates_three_rows_chain_to_first() {
+    let mut rows = vec![
+        near_row(1, "Ноутбук Dell XPS 13", Some(25000), "Київ", None),
+        near_row(2, "Ноутбук Dell XPS 13", Some(25050), "Київ", None),
+        near_row(3, "Ноутбук Dell XPS 13 16GB", Some(25000), "Київ", None),
+    ];
+    let marked = mark_near_duplicates(&mut rows);
+    assert_eq!(marked, 2);
+    assert!(rows[0].dup_of.is_none());
+    assert_eq!(rows[1].dup_of, Some(json!(1)));
+    // the canonical base is the FIRST match, not the row before it
+    assert_eq!(rows[2].dup_of, Some(json!(1)), "3rd row points at row 1, not row 2");
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn mark_near_duplicates_requires_city_title_price_and_seller() {
+    // different city -> not marked
+    let mut rows = vec![
+        near_row(1, "Ноутбук Dell XPS 13", Some(25000), "Київ", None),
+        near_row(2, "Ноутбук Dell XPS 13", Some(25000), "Львів", None),
+    ];
+    assert_eq!(mark_near_duplicates(&mut rows), 0);
+    assert!(rows[1].dup_of.is_none());
+
+    // different seller (both present) -> not marked
+    let mut rows = vec![
+        near_row(1, "Ноутбук Dell XPS 13", Some(25000), "Київ", Some("Anna")),
+        near_row(2, "Ноутбук Dell XPS 13", Some(25000), "Київ", Some("Petro")),
+    ];
+    assert_eq!(mark_near_duplicates(&mut rows), 0);
+    assert!(rows[1].dup_of.is_none());
+
+    // price far apart -> not marked
+    let mut rows = vec![
+        near_row(1, "Ноутбук Dell XPS 13", Some(25000), "Київ", None),
+        near_row(2, "Ноутбук Dell XPS 13", Some(20000), "Київ", None),
+    ];
+    assert_eq!(mark_near_duplicates(&mut rows), 0);
+    assert!(rows[1].dup_of.is_none());
+
+    // unrelated title -> not marked
+    let mut rows = vec![
+        near_row(1, "Ноутбук Dell XPS 13", Some(25000), "Київ", None),
+        near_row(2, "Холодильник Bosch", Some(25000), "Київ", None),
+    ];
+    assert_eq!(mark_near_duplicates(&mut rows), 0);
+    assert!(rows[1].dup_of.is_none());
+}
+
+#[test]
+fn mark_near_duplicates_missing_seller_does_not_block() {
+    // one side missing seller -> still marked
+    let mut rows = vec![
+        near_row(1, "Ноутбук Dell XPS 13", Some(25000), "Київ", Some("Anna")),
+        near_row(2, "Ноутбук Dell XPS 13", Some(25000), "Київ", None),
+    ];
+    assert_eq!(mark_near_duplicates(&mut rows), 1);
+    assert_eq!(rows[1].dup_of, Some(json!(1)));
+    // the other direction as well
+    let mut rows = vec![
+        near_row(1, "Ноутбук Dell XPS 13", Some(25000), "Київ", None),
+        near_row(2, "Ноутбук Dell XPS 13", Some(25000), "Київ", Some("Anna")),
+    ];
+    assert_eq!(mark_near_duplicates(&mut rows), 1);
+    assert_eq!(rows[1].dup_of, Some(json!(1)));
 }

@@ -43,6 +43,7 @@ pub const ALLOWED_FIELDS: &[&str] = &[
     "id", "title", "price", "currency", "city", "date", "url", "description",
     "status", "condition", "category_id", "promoted", "business", "search_url",
     "source", "characteristics", "photos", "seller", "negotiable", "delivery",
+    "dup_of",
 ];
 
 // ---------------------------------------------------------------------------
@@ -149,6 +150,11 @@ pub struct Row {
     pub seller: Option<String>,
     pub negotiable: Option<bool>,
     pub delivery: Option<bool>,
+    /// Set when an earlier row in the same search result looks like a near
+    /// duplicate of this one (same city, similar title, similar price and a
+    /// compatible seller). The row itself is never removed; this only points
+    /// at the canonical (first) occurrence.
+    pub dup_of: Option<Value>,
 }
 
 impl Row {
@@ -290,10 +296,123 @@ pub fn row_to_mcp_fields(row: &Row, fields: &[String], desc_chars: usize) -> Val
                 Some(b) => { m.insert("delivery".into(), json!(b)); }
                 None => { m.insert("delivery".into(), Value::Null); }
             },
+            "dup_of" => match &row.dup_of {
+                Some(v) => { m.insert("dup_of".into(), v.clone()); }
+                None => { m.insert("dup_of".into(), Value::Null); }
+            },
             _ => {} // unknown names are ignored
         }
     }
     Value::Object(m)
+}
+
+// ---------------------------------------------------------------------------
+// Near-duplicate marking (pure helpers, no deps)
+// ---------------------------------------------------------------------------
+
+/// Lowercase (Unicode-aware) and keep only letters/digits, e.g. "Ноутбук Dell
+/// XPS-13!" -> "ноутбукdellxps13".
+pub fn normalize_title(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Iterative Levenshtein distance on char vectors (O(n*m), no dependencies).
+fn levenshtein(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// True when two titles look like the same offer: equal after normalization,
+/// one contains the other, or Levenshtein <= max(2, longer/5). Empty titles
+/// are never similar.
+pub fn titles_similar(a: &str, b: &str) -> bool {
+    let na = normalize_title(a);
+    let nb = normalize_title(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb || na.contains(&nb) || nb.contains(&na) {
+        return true;
+    }
+    let ca: Vec<char> = na.chars().collect();
+    let cb: Vec<char> = nb.chars().collect();
+    levenshtein(&ca, &cb) <= 2.max(ca.len().max(cb.len()) / 5)
+}
+
+/// True when both prices are present and within max(1, larger/20) of each other.
+pub fn prices_similar(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => (x - y).abs() <= 1.max(x.abs().max(y.abs()) / 20),
+        _ => false,
+    }
+}
+
+/// Trim + lowercase for city comparison.
+pub fn normalize_city(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+/// Trimmed, lowercased seller name; None when missing/empty (a missing seller
+/// must never block a duplicate match).
+pub fn normalize_seller(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .map(str::to_lowercase)
+        .filter(|s| !s.is_empty())
+}
+
+/// Mark near-duplicate rows in place: for the earliest i < j where city is
+/// equal (after normalization), titles are similar, prices are similar and
+/// the sellers are compatible, set rows[j].dup_of = Some(rows[i].id). Rows
+/// are never removed; the first occurrence stays canonical. Returns the
+/// number of rows marked.
+pub fn mark_near_duplicates(rows: &mut [Row]) -> usize {
+    let mut marked = 0usize;
+    for i in 0..rows.len() {
+        // A row already flagged as a duplicate is never a canonical base.
+        if rows[i].dup_of.is_some() {
+            continue;
+        }
+        let city_i = normalize_city(&rows[i].c);
+        let seller_i = normalize_seller(rows[i].seller.as_deref());
+        for j in (i + 1)..rows.len() {
+            if rows[j].dup_of.is_some() {
+                continue;
+            }
+            let city_eq = city_i == normalize_city(&rows[j].c);
+            let seller_ok = match (&seller_i, &normalize_seller(rows[j].seller.as_deref())) {
+                (Some(a), Some(b)) => a == b,
+                // missing on either side: not a blocker
+                _ => true,
+            };
+            if city_eq
+                && seller_ok
+                && titles_similar(&rows[i].t, &rows[j].t)
+                && prices_similar(rows[i].p, rows[j].p)
+            {
+                rows[j].dup_of = Some(rows[i].id.clone());
+                marked += 1;
+            }
+        }
+    }
+    marked
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +673,7 @@ pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -
         seller,
         negotiable,
         delivery,
+        dup_of: None,
     })
 }
 
@@ -682,6 +802,7 @@ pub fn parse_olx_html_detail(raw_html: &str, url: &str, max_desc_chars: usize) -
         seller: None,
         negotiable: None,
         delivery: None,
+        dup_of: None,
     };
     for obj in extract_json_ld_objects(raw_html) {
         if apply_jsonld_detail(&mut out, &obj, url, max_desc_chars) {
@@ -1503,6 +1624,7 @@ pub fn parse_olx_html_search(
                     seller: None,
                     negotiable: None,
                     delivery: None,
+                    dup_of: None,
                 };
                 if include_desc {
                     let raw_desc = val_to_string(item.get("description").unwrap_or(&Value::Null));
@@ -1554,6 +1676,7 @@ pub fn parse_olx_html_search(
                 seller: None,
                 negotiable: None,
                 delivery: None,
+                dup_of: None,
             };
             apply_jsonld_detail(&mut rec, &obj, base_url, max_desc_chars);
             let title = rec.t.clone();
@@ -1611,6 +1734,7 @@ pub fn parse_olx_html_search(
                 seller: rec.seller,
                 negotiable: rec.negotiable,
                 delivery: rec.delivery,
+                dup_of: None,
             };
             rows.push(row);
         }
@@ -1659,6 +1783,7 @@ pub fn parse_olx_html_search(
                 seller: None,
                 negotiable: None,
                 delivery: None,
+                dup_of: None,
             };
             rows.push(row);
         }
@@ -2090,6 +2215,7 @@ pub fn search_olx(req: &SearchRequest) -> Result<SearchOutcome, OlxError> {
     // Local title filter (exclude_words): removed rows count towards 'filtered'.
     let excluded = drop_excluded(&mut rows, &req.exclude_words);
     let filtered = promoted_filtered + excluded;
+    mark_near_duplicates(&mut rows);
     let has_more = compute_has_more(total_available, start_offset, rows.len() + filtered, last_page_full);
     Ok(SearchOutcome {
         total_available,
@@ -2213,6 +2339,7 @@ fn html_fallback_search(req: &SearchRequest, limit_eff: i64, pages: i64) -> Resu
     };
     // Local title filter (exclude_words): removed rows count towards 'filtered'.
     filtered += drop_excluded(&mut rows, &req.exclude_words);
+    mark_near_duplicates(&mut rows);
     let mut unapplied_filters: Vec<String> = Vec::new();
     if req.offset.max(0) > 0 {
         unapplied_filters.push("offset (HTML fallback ignores it)".to_string());

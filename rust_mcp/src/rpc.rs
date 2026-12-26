@@ -115,7 +115,7 @@ fn tool_ok_result(payload: &Value) -> Value {
 pub fn tools_list() -> Value {
     let olx_search = json!({
         "name": "olx_search",
-        "description": "Search OLX.ua listings by keyword. Use 'query' for one keyword or 'queries' for up to 10 in one call (returns a 'results' array); 'exclude_words' drops offers whose title contains any listed word (removed counts appear in 'filtered'). Returns compact offer rows with default fields id, title, price, city, url (use 'fields' to request others). Each response also carries additive 'warnings' hints (rows far below the sample median price, spare-parts/dismantling, barter or prepayment mentions; multi-query responses merge them top-level with a 'query' key, capped at 20 with 'warnings_total') — hints never filter rows. Uses the OLX JSON API with an HTML fallback when the API blocks the request.",
+        "description": "Search OLX.ua listings by keyword. Use 'query' for one keyword or 'queries' for up to 10 in one call (returns a 'results' array); 'exclude_words' drops offers whose title contains any listed word (removed counts appear in 'filtered'). Returns compact offer rows with default fields id, title, price, city, url (use 'fields' to request others). Offers that look like near-duplicates of an earlier row (same city, similar title and price, compatible seller) are marked but never removed: 'dup_of' points at the canonical row's id and a top-level 'duplicates' array lists every marked row. Each response also carries additive 'warnings' hints (rows far below the sample median price, spare-parts/dismantling, barter or prepayment mentions; multi-query responses merge them top-level with a 'query' key, capped at 20 with 'warnings_total') — hints never filter rows. Uses the OLX JSON API with an HTML fallback when the API blocks the request.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -195,7 +195,7 @@ pub fn tools_list() -> Value {
                 "fields": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery. Also accepts a comma-separated string. Default: id, title, price, city, url."
+                    "description": "Optional field subset. Allowed: id, title, price, currency, city, date, url, condition, category_id, promoted, business, search_url, source, characteristics, photos, seller, negotiable, delivery, dup_of. Also accepts a comma-separated string. Default: id, title, price, city, url."
                 }
             },
             "anyOf": [
@@ -685,6 +685,20 @@ fn search_result_payload(query: &str, outcome: &SearchOutcome, fields: &[String]
         .collect();
     m.insert("returned".into(), json!(items.len()));
     m.insert("items".into(), Value::Array(items));
+    // Near-duplicates are marked, never removed: one entry per row whose
+    // dup_of is set, in the original row order.
+    let duplicates: Vec<Value> = outcome
+        .rows
+        .iter()
+        .filter_map(|r| {
+            let dup_of = r.dup_of.as_ref()?;
+            let mut o = Map::new();
+            o.insert("id".into(), r.id.clone());
+            o.insert("dup_of".into(), dup_of.clone());
+            Some(Value::Object(o))
+        })
+        .collect();
+    m.insert("duplicates".into(), Value::Array(duplicates));
     m.insert("source".into(), json!(outcome.source));
     m.insert("filtered".into(), json!(outcome.filtered));
     m.insert("has_more".into(), json!(outcome.has_more));
@@ -1557,6 +1571,7 @@ mod tests {
             seller: None,
             negotiable: None,
             delivery: None,
+            dup_of: None,
         }
     }
 
@@ -1695,6 +1710,7 @@ mod tests {
             seller: None,
             negotiable: None,
             delivery: None,
+            dup_of: None,
         }
     }
 
@@ -1733,6 +1749,71 @@ mod tests {
         // warnings are hints only: all five rows are still returned
         assert_eq!(payload["returned"], json!(5));
         assert_eq!(payload["query"], json!("laptop"));
+        // no row is a near-duplicate here: the key is always present, empty
+        assert_eq!(payload["duplicates"], json!([]));
+    }
+
+    #[test]
+    fn search_result_payload_lists_marked_duplicates() {
+        let mut r1 = warn_row(1, "Ноутбук Dell", Some(25000), None);
+        r1.dup_of = None;
+        let mut r2 = warn_row(2, "Ноутбук Dell XPS", Some(25010), None);
+        r2.dup_of = Some(json!(1));
+        let mut r3 = warn_row(3, "Ноутбук Acer", Some(15000), None);
+        r3.dup_of = None;
+        let mut r4 = warn_row(4, "Ноутбук Dell XPS 13", Some(25000), None);
+        r4.dup_of = Some(json!(1));
+        let outcome = SearchOutcome {
+            total_available: Some(4),
+            fetched: 4,
+            pages_fetched: 1,
+            rows: vec![r1, r2, r3, r4],
+            source: "api".to_string(),
+            filtered: 0,
+            has_more: false,
+            unapplied_filters: vec![],
+        };
+        let payload = search_result_payload("laptop", &outcome, &[], "UAH");
+        // only marked rows appear, in the original row order
+        assert_eq!(
+            payload["duplicates"],
+            json!([
+                {"id": 2, "dup_of": 1},
+                {"id": 4, "dup_of": 1},
+            ])
+        );
+        // marking never removes rows
+        assert_eq!(payload["returned"], json!(4));
+    }
+
+    #[test]
+    fn row_to_mcp_fields_includes_dup_of() {
+        let mut row = warn_row(7, "Ноутбук Dell", Some(25000), None);
+        row.dup_of = Some(json!(3));
+        let fields = vec!["id".to_string(), "title".to_string(), "dup_of".to_string()];
+        let v = row_to_mcp_fields(&row, &fields, 0);
+        assert_eq!(v["id"], json!(7));
+        assert_eq!(v["dup_of"], json!(3));
+        // not requested -> not present
+        let fields2 = vec!["id".to_string()];
+        let v2 = row_to_mcp_fields(&row, &fields2, 0);
+        assert!(v2.get("dup_of").is_none());
+        // dup_of None serializes as null when requested
+        let row2 = warn_row(8, "Ноутбук Acer", Some(15000), None);
+        let v3 = row_to_mcp_fields(&row2, &fields, 0);
+        assert_eq!(v3["dup_of"], Value::Null);
+        // dup_of is an allowed field name
+        assert!(ALLOWED_FIELDS.contains(&"dup_of"));
+        // but not part of the search defaults
+        assert!(!crate::olx::SEARCH_DEFAULT_FIELDS.contains(&"dup_of"));
+    }
+
+    #[test]
+    fn fields_accept_dup_of() {
+        let args: Map<String, Value> =
+            serde_json::from_str(r#"{"fields":["dup_of"]}"#).expect("args parse");
+        let parsed = parse_fields_arg(&args).expect("dup_of is an allowed field name");
+        assert_eq!(parsed, Some(vec!["dup_of".to_string()]));
     }
 
     #[test]
