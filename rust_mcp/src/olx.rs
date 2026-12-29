@@ -1044,6 +1044,12 @@ pub fn error_hint(code: &str) -> (bool, &'static str) {
         "NO_LISTING_DATA" | "API_INVALID_RESPONSE" | "INVALID_JSON" | "PRERENDERED_STATE_ERROR" => {
             (false, "The response could not be parsed as a listing. Try another URL or retry later.")
         }
+        // Internal server failure (e.g. a recovered panic): retrying the same
+        // request is unlikely to help, so point the caller at the workaround.
+        "INTERNAL_ERROR" => (
+            false,
+            "Unexpected server-side error. Fetch this target separately or report the issue instead of retrying blindly.",
+        ),
         _ if code.starts_with("HTTP_5") => (
             true,
             "Transient network or HTTP error. Retry the same request after a short pause.",

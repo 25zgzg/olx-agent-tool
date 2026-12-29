@@ -21,7 +21,18 @@ fn main() {
         if line.trim().is_empty() {
             continue;
         }
-        match olx_mcp::rpc::handle_line(&line) {
+        // A panic inside a request must not kill the server: recover it with
+        // catch_unwind, answer INTERNAL_ERROR (or stay silent for
+        // notifications) and keep serving. The default panic hook still
+        // prints diagnostics to stderr.
+        let response =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                olx_mcp::rpc::handle_line(&line)
+            })) {
+                Ok(r) => r,
+                Err(_) => olx_mcp::rpc::panic_error_response(&line),
+            };
+        match response {
             Some(response) => {
                 if writeln!(out, "{}", response).is_err() || out.flush().is_err() {
                     break; // client gone

@@ -5,7 +5,7 @@ description: Use when the user asks to search or analyze the Ukrainian OLX marke
 
 # OLX Marketplace (olx-mcp)
 
-The `olx-mcp` Rust MCP server (stdio JSON-RPC 2.0, MCP protocol `2024-11-05`, server version 0.2.0) exposes five tools for searching and analyzing listings on olx.ua. Primary path is the OLX JSON API (`https://www.olx.ua/api/v1/offers`); when the API blocks (403/bot detection) the server falls back to listing HTML (prerendered state → JSON-LD → anchor links). stdout carries JSON-RPC only; diagnostics go to stderr.
+The `olx-mcp` Rust MCP server (stdio JSON-RPC 2.0, MCP protocol `2024-11-05`, server version 0.2.1) exposes five tools for searching and analyzing listings on olx.ua. Primary path is the OLX JSON API (`https://www.olx.ua/api/v1/offers`); when the API blocks (403/bot detection) the server falls back to listing HTML (prerendered state → JSON-LD → anchor links). stdout carries JSON-RPC only; diagnostics go to stderr.
 
 If the binary is missing: `cd rust_mcp && cargo build --release` produces `target/release/olx-mcp`.
 
@@ -16,7 +16,7 @@ If the binary is missing: `cd rust_mcp && cargo build --release` produces `targe
 | `olx_search` | Keyword search, compact offer rows | `query` XOR `queries` (1..10 strings); `exclude_words`; `limit` 1..50 (20); `pages` 1..10 (1); `offset` ≥0 (0, API path only); `min_price`/`max_price` ≥0; `category_id`; `city_id`/`region_id` ≥1 (API path only); `currency` (UAH); `sort` (`created_at:desc`); `skip_promoted` (false); `fields`; `state_file`; `only_new` (false, requires `state_file`) |
 | `olx_price_stats` | Price statistics instead of listings | Same search args as `olx_search` minus `fields`/`desc_chars` (both rejected); plus `top` 0..20 (5). No state-file support |
 | `olx_detail` | Details of one offer | `url` and/or `id` ≥1 (at least one); `fields`; `desc_chars` 0..4000 (400) |
-| `olx_details_batch` | Details for up to 10 targets, sequential | `targets` 1..10 (ids or olx URLs); `fields`; `desc_chars` |
+| `olx_details_batch` | Details for up to 10 targets, parallel, up to 3 at a time | `targets` 1..10 (ids or olx URLs); `fields`; `desc_chars` |
 | `olx_facets` | Category ids matching a query | `query` (required, non-empty); `limit` 1..50 (30) |
 
 Notes:
@@ -61,7 +61,7 @@ Notes:
 
 - One call: at most 500 rows (`limit` 50 × `pages` 10). Deeper paging: `offset` (API path only; HTML fallback ignores it).
 - Several keywords: `queries` (1..10). Any failing query aborts the whole call with `query "X": <message>` — retry the failing keyword alone.
-- After narrowing, fetch up to 10 details in one `olx_details_batch` call. Per-target failures are reported inside `results` without stopping the loop; an item is `ok: true` even when its status is `removed`/`not_found`.
+- After narrowing, fetch up to 10 details in one `olx_details_batch` call. Parallel, with at most 3 fetches in flight at a time. Per-target failures are reported inside `results` without stopping the loop; an item is `ok: true` even when its status is `removed`/`not_found`. Even an internal error on one target (including a recovered panic, `INTERNAL_ERROR`) is reported per item.
 
 ## Known OLX API limits
 

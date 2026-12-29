@@ -1,6 +1,6 @@
 [package]
 name = "olx-mcp"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Low-memory Rust MCP server (stdio JSON-RPC 2.0) for OLX.ua search and detail"
 
@@ -15,4 +15,6 @@ strip = true
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# panic stays at the default "unwind": main.rs wraps handle_line in
+# catch_unwind, so a panic becomes an INTERNAL_ERROR response instead of
+# killing the server (see rpc::panic_error_response).

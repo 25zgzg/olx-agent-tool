@@ -1,10 +1,10 @@
 # olx-mcp — low-memory Rust MCP server for OLX.ua
 
-A stdio JSON-RPC 2.0 server (MCP protocol `2024-11-05`, server version **0.2.0**) exposing five tools: `olx_search`, `olx_price_stats`, `olx_detail`, `olx_details_batch`, `olx_facets`. It is a Rust port of the OLX search/detail logic in the parent project's `web_agent_tool.py`, built to run under a local model with a small memory footprint.
+A stdio JSON-RPC 2.0 server (MCP protocol `2024-11-05`, server version **0.2.1**) exposing five tools: `olx_search`, `olx_price_stats`, `olx_detail`, `olx_details_batch`, `olx_facets`. It is a Rust port of the OLX search/detail logic in the parent project's `web_agent_tool.py`, built to run under a local model with a small memory footprint.
 
-- **Binary:** `target/release/olx-mcp` (~2.1 MB, stripped)
+- **Binary:** `target/release/olx-mcp` (~2.3 MB, stripped; 2.30 MiB measured)
 - **Deps:** `ureq` 2 (json), `serde_json`, `url`, `urlencoding` — unchanged from 0.1.x, nothing added
-- **Release profile:** `strip = true`, `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`
+- **Release profile:** `strip = true`, `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "unwind"` — `main.rs` wraps `handle_line` in `catch_unwind`, so a panic becomes an `INTERNAL_ERROR` response (`rpc::panic_error_response`) instead of killing the server; diagnostics still go to stderr
 - **No runtime installs, no shelling out, no code eval.** Diagnostics go to stderr only; stdout carries JSON-RPC lines exclusively.
 
 ## Build
@@ -54,6 +54,7 @@ Tool execution failures are reported as MCP results with `isError: true` carryin
 | `HTTP_404` | Listing not found |
 | `NO_LISTING_DATA` | Response could not be parsed as a listing |
 | `STATE_ERROR` | State file unreadable or corrupt |
+| `INTERNAL_ERROR` | Unexpected internal failure (a recovered panic) — reported, the server keeps serving |
 
 In multi-query mode a failing query aborts the whole call with the message `query "X": <message>`.
 
@@ -148,7 +149,7 @@ Fetch strategy and `status` values (`active`, `removed`, `not_found`):
 
 ### `olx_details_batch`
 
-Fetch details for 1..10 targets (offer ids or olx listing URLs) in one call, **sequentially**. Arguments are validated up front; per-target failures are reported inside `results` without stopping the loop.
+Fetch details for 1..10 targets (offer ids or olx listing URLs) in one call, **in parallel** with at most 3 concurrent fetches (`BATCH_CONCURRENCY = 3`, matching the Python batch default), processed in chunks; `results` keep the input order. Arguments are validated up front; per-target failures — including a recovered panic, which becomes an `INTERNAL_ERROR` item — are reported inside `results` without stopping the batch.
 
 | Argument | Type | Range | Default | Notes |
 |---|---|---|---|---|
@@ -156,7 +157,7 @@ Fetch details for 1..10 targets (offer ids or olx listing URLs) in one call, **s
 | `fields` | array or CSV | — | same as `olx_detail` | |
 | `desc_chars` | integer | 0..4000 | 400 | |
 
-Response: `{count, ok, failed, results, untrusted_content, notice}`. Per item: success `{target, ok: true, item}` — `ok: true` even when `item.status` is `not_found`/`removed` (the lookup succeeded); failure `{target, ok: false, error: {code, message, retryable, hint, status?}}`.
+Response: `{count, ok, failed, results, untrusted_content, notice}`. Per item: success `{target, ok: true, item}` — `ok: true` even when `item.status` is `not_found`/`removed` (the lookup succeeded); failure `{target, ok: false, error: {code, message, retryable, hint, status?}}`. A panic inside one target's worker is caught and becomes a per-item failure with `code: "INTERNAL_ERROR"`; the other items are unaffected.
 
 ### `olx_facets`
 
@@ -172,10 +173,10 @@ Returns `{query, scanned, facets: [{cat_id, count, sample}]}` — `sample` is th
 ## Tests
 
 ```bash
-cargo test --offline   # 164 passed, 0 failed
+cargo test --offline --locked   # 213 passed (211 unit + 2 integration), 0 failed
 ```
 
-All tests use inline fixtures and call the pure parsing/validation functions only — no network access (host validation is tested without DNS resolution). Fixture names and coverage live in `src/olx_tests.rs` plus inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`, `src/fetch.rs`.
+All tests are offline — nothing touches the network. Most use inline fixtures and call the pure parsing/validation functions directly (host validation is tested without DNS resolution); `tests/server_loop.rs` spawns the real binary over stdio pipes with bounded timeouts, and the `fetch.rs` tests construct real `ureq` agents without sending any requests. Fixture names and coverage live in `src/olx_tests.rs` plus inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`, `src/fetch.rs`, and the integration test in `tests/server_loop.rs`.
 
 ## Measured footprint (live, 2026-12-26; 0.1.0 build)
 
@@ -217,6 +218,9 @@ Live-verified 2026-12-26, same behaviour as the Python tool:
 - **Bot-block detection matches Python.** On HTTP 403 the server switches to the HTML fallback; responses that look like a challenge page are also detected from body/header signatures (known bot tokens, `cf-mitigated`, captcha hints) and surface as `BOT_BLOCKED`.
 - **Entity unescaping runs once** per text run (Python additionally double-unescapes `title`/`aria-label` attributes — `_html_attr` then `_clean_text`; only double-escaped entities would differ, which does not occur on OLX pages).
 - **No descriptions in `olx_search`** — by design, to keep responses compact.
+- **`Retry-After` is honored on 429/5xx retries** — integer seconds, clamped to 5 s; the delay is `max(linear backoff, server value)`. Rust-only divergence: the Python tool ignores `Retry-After`.
+- **`olx_details_batch` is parallel with a 3-way cap** (`BATCH_CONCURRENCY = 3`) — Rust-only divergence: the Python CLI has a batch command with concurrency 3, while the Rust server fetches in chunks of at most 3 concurrent targets and keeps the input order in `results`.
+- **Panic recovery surfaces as `INTERNAL_ERROR`** — a panic in a request handler becomes an `INTERNAL_ERROR` response and the server keeps serving; in `olx_details_batch` it becomes a per-item `INTERNAL_ERROR` entry and the other items are unaffected.
 
 ## API shape note
 

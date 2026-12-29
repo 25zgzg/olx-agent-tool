@@ -1,6 +1,52 @@
 # olx_agent_tool — статус
 
-Оновлено: 2026-12-26
+Оновлено: 2026-12-30
+
+## Доопрацювання 2026-12-30 (надійність сервера + CI)
+
+- **Атомарний запис стану:** `save_state_file` (`rust_mcp/src/rpc.rs`) пише
+  через `<path>.<pid>.tmp` + `rename` поверх цільового файлу — краш під час
+  запису більше не псує існуючий `state_file` (нові тести: атомарність і
+  відсутність tmp-сміття).
+- **Стійкість до panic:** `panic = "abort"` прибрано з release-профілю;
+  `main.rs` обгортає `handle_line` у `catch_unwind` — panic у запиті тепер
+  повертає `INTERNAL_ERROR` (нова функція `rpc::panic_error_response`), сервер
+  продовжує роботу; діагностика лишається у stderr.
+- **Lenient marked sections (Python):** `_CleanHTMLParser.parse_marked_section`
+  override — stdlib кидає AssertionError на невідомі status keywords
+  (`<![foo[...]]>`), тож fuzz-корпус падав; тепер секція толерується і
+  паралсюється далі (3 регресійні тести + 13 probe-тестів у
+  `test_web_agent_tool_fixes.py`).
+- **CI:** `.github/workflows/ci.yml` — `cargo test --locked` + `pytest -q`
+  на кожен push/PR (`dev`, `main`).
+- Тести: Rust 164 → **181** (+2 на атомарність/panic-відповідь, +14 probe-тестів
+  у `rpc.rs`, +1 інтеграційний stdio-лооп `rust_mcp/tests/server_loop.rs`);
+  Python 749 → **766** (+3 регресії marked sections, +13 probe-тестів →
+  14 items з параметризацією). README та `rust_mcp/README.md` оновлено під
+  нові числа. Обидва сьюти прогнані локально: 181 passed / 766 passed,
+  0 failed; product-код під час написання probe-тестів не змінювався — усі
+  специфіковані поведінки вже трималися.
+
+## Доопрацювання 2026-12-30 (2): productивність і стійкість до rate-limit
+
+- **Паралельний `olx_details_batch`** (`rust_mcp/src/rpc.rs`): новий `par_map`
+  на `std::thread::scope` (по воркеру на цілю, результати суворо в input-
+  порядку, panic воркера прокидається через `catch_unwind` у `main.rs`);
+  усі цілі парсяться уперед, невалідні дають per-item `INVALID_INPUT` без
+  мережі. Batch із 10 оферів тепер ≈ час найдовшого запиту, а не їх суми.
+- **`Retry-After` на 429/5xx** (`rust_mcp/src/fetch.rs`): `retry_after_secs`
+  (цілі секунди, trim, clamp 30s; HTTP-date/дробові/overflow → None) і
+  `retry_delay_ms(attempt, retry_after)` = max(лінійний 0.4→3.0s, серверний).
+- **Кеш `ureq::Agent`** (`rust_mcp/src/fetch.rs`): `agent_for(timeout)` —
+  один агент (і пул з'єднань) на таймаут, стійкий до poison; TLS-handshake
+  більше не робиться на кожен запит у живому сервері.
+- Тести: Rust 181 → **209** (+11 базових par_map/retry/agent-тестів та
+  +17 probe-тестів: exactly-once counter, вкладені scopes, `Arc<Mutex>`
+  collect, unicode-цифри/NBSP, `i32::MAX` без overflow, concurrent
+  `agent_for` через Barrier, stdio-інтеграція batch-порядку). Python без
+  змін: **766**. Обидва сьюти прогнані локально: 209 / 766 passed,
+  0 failed; product-код під час probe-раунду не змінювався. Описи тулів
+  «sequential → parallel» оновлені в schema та README (root і rust_mcp).
 
 ## Де зупинились
 Rust MCP-сервер `olx-mcp` **0.2.0** у `rust_mcp/` (на гілці `dev`, `98f4a3c`; розробка —
