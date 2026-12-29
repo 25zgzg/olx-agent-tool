@@ -76,7 +76,8 @@
   sha256 assets звірені з `SHA256SUMS.txt`.
 
 ## Де зупинились
-Rust MCP-сервер `olx-mcp` **0.2.1** — опубліковано на GitHub: `dev` = `d0f7fd0`, annotated-тег
+Rust MCP-сервер `olx-mcp` **0.2.1** — опубліковано на GitHub: релізний зріз `dev` = `d0f7fd0`
+(після нього — лише STATUS-коміти, без змін коду), annotated-тег
 `v0.2.1`, Release на 6 assets; тести 213 Rust / 766 Python (див. розділ «Реліз v0.2.1» вище).
 Локальна WIP-гілка користувача `feature/olx-mcp-0.2.1-fixes` лишається незмердженою.
 
@@ -312,7 +313,7 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
-- Реліз v0.2.1 опубліковано на GitHub (`dev` = `d0f7fd0`, тег `v0.2.1`, Release з 6 assets — див.
+- Реліз v0.2.1 опубліковано на GitHub (релізний зріз `dev` = `d0f7fd0`, тег `v0.2.1`, Release з 6 assets — див.
   розділ «Реліз v0.2.1»); попередній v0.2.0 — `98f4a3c`, тег `v0.2.0`. Локальні гілки
   `feature/local-qwen-rust-mcp` і `feature/search-olx-pagination` лишились.
 - **Наступне:** runtime-перевірка Windows-.exe на справжній машині (зараз лише статична);
@@ -346,9 +347,12 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - Rust PoC: `powershell -ExecutionPolicy Bypass -File rust_poc\run_poc.ps1`.
 
 ## Знімок репо
-- `dev` = `d0f7fd0` (запушено в `github`): 0.2.0 (`98f4a3c`, тег `v0.2.0`) + 0.2.1 (merge
-  `feature/olx-mcp-0.2.1-release`, `d0f7fd0`); тег `v0.2.1` (annotated) → `d0f7fd0`.
+- `dev` = `d0f7fd0` (релізний зріз, запушено в `github`): 0.2.0 (`98f4a3c`, тег `v0.2.0`) + 0.2.1 (merge
+  `feature/olx-mcp-0.2.1-release`, `d0f7fd0`) + STATUS-коміти `01a3c59`, `8b75235`, далі — merge
+  `feature/status-0.2.1-snapshot-fix`; тег `v0.2.1` (annotated, `9455130`) → `d0f7fd0`.
 - `feature/release-0.2.1-notes` — STATUS-коміт про реліз 0.2.1 (запушено в `github`).
+- `feature/status-0.2.1-snapshot-fix` — STATUS-коміт: уточнення, що `dev` = релізний зріз `d0f7fd0`
+  + STATUS-коміти (запушено в `github`).
 - `feature/local-qwen-rust-mcp` = `45fae67` (25 комітів поверх `dev`-бази `3c86aea`): Rust MCP-сервер
   `olx-mcp` 0.2.0, 164 passed; змерджено в `dev`, запушено.
 - `feature/search-olx-pagination` (`4866553`) — історію містить `dev`.
@@ -359,4 +363,4 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
   `feature/olx-jsonld-stats-desc`, `feature/olx-live-fixes`, `chore/repo-presentation`,
   `feature/pasted-olx-compatibility`, `feature/olx-plan-day1`, `feature/olx-plan-day2`,
   `feature/olx-risk-spec-tests`, `feature/olx-tests-hardening`, `feature/search-olx-pagination`,
-  `feature/local-qwen-rust-mcp`.
+  `feature/local-qwen-rust-mcp`, `feature/status-0.2.1-snapshot-fix`.
