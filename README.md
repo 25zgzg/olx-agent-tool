@@ -4,9 +4,9 @@
 
 **An agent-ready OLX.ua toolkit. The product is `olx-mcp`: a low-memory Rust MCP server exposing five OLX tools over stdio. The Python CLIs stay in the repo as the reference implementation / prototype, and the `olx-marketplace` skill teaches an agent how to drive the server.**
 
-![Rust tests](https://img.shields.io/badge/rust%20tests-209%20passed-orange?logo=rust&logoColor=white)
+![Rust tests](https://img.shields.io/badge/rust%20tests-213%20passed-orange?logo=rust&logoColor=white)
 ![Python tests](https://img.shields.io/badge/python%20tests-766%20passed-2ea043?logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.2.0-blue)
+![Version](https://img.shields.io/badge/version-0.2.1-blue)
 ![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20network-1f6feb)
 ![Status](https://img.shields.io/badge/status-active-brightgreen)
 
@@ -14,11 +14,11 @@
 
 ---
 
-`olx-mcp` (in `rust_mcp/`, v0.2.0) is a self-contained stdio MCP server (JSON-RPC 2.0, MCP
+`olx-mcp` (in `rust_mcp/`, v0.2.1) is a self-contained stdio MCP server (JSON-RPC 2.0, MCP
 protocol `2024-11-05`) exposing five tools for searching and analyzing listings on olx.ua.
 It talks to the public OLX search API (`https://www.olx.ua/api/v1/offers`) with an HTML
-fallback chain when the API blocks (403/bot detection). The release binary is ~2 MB,
-has no runtime dependencies, runs with a low RSS, and is covered by 209 offline tests.
+fallback chain when the API blocks (403/bot detection). The release binary is ~2.3 MB,
+has no runtime dependencies, runs with a low RSS, and is covered by 213 offline tests.
 
 The Python tools in the repo root are the **reference implementation and prototype layer**:
 they are where every feature was first explored and where behaviour is verified, and the
@@ -35,7 +35,7 @@ the server and the skill.
 
 ```
 rust_mcp/            ← PRODUCT / runtime: Rust MCP server (binary `olx-mcp`,
-                         stdio JSON-RPC 2.0, 5 tools, 209 offline tests)
+                         stdio JSON-RPC 2.0, 5 tools, 213 offline tests)
 skill/               ← agent instructions: opencode skill `olx-marketplace`
 web_agent_tool.py    ← reference / prototype: general-purpose web & OLX parser CLI
 olx_agent_tool.py    ← reference / prototype: GPU-focused OLX watcher CLI
@@ -84,7 +84,7 @@ Replace the command path with the absolute path to the binary on your machine.
 | `aarch64-unknown-linux-gnu` | dynamic glibc ≥ 2.30 |
 | `x86_64-pc-windows-gnu` | static CRT, `.exe` |
 
-Release artifacts are packaged as zips, each named `olx-mcp-0.2.0-<target>.zip` and holding
+Release artifacts are packaged as zips, each named `olx-mcp-0.2.1-<target>.zip` and holding
 the binary, a README and `skill/olx-marketplace/SKILL.md`; the skill alone is also published
 as `olx-marketplace-skill.zip`. Download them from
 <https://github.com/25zgzg/olx-agent-tool/releases/latest> (`SHA256SUMS.txt` is attached to
@@ -100,7 +100,7 @@ Five tools are exposed (full argument reference, response shapes and error codes
 | `olx_search` | Keyword search on olx.ua: compact offer rows, 1–10 queries, price/category/city filters, optional `state_file` + `only_new` for new-listing monitoring |
 | `olx_price_stats` | Same search filters, but returns price statistics (min/max/avg/median/quartiles, category counts, cheapest `top` N) instead of listings |
 | `olx_detail` | Full details of one offer by URL and/or id: status, price, condition, seller, characteristics, photos, truncated description |
-| `olx_details_batch` | Details for up to 10 ids/URLs in one call, fetched in parallel (results keep input order); per-target failures reported without aborting the batch |
+| `olx_details_batch` | Details for up to 10 ids/URLs in one call, fetched in parallel with at most 3 concurrent fetches (results keep input order); per-target failures — including a recovered panic (`INTERNAL_ERROR`) — are reported per item without aborting the batch |
 | `olx_facets` | Category ids matching a query — feed the returned `cat_id` back as `category_id` in `olx_search` |
 
 Tool failures come back as MCP results with `isError: true` and a structured payload
@@ -152,7 +152,7 @@ Both suites run **offline** (no DNS, no external network; HTTP is mocked or serv
 local fixture).
 
 ```bash
-# Rust MCP server — 209 passed
+# Rust MCP server — 213 passed
 cd rust_mcp && cargo test            # or: cargo test --offline
 
 # Python reference tools — 766 passed (repo root)
