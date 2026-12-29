@@ -8,7 +8,9 @@
 // ---------------------------------------------------------------------------
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use olx_mcp::rpc::{PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
 use serde_json::{json, Value};
@@ -17,6 +19,11 @@ use serde_json::{json, Value};
 // requests and stays silent for the notification; anything chatty must fail
 // the test instead of hanging the suite.
 const MAX_RESPONSE_LINES: usize = 8;
+
+// Bound on every wait in a test (stdout collection and child exit): a
+// well-behaved server finishes in milliseconds, so a hung server fails fast
+// instead of blocking CI.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn spawn_server() -> Child {
     Command::new(env!("CARGO_BIN_EXE_olx-mcp"))
@@ -29,19 +36,59 @@ fn spawn_server() -> Child {
 
 fn collect_stdout_lines(child: &mut Child) -> Vec<String> {
     let stdout = child.stdout.take().expect("stdout is piped");
-    let mut reader = BufReader::new(stdout);
-    let mut lines = Vec::new();
-    for _ in 0..MAX_RESPONSE_LINES {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .unwrap_or_else(|e| panic!("reading stdout: {}", e));
-        if read == 0 {
-            break; // EOF: the server exited
+    // Read on a worker thread so the test can bound the wait with a deadline
+    // (BufRead::read_line on a hung server would block forever).
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut lines = Vec::new();
+        let mut err: Option<String> = None;
+        for _ in 0..MAX_RESPONSE_LINES {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break, // EOF: the server exited
+                Ok(_) => lines.push(line),
+                Err(e) => {
+                    err = Some(format!("reading stdout: {}", e));
+                    break;
+                }
+            }
         }
-        lines.push(line);
+        let _ = tx.send((lines, err));
+    });
+    match rx.recv_timeout(SESSION_TIMEOUT) {
+        Ok((lines, None)) => lines,
+        Ok((_, Some(err))) => panic!("{}", err),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("server did not deliver its responses within {:?}", SESSION_TIMEOUT);
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("stdout reader thread exited without a result");
+        }
     }
-    lines
+}
+
+/// Wait for the child to exit, killing it and failing the test when it
+/// overruns SESSION_TIMEOUT (a hung server must not block CI).
+fn wait_for_exit(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + SESSION_TIMEOUT;
+    loop {
+        match child.try_wait().expect("try_wait on the server") {
+            Some(status) => return status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("server did not exit within {:?} after EOF", SESSION_TIMEOUT);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 #[test]
@@ -114,7 +161,7 @@ fn stdio_loop_serves_garbage_tolerant_and_exits_cleanly() {
     assert_eq!(tools.len(), 5, "still 5 tools after the garbage");
 
     // closing stdin exits cleanly
-    let status = child.wait().expect("wait for the server to exit");
+    let status = wait_for_exit(&mut child);
     assert!(status.success(), "clean exit on EOF, got {:?}", status);
 }
 
@@ -188,6 +235,6 @@ fn details_batch_via_stdio_keeps_order_and_counts() {
     assert_eq!(tools.len(), 5, "still 5 tools after the batch");
 
     // closing stdin exits cleanly
-    let status = child.wait().expect("wait for the server to exit");
+    let status = wait_for_exit(&mut child);
     assert!(status.success(), "clean exit on EOF, got {:?}", status);
 }

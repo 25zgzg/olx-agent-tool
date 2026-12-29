@@ -5,9 +5,11 @@
 // redirects(0)) so every hop passes the SSRF gate: http/https scheme only, olx.ua / *.olx.ua
 // allowlist, no embedded credentials, and no private/loopback/link-local/multicast/
 // unspecified/CGNAT/IPv4-mapped IPs (checked after DNS resolution for hostnames).
-// Retries honor the server's Retry-After header (integer seconds, capped), and
-// ureq agents are cached per timeout so TCP/TLS connections are reused across
-// requests instead of handshaking a fresh connection for every fetch.
+// Retries honor the server's Retry-After header (integer seconds, capped at
+// RETRY_AFTER_MAX_SECS). Python ignores Retry-After; honoring it is a
+// deliberate Rust-only behavior. ureq agents are cached per timeout so
+// TCP/TLS connections are reused across requests instead of handshaking a
+// fresh connection for every fetch.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -95,9 +97,12 @@ fn bot_blocked_in_sample(sample: &str) -> bool {
     BOT_CHALLENGE_TOKENS.iter().any(|t| lower.contains(t))
 }
 
-// Upper bound (seconds) for a server-provided Retry-After: a misbehaving or
-// malicious server cannot stall the retry loop for longer than this.
-const RETRY_AFTER_MAX_SECS: u64 = 30;
+// Upper bound (seconds) for a server-provided Retry-After. The stdio loop is
+// single-threaded, so a long server-supplied sleep stalls every other request:
+// 5s keeps that bounded (a request retries at most twice, so the worst case is
+// ~10s instead of ~60s). Deliberate Rust-only behavior: Python ignores
+// Retry-After entirely.
+const RETRY_AFTER_MAX_SECS: u64 = 5;
 
 /// Parse a Retry-After header value. Only the integer-seconds form is
 /// supported (the HTTP-date form gives None); values are clamped to
@@ -592,13 +597,13 @@ mod tests {
     #[test]
     fn retry_after_parses_integer_seconds_and_clamps() {
         assert_eq!(retry_after_secs(None), None);
-        assert_eq!(retry_after_secs(Some("5")), Some(5));
-        assert_eq!(retry_after_secs(Some(" 7 ")), Some(7));
+        assert_eq!(retry_after_secs(Some("5")), Some(5)); // exact cap
+        assert_eq!(retry_after_secs(Some(" 7 ")), Some(5)); // clamped
         assert_eq!(retry_after_secs(Some("0")), Some(0));
-        assert_eq!(retry_after_secs(Some("007")), Some(7));
-        assert_eq!(retry_after_secs(Some("30")), Some(30));
-        assert_eq!(retry_after_secs(Some("31")), Some(30)); // clamped
-        assert_eq!(retry_after_secs(Some("99999")), Some(30)); // clamped
+        assert_eq!(retry_after_secs(Some("007")), Some(5)); // clamped
+        assert_eq!(retry_after_secs(Some("30")), Some(5)); // clamped
+        assert_eq!(retry_after_secs(Some("31")), Some(5)); // clamped
+        assert_eq!(retry_after_secs(Some("99999")), Some(5)); // clamped
         assert_eq!(retry_after_secs(Some("99999999999999999999")), None); // overflow -> parse error
         assert_eq!(retry_after_secs(Some("-3")), None);
         assert_eq!(retry_after_secs(Some("1.5")), None);
@@ -625,8 +630,9 @@ mod tests {
     #[test]
     fn retry_delay_uses_server_retry_after_when_longer() {
         assert_eq!(retry_delay_ms(0, Some(5)), Duration::from_secs(5));
-        assert_eq!(retry_delay_ms(2, Some(12)), Duration::from_secs(12));
-        assert_eq!(retry_delay_ms(0, Some(30)), Duration::from_secs(30));
+        assert_eq!(retry_delay_ms(2, Some(4)), Duration::from_secs(4));
+        // the cap is the longest server wait that can reach retry_delay_ms
+        assert_eq!(retry_delay_ms(0, Some(RETRY_AFTER_MAX_SECS)), Duration::from_secs(5));
         // linear backoff wins when the server value is shorter
         assert_eq!(retry_delay_ms(10, Some(1)), Duration::from_secs(3));
         assert_eq!(retry_delay_ms(0, Some(0)), Duration::from_millis(400));
@@ -647,8 +653,8 @@ mod tests {
     fn retry_after_zero_padding_u64_max_and_negative_zero() {
         // leading zeros parse like the stdlib does
         assert_eq!(retry_after_secs(Some("00005")), Some(5));
-        // u64::MAX parses, then clamps to the 30s cap
-        assert_eq!(retry_after_secs(Some("18446744073709551615")), Some(30));
+        // u64::MAX parses, then clamps to the 5s cap
+        assert_eq!(retry_after_secs(Some("18446744073709551615")), Some(5));
         // "-0": u64 parsing rejects the minus sign -> parse error -> None
         assert_eq!(retry_after_secs(Some("-0")), None);
     }
@@ -663,14 +669,14 @@ mod tests {
     #[test]
     fn retry_delay_server_wait_and_linear_cap_interaction() {
         // the full server wait wins over the first linear step
-        assert_eq!(retry_delay_ms(0, Some(30)), Duration::from_secs(30));
+        assert_eq!(retry_delay_ms(0, Some(5)), Duration::from_secs(5));
         // linear 0.4*8 = 3.2 -> clamped to 3.0s, which beats the server's 2s
         assert_eq!(retry_delay_ms(7, Some(2)), Duration::from_secs(3));
     }
 
     #[test]
-    fn retry_after_max_secs_constant_is_30() {
-        assert_eq!(RETRY_AFTER_MAX_SECS, 30);
+    fn retry_after_max_secs_constant_is_5() {
+        assert_eq!(RETRY_AFTER_MAX_SECS, 5);
     }
 
     #[test]

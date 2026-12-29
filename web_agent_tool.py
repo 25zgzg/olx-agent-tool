@@ -590,6 +590,11 @@ class _CleanHTMLParser(HTMLParser):
         MS Office if/else/endif family), exactly like the stdlib's known
         families, and an unterminated section keeps the stdlib's ``-1``
         (wait-for-more-data) semantics instead of raising.
+
+        This path is reachable on CPython <= 3.13, where
+        ``HTMLParser.parse_html_declaration`` routes ``<![`` here; on 3.14+
+        ``<![`` goes to ``parse_bogus_comment`` instead, so the override is
+        dormant there (harmless).
         """
         rawdata = self.rawdata
         assert rawdata[i:i + 3] == "<![", "unexpected call to parse_marked_section()"

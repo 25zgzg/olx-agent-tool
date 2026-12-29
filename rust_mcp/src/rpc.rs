@@ -20,7 +20,7 @@ use crate::urls::is_olx_url;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "olx-mcp";
-pub const SERVER_VERSION: &str = "0.2.0";
+pub const SERVER_VERSION: &str = "0.2.1";
 
 // JSON-RPC 2.0 error codes
 pub const PARSE_ERROR: i64 = -32700;
@@ -29,6 +29,10 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 pub const INTERNAL_ERROR: i64 = -32603;
 
+// Maximum targets fetched concurrently by olx_details_batch (matches the
+// Python batch default): jobs run in chunks of this size so at most this many
+// requests hit OLX at once.
+const BATCH_CONCURRENCY: usize = 3;
 // Default description truncation for olx_detail (token economy); 0 = unlimited.
 const DETAIL_MAX_DESC_CHARS: usize = 400;
 // Upper bound accepted from the caller for 'desc_chars'.
@@ -755,12 +759,33 @@ fn load_state_file(path: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
+/// Process-wide counter for state temp file names: two saves in the same
+/// process (concurrent or back-to-back) always pick distinct temp paths.
+static STATE_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unique sibling temp path for a state save: `<path>.<pid>.<counter>.tmp`.
+fn state_tmp_path(target: &std::path::Path) -> std::path::PathBuf {
+    let counter = STATE_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = target.as_os_str().to_os_string();
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), counter));
+    std::path::PathBuf::from(tmp_name)
+}
+
 /// Write the versioned state format to `path`, creating parent directories
-/// when missing. The write is atomic: the new content goes to a sibling temp
-/// file (`<path>.<pid>.tmp`) and is renamed over the target, so a crash
-/// mid-write can never truncate or corrupt an existing state file. rename()
-/// replaces an existing target on both Windows and Unix. I/O errors are
-/// Err(msg); the temp file is removed when the rename fails.
+/// when missing. The write is atomic with respect to process crashes: the new
+/// content goes to a unique sibling temp file (`<path>.<pid>.<counter>.tmp`)
+/// that is written and sync_all()'d, then renamed over the target, so a crash
+/// mid-write cannot truncate or corrupt an existing state file. This is NOT a
+/// power-loss guarantee: the containing directory is not fsynced.
+/// - mode of the new file comes from the process umask (no explicit permissions);
+/// - rename() replaces an existing target on both Windows and Unix, and a
+///   symlink at the target is replaced by a regular file (the link target is
+///   not written through);
+/// - on Windows the rename may transiently fail if the target is held open by
+///   another process (e.g. antivirus) — the caller gets Err(msg) and the
+///   previous state file is left intact.
+/// I/O errors are Err(msg) naming the failing path; the temp file is removed
+/// (best effort) on any create/write/sync/rename failure.
 fn save_state_file(path: &str, offers: &Map<String, Value>) -> Result<(), String> {
     let target = std::path::Path::new(path);
     let parent = target.parent().unwrap_or(std::path::Path::new("."));
@@ -771,15 +796,26 @@ fn save_state_file(path: &str, offers: &Map<String, Value>) -> Result<(), String
     let root = json!({ "version": 1, "offers": offers });
     let text = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("cannot serialize state file '{}': {}", path, e))?;
-    let mut tmp_name = target.as_os_str().to_os_string();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = std::path::Path::new(&tmp_name);
-    std::fs::write(tmp, &text)
-        .map_err(|e| format!("cannot write state file '{}': {}", path, e))?;
-    std::fs::rename(tmp, target).map_err(|e| {
-        let _ = std::fs::remove_file(tmp);
-        format!("cannot replace state file '{}': {}", path, e)
-    })
+    let tmp = state_tmp_path(target);
+    let mut file = match std::fs::File::create(&tmp) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot create state file temp '{}': {}", tmp.display(), e));
+        }
+    };
+    let write_res = std::io::Write::write_all(&mut file, text.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write state file temp '{}': {}", tmp.display(), e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace state file '{}': {}", path, e));
+    }
+    Ok(())
 }
 
 /// Insert/overwrite state entries for every fetched row: {p, u, t, seen, cur},
@@ -1370,10 +1406,49 @@ enum BatchJob {
     Fetch(Value, Option<i64>, Option<String>),
 }
 
-/// olx_details_batch: fetch details for up to 10 targets in PARALLEL (one
-/// scoped thread per target), keeping 'results' in input order. All arguments
-/// are validated up front; per-target failures (bad target value, fetch/parse
-/// errors) are reported inside 'results' without stopping the batch.
+/// Run one batch item's work with panic isolation: a panic anywhere in the
+/// per-target work (payload building, network decode, ...) is caught here and
+/// turned into a per-item INTERNAL_ERROR entry carrying the original target
+/// value, instead of propagating through par_map and aborting the whole
+/// batch. Returns the per-item JSON entry and its success flag.
+fn isolated_batch_entry<F>(target: &Value, work: F) -> (Value, bool)
+where
+    F: FnOnce() -> (Value, bool),
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(entry) => entry,
+        Err(_) => (
+            json!({
+                "target": target.clone(),
+                "ok": false,
+                "error": error_value(
+                    "INTERNAL_ERROR",
+                    "Internal error while processing this target; other targets are unaffected.",
+                    None,
+                ),
+            }),
+            false,
+        ),
+    }
+}
+
+/// Map batch jobs to per-item entries in bounded chunks of BATCH_CONCURRENCY
+/// parallel jobs; chunks run sequentially and par_map keeps each chunk's
+/// input order, so the concatenated entries stay in overall input order. `f`
+/// is injected so tests can exercise chunking and ordering without network.
+fn run_batch_jobs(jobs: &[BatchJob], f: &(dyn Fn(&BatchJob) -> (Value, bool) + Sync)) -> Vec<(Value, bool)> {
+    let mut entries: Vec<(Value, bool)> = Vec::with_capacity(jobs.len());
+    for chunk in jobs.chunks(BATCH_CONCURRENCY) {
+        entries.extend(par_map(chunk, f));
+    }
+    entries
+}
+
+/// olx_details_batch: fetch details for up to 10 targets, at most
+/// BATCH_CONCURRENCY (3, matching the Python batch default) at a time, keeping
+/// 'results' in input order. All arguments are validated up front; per-target
+/// failures (bad target value, fetch/parse errors, and even a panic inside the
+/// per-target work) are reported inside 'results' without stopping the batch.
 fn run_olx_details_batch(args: &Map<String, Value>) -> Result<Value, String> {
     let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
     let raw_targets = parse_detail_targets(args).map_err(|e| invalid(&e))?;
@@ -1397,8 +1472,11 @@ fn run_olx_details_batch(args: &Map<String, Value>) -> Result<Value, String> {
         })
         .collect();
 
-    let entries = par_map(&jobs, &|job: &BatchJob| -> (Value, bool) {
-        match job {
+    let entries = run_batch_jobs(&jobs, &|job: &BatchJob| -> (Value, bool) {
+        let target = match job {
+            BatchJob::Bad(t, _) | BatchJob::Fetch(t, _, _) => t,
+        };
+        isolated_batch_entry(target, || match job {
             BatchJob::Bad(target, msg) => (
                 json!({"target": target.clone(), "ok": false, "error": error_value("INVALID_INPUT", msg, None)}),
                 false,
@@ -1419,7 +1497,7 @@ fn run_olx_details_batch(args: &Map<String, Value>) -> Result<Value, String> {
                     ),
                 }
             }
-        }
+        })
     });
 
     let mut ok_count = 0usize;
@@ -2636,6 +2714,41 @@ mod tests {
     }
 
     #[test]
+    fn state_tmp_path_includes_pid_counter_and_differs_per_call() {
+        let target = std::path::Path::new("/tmp/olx_state/state.json");
+        let a = state_tmp_path(target);
+        let b = state_tmp_path(target);
+        assert_ne!(a, b, "each call picks a unique temp file name");
+        let a_name = a.file_name().unwrap().to_string_lossy().into_owned();
+        let b_name = b.file_name().unwrap().to_string_lossy().into_owned();
+        let prefix = format!("state.json.{}.", std::process::id());
+        assert!(a_name.starts_with(&prefix) && a_name.ends_with(".tmp"), "{}", a_name);
+        assert!(b_name.starts_with(&prefix) && b_name.ends_with(".tmp"), "{}", b_name);
+        assert_eq!(a.parent(), target.parent(), "temp file is a sibling of the target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_state_file_create_failure_names_tmp_path_and_leaves_no_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = unique_temp("state_ro_dir");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).expect("chmod ro");
+        let mut offers = Map::new();
+        offers.insert("1".to_string(), json!({"p": 1, "u": "", "t": "", "seen": 1, "cur": null}));
+        let result = save_state_file(p, &offers);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("chmod rw");
+        let err = result.expect_err("creating the temp file in a read-only dir must fail");
+        assert!(err.contains(".tmp"), "the error names the temp path: {}", err);
+        assert!(!file.exists(), "target must not exist after a failed save");
+        let strays = tmp_files_in(&root);
+        assert!(strays.is_empty(), "no .tmp leftovers: {:?}", strays);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn save_state_file_bulk_1000_entries_roundtrip() {
         let root = unique_temp("state_bulk");
         std::fs::create_dir_all(&root).expect("mkdir");
@@ -3224,6 +3337,87 @@ mod tests {
         let mut expected: Vec<u64> = (0..16).collect();
         expected.sort_unstable();
         assert_eq!(collected, expected, "every index pushed exactly once");
+    }
+
+    #[test]
+    fn batch_isolates_panicking_item_and_keeps_other_results() {
+        // One item panics inside its per-target work; the batch must keep the
+        // other items' results in input order and turn the panic into a
+        // per-item INTERNAL_ERROR entry with the original target value.
+        let items: Vec<u64> = vec![10, 20, 30, 40];
+        let entries = par_map(&items, &|item: &u64| -> (Value, bool) {
+            let target = json!(item);
+            isolated_batch_entry(&target, || {
+                if *item == 20 {
+                    panic!("simulated per-target failure");
+                }
+                (json!({"target": item, "ok": true, "item": {"value": item * 2}}), true)
+            })
+        });
+        assert_eq!(entries.len(), 4, "no item is lost");
+        let expected = [10u64, 20, 30, 40];
+        for (i, ((entry, ok), t)) in entries.iter().zip(expected).enumerate() {
+            assert_eq!(entry["target"], json!(t), "entry {} keeps its input order", i);
+            if t == 20 {
+                assert!(!ok, "panicking item counts as failed");
+                assert_eq!(entry["ok"], json!(false));
+                assert!(entry.get("item").is_none());
+                assert_eq!(entry["error"]["code"], json!("INTERNAL_ERROR"));
+                assert_eq!(entry["error"]["retryable"], json!(false));
+                assert!(!entry["error"]["hint"].as_str().unwrap().is_empty());
+            } else {
+                assert!(ok, "non-panicking item {} succeeds", t);
+                assert_eq!(entry["ok"], json!(true));
+                assert_eq!(entry["item"]["value"], json!(t * 2));
+            }
+        }
+    }
+
+    #[test]
+    fn batch_jobs_chunked_in_threes_preserve_order_and_values() {
+        // 7 jobs (> BATCH_CONCURRENCY = 3) run in sequential chunks of at most
+        // 3 parallel workers; order and values survive across chunk borders.
+        let jobs: Vec<BatchJob> = (0..7u64)
+            .map(|i| BatchJob::Bad(json!(i), format!("bad-{}", i)))
+            .collect();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a = active.clone();
+        let m = max_active.clone();
+        let entries = run_batch_jobs(&jobs, &move |job: &BatchJob| -> (Value, bool) {
+            let cur = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            m.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            a.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let (target, msg): (&Value, String) = match job {
+                BatchJob::Bad(t, msg) => (t, msg.clone()),
+                BatchJob::Fetch(t, _, _) => (t, String::new()),
+            };
+            (
+                json!({"target": target.clone(), "ok": false, "error": error_value("INVALID_INPUT", &msg, None)}),
+                false,
+            )
+        });
+        assert_eq!(entries.len(), 7, "all 7 jobs mapped exactly once");
+        for (i, (entry, ok)) in entries.iter().enumerate() {
+            assert_eq!(entry["target"], json!(i as u64), "entry {} keeps input order", i);
+            assert_eq!(entry["error"]["code"], json!("INVALID_INPUT"));
+            assert_eq!(
+                entry["error"]["message"],
+                json!(format!("bad-{}", i)),
+                "entry {} keeps its own value",
+                i
+            );
+            assert!(!ok);
+        }
+        let peak = max_active.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak <= BATCH_CONCURRENCY,
+            "at most {} concurrent workers, saw {}",
+            BATCH_CONCURRENCY,
+            peak
+        );
+        assert_eq!(BATCH_CONCURRENCY, 3);
     }
 
     #[test]
