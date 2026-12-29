@@ -48,8 +48,39 @@
   0 failed; product-код під час probe-раунду не змінювався. Описи тулів
   «sequential → parallel» оновлені в schema та README (root і rust_mcp).
 
+## Реліз v0.2.1 — опубліковано 2026-12-29/30 (GitHub)
+- Гілка друга `feature/server-reliability-2026-12-30` (`a3d0f50`; коміти `cdfdefa`/`a3d0f50`) змерджена
+  нашою гілкою `feature/olx-mcp-0.2.1-release` (`9f78cbc` review-фікси, `4c53045` docs/CI) у `dev`
+  (merge `d0f7fd0`), запушено в `github` (`dev` + `feature/olx-mcp-0.2.1-release`).
+- Review-фікси поверх роботи друга: per-item ізоляція panic у `olx_details_batch` (`catch_unwind`
+  → per-item `INTERNAL_ERROR`, решта батчу ціла) + `INTERNAL_ERROR` у `error_hint`; ліміт
+  паралельності батчу 3 (`BATCH_CONCURRENCY`); `Retry-After` clamp 30s → 5s; `save_state_file`
+  пише унікальний tmp `<path>.<pid>.<counter>.tmp` + `sync_all`, tmp прибирається на будь-якій
+  помилці, docstring чесний; обмежені таймаути в `rust_mcp/tests/server_loop.rs`; docstring
+  `parse_marked_section` (досяжний у CPython ≤3.13, на 3.14+ спить; фікс друга валідний, теза
+  рев'юера про «dead code» хибна); docs/версія 0.2.1; CI додає `cargo build --release --locked`.
+- Тести: Rust 209 → **213** (211 unit + 2 інтеграційні), Python **766**; обидва сьюти зелені
+  локально, включно з test-merge у `dev`.
+- Крос-білд на хості без sudo: rustup 1.101.0 (`~/.cargo/bin`) + Zig 0.16.0 + llvm-mingw 20261215
+  у `~/.local/opt/olx-release/` (скачано з нуля, архіви лишились у `archives/`). Обгортки й
+  скрипт білда — `/tmp/opencode/olx-release-build/`: musl — zig cc лише як CC, лінкує rust-lld
+  (static-pie); aarch64 — zig cc як CC+лінкер (glibc ≥2.30); windows — обгортка
+  `x86_64-w64-mingw32-clang` без `-lgcc`/`-lgcc_eh` + `libunwind.a`, KERNEL32-шим не потрібен.
+- Бінарники: linux-gnu 2 389 192 B, linux-musl 2 520 152 B (static-pie), aarch64 2 110 616 B,
+  windows 2 103 808 B; release ≈ 2.3 МБ (2.30 MiB) після зняття `panic = "abort"`. Нативний smoke
+  (initialize → serverInfo 0.2.1) OK; windows-.exe лише статично перевірено, runtime — ні.
+- GitHub Release v0.2.1 (non-draft, non-prerelease, latest):
+  https://github.com/25zgzg/olx-agent-tool/releases/tag/v0.2.1 — 6 assets (4 target-zip,
+  `olx-marketplace-skill.zip`, `SHA256SUMS.txt`); копії у
+  `logs/olx_agent_tool(olx_Parser)/releases/v0.2.1/`; annotated-тег `v0.2.1` (`9455130`) → `d0f7fd0`.
+  sha256 assets звірені з `SHA256SUMS.txt`.
+
 ## Де зупинились
-Rust MCP-сервер `olx-mcp` **0.2.0** у `rust_mcp/` (на гілці `dev`, `98f4a3c`; розробка —
+Rust MCP-сервер `olx-mcp` **0.2.1** — опубліковано на GitHub: `dev` = `d0f7fd0`, annotated-тег
+`v0.2.1`, Release на 6 assets; тести 213 Rust / 766 Python (див. розділ «Реліз v0.2.1» вище).
+Локальна WIP-гілка користувача `feature/olx-mcp-0.2.1-fixes` лишається незмердженою.
+
+Попереднє (реліз 0.2.0): Rust MCP-сервер `olx-mcp` **0.2.0** у `rust_mcp/` (на гілці `dev`, `98f4a3c`; розробка —
 `feature/local-qwen-rust-mcp`, `45fae67`): усі 17 пунктів ТЗ закрито (5 тулів: `olx_search`,
 `olx_price_stats`, `olx_facets`, `olx_detail`, `olx_details_batch`; див. розділ «Rust MCP-сервер
 olx-mcp 0.2.0» нижче). `cargo test --offline` → **164 passed, 0 failed**; release зібрано;
@@ -281,9 +312,9 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
-- Реліз v0.2.0 опубліковано на GitHub (PUBLIC, `dev` = `98f4a3c`, тег `v0.2.0`, Release з 6
-  assets — див. розділ «Реліз v0.2.0»). Локальні гілки `feature/local-qwen-rust-mcp` і
-  `feature/search-olx-pagination` лишились.
+- Реліз v0.2.1 опубліковано на GitHub (`dev` = `d0f7fd0`, тег `v0.2.1`, Release з 6 assets — див.
+  розділ «Реліз v0.2.1»); попередній v0.2.0 — `98f4a3c`, тег `v0.2.0`. Локальні гілки
+  `feature/local-qwen-rust-mcp` і `feature/search-olx-pagination` лишились.
 - **Наступне:** runtime-перевірка Windows-.exe на справжній машині (зараз лише статична);
   опційно 7z-упаковка; опційно GitHub Actions workflow для відтворювальних крос-білків (вкл. macOS);
   OLX Partner API (своє оголошення через OAuth, developer.olx.ua/api/doc) — лише roadmap;
@@ -305,19 +336,18 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - ТЗ v1.4 — затвердження користувачем; Rust-порт (18.1, 18.3, 18.8) — рішення за користувачем.
 
 ## Як запустити
-- `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` → 749 passed, 0 xfailed (через `pytest.ini`).
+- `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` → 766 passed (через `pytest.ini`).
 - `.venv\Scripts\python.exe web_agent_tool.py --help` (`fetch`, `search-olx`, `facets-olx`,
   `detail-olx`, `cache-purge`); `olx_agent_tool.py --help` (`search`, `detail`, `gpu-watch`).
 - Rust MCP-сервер (`rust_mcp/`): `cargo build --release --offline` → `target/release/olx-mcp`;
-  `cargo test --offline` → 164 passed. Запуск: stdio JSON-RPC (деталі в `rust_mcp/README.md`).
+  `cargo test --offline` → 213 passed (211 unit + 2 інтеграційні). Запуск: stdio JSON-RPC (деталі в `rust_mcp/README.md`).
 - `powershell -ExecutionPolicy Bypass -File run_tests.ps1 -Quick` → 22 passed (smoke; фільтр
   `help or test_cli_fetch_single_url_json or test_search_olx_single_query_tsv or blacklist_rejects`).
 - Rust PoC: `powershell -ExecutionPolicy Bypass -File rust_poc\run_poc.ps1`.
 
 ## Знімок репо
-- `dev` = `98f4a3c` (запушено в `github`): база `3c86aea` + merge `feature/local-qwen-rust-mcp`
-  (`45fae67`) --no-ff (`142b996`) + `218d5cd` (root README + скил `olx-marketplace`, merge) +
-  STATUS-коміти; тег `v0.2.0` (annotated) → `98f4a3c`. Локально: не-коммічена правка README.md.
+- `dev` = `d0f7fd0` (запушено в `github`): 0.2.0 (`98f4a3c`, тег `v0.2.0`) + 0.2.1 (merge
+  `feature/olx-mcp-0.2.1-release`, `d0f7fd0`); тег `v0.2.1` (annotated) → `d0f7fd0`.
 - `feature/local-qwen-rust-mcp` = `45fae67` (25 комітів поверх `dev`-бази `3c86aea`): Rust MCP-сервер
   `olx-mcp` 0.2.0, 164 passed; змерджено в `dev`, запушено.
 - `feature/search-olx-pagination` (`4866553`) — історію містить `dev`.
