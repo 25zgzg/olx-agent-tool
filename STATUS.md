@@ -348,6 +348,7 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 ## Знімок репо
 - `dev` = `d0f7fd0` (запушено в `github`): 0.2.0 (`98f4a3c`, тег `v0.2.0`) + 0.2.1 (merge
   `feature/olx-mcp-0.2.1-release`, `d0f7fd0`); тег `v0.2.1` (annotated) → `d0f7fd0`.
+- `feature/release-0.2.1-notes` — STATUS-коміт про реліз 0.2.1 (запушено в `github`).
 - `feature/local-qwen-rust-mcp` = `45fae67` (25 комітів поверх `dev`-бази `3c86aea`): Rust MCP-сервер
   `olx-mcp` 0.2.0, 164 passed; змерджено в `dev`, запушено.
 - `feature/search-olx-pagination` (`4866553`) — історію містить `dev`.
