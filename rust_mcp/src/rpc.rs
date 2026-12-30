@@ -8,19 +8,25 @@
 // - tool execution failures -> MCP result with isError:true (NOT a JSON-RPC error)
 // - unknown tool -> -32602
 // ---------------------------------------------------------------------------
+use std::sync::{Arc, Mutex, OnceLock};
+
 use serde_json::{Map, Value, json};
 
+use crate::extra_warnings::{currency_notice, mixed_categories_warning};
 use crate::olx::{
     compute_row_warnings, detail_keyword_warnings, keyword_warning_hint, price_stats_with_top,
     resolve_fields, row_to_mcp_fields, Row, RowWarning, SearchOutcome, SearchRequest,
     detail_olx, olx_facets, search_olx, ALLOWED_FIELDS, DEFAULT_SORT, DEFAULT_TIMEOUT_SECS,
-    DetailOutcome,
+    DetailOutcome, OlxError,
 };
+use crate::rates::{load_rates, parse_normalize_currency, FxRates};
+use crate::search_cache::{cache_bypass, make_cache_key, CacheParams, SearchCache};
+use crate::search_order::{sort_rows, truncate_rows, Order};
 use crate::urls::is_olx_url;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "olx-mcp";
-pub const SERVER_VERSION: &str = "0.2.1";
+pub const SERVER_VERSION: &str = "0.2.2";
 
 // JSON-RPC 2.0 error codes
 pub const PARSE_ERROR: i64 = -32700;
@@ -214,6 +220,23 @@ pub fn tools_list() -> Value {
                     "default": "created_at:desc",
                     "description": "Sort order, e.g. \"created_at:desc\", \"price:asc\"."
                 },
+                "order": {
+                    "type": "string",
+                    "default": "relevance",
+                    "enum": ["price_asc", "price_desc", "newest", "relevance"],
+                    "description": "Local sort order applied after fetching: price_asc, price_desc, newest or relevance (default, keeps API order). Nulls/empty dates sort last."
+                },
+                "truncate": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "When true (default), cap 'items' at 'limit' after local sorting; 'returned' still carries the count before local truncation. When false, return every matching row (old behavior)."
+                },
+                "normalize_currency": {
+                    "type": "string",
+                    "default": "UAH",
+                    "enum": ["UAH", "USD", "EUR", "none"],
+                    "description": "Currency to normalize prices/warnings into: UAH (default), USD, EUR or none to disable conversion."
+                },
                 "skip_promoted": {
                     "type": "boolean",
                     "default": false,
@@ -313,6 +336,12 @@ pub fn tools_list() -> Value {
                     "type": "string",
                     "default": "created_at:desc",
                     "description": "Sort order, e.g. \"created_at:desc\", \"price:asc\"."
+                },
+                "normalize_currency": {
+                    "type": "string",
+                    "default": "UAH",
+                    "enum": ["UAH", "USD", "EUR", "none"],
+                    "description": "Currency to normalize stats into: UAH (default), USD, EUR or none to disable conversion."
                 },
                 "skip_promoted": {
                     "type": "boolean",
@@ -879,14 +908,18 @@ fn merge_rows_into_state(offers: &mut Map<String, Value>, rows: &[Row], now_secs
 /// whose id already exists in `prev_offers` are dropped and the count is
 /// returned; price drops are then computed against the previous state for the
 /// REMAINING rows only: an entry {"id", "old_price", "new_price", "drop"} for
-/// every kept row whose previous price was numeric, the current price is
-/// lower AND the currency did not change (an entry without a "cur" key, e.g.
-/// from an older state file, is compared as before). Rows with an untracked id
+/// every kept row whose previous price was numeric and the current price is
+/// lower. Same-currency rows compare raw prices; when the previous entry's
+/// non-empty "cur" differs, both prices are compared in the row's currency
+/// via `fx` and the old price is reported converted (skipped when no rate is
+/// available or `fx` is None). An entry without a "cur" key (e.g. from an
+/// older state file) is compared as before. Rows with an untracked id
 /// (null/other) always survive only_new.
 fn apply_state_to_rows(
     rows: &mut Vec<Row>,
     prev_offers: &Map<String, Value>,
     only_new: bool,
+    fx: Option<&FxRates>,
 ) -> (usize, Vec<Value>) {
     let mut dropped = 0usize;
     if only_new {
@@ -915,26 +948,29 @@ fn apply_state_to_rows(
             Some(p) => p,
             None => continue,
         };
-        // Currency guard: a "drop" only counts within the same currency. The
-        // current row's currency is trimmed + uppercased (empty -> "UAH");
-        // when the previous entry carries a non-empty "cur" that differs, the
-        // row is skipped. Entries without a "cur" key (older state files) keep
-        // the legacy behavior and are always compared.
+        // The current row's currency is trimmed + uppercased (empty -> "UAH").
         let row_cur = {
             let c = r.cur.trim().to_uppercase();
             if c.is_empty() { "UAH".to_string() } else { c }
         };
-        if let Some(prev_cur) = prev.get("cur").and_then(|v| v.as_str()) {
-            if !prev_cur.is_empty() && prev_cur.to_uppercase() != row_cur {
-                continue;
+        let mut old_in_row_cur = old_p;
+        if let Some(prev_cur_raw) = prev.get("cur").and_then(|v| v.as_str()) {
+            let prev_cur = prev_cur_raw.trim().to_uppercase();
+            if !prev_cur.is_empty() && prev_cur != row_cur {
+                // Cross-currency: convert the previous price into the row's
+                // currency; without a rate there is nothing comparable to report.
+                match fx.and_then(|f| f.convert(old_p, &prev_cur, &row_cur)) {
+                    Some(v) => old_in_row_cur = v,
+                    None => continue,
+                }
             }
         }
-        if new_p < old_p {
+        if new_p < old_in_row_cur {
             let mut d = Map::new();
             d.insert("id".into(), r.id.clone());
-            d.insert("old_price".into(), json!(old_p));
+            d.insert("old_price".into(), json!(old_in_row_cur));
             d.insert("new_price".into(), json!(new_p));
-            d.insert("drop".into(), json!(old_p - new_p));
+            d.insert("drop".into(), json!(old_in_row_cur - new_p));
             price_drops.push(Value::Object(d));
         }
     }
@@ -953,23 +989,34 @@ fn search_result_payload(
     outcome: &SearchOutcome,
     fields: &[String],
     currency: &str,
+    normalize: Option<&str>,
+    fx: Option<&FxRates>,
+    order: Order,
+    truncate: bool,
+    limit: i64,
+    pages: i64,
     price_drops: &[Value],
+    cached: bool,
 ) -> Value {
     let mut m = Map::new();
     m.insert("total_available".into(), outcome.total_available.map(|v| json!(v)).unwrap_or(Value::Null));
     m.insert("fetched".into(), json!(outcome.fetched));
     m.insert("pages_fetched".into(), json!(outcome.pages_fetched));
-    let items: Vec<Value> = outcome
-        .rows
+    // Local sort + optional truncation happen after ordering-independent
+    // filters; 'returned' keeps the count before local truncation.
+    let sorted = sort_rows(&outcome.rows, order);
+    let (returned_rows, meta) = truncate_rows(sorted, limit, truncate, pages);
+    let items: Vec<Value> = returned_rows
         .iter()
         .map(|r| row_to_mcp_fields(r, fields, 0))
         .collect();
-    m.insert("returned".into(), json!(items.len()));
+    m.insert("returned".into(), json!(meta.returned));
     m.insert("items".into(), Value::Array(items));
-    // Near-duplicates are marked, never removed: one entry per row whose
-    // dup_of is set, in the original row order.
-    let duplicates: Vec<Value> = outcome
-        .rows
+    m.insert("sorted_locally".into(), json!(order.sorted_locally()));
+    m.insert("cached".into(), json!(cached));
+    // Near-duplicates are marked, never removed: one entry per returned row
+    // whose dup_of is set, in the returned row order.
+    let duplicates: Vec<Value> = returned_rows
         .iter()
         .filter_map(|r| {
             let dup_of = r.dup_of.as_ref()?;
@@ -988,17 +1035,142 @@ fn search_result_payload(
     m.insert("has_more".into(), json!(outcome.has_more));
     let unapplied: Vec<Value> = outcome.unapplied_filters.iter().map(|s| json!(s)).collect();
     m.insert("unapplied_filters".into(), Value::Array(unapplied));
-    let warnings = compute_row_warnings(&outcome.rows, currency);
+    // Warnings cover the full filtered sample, before local truncation.
+    let warnings = compute_row_warnings(&outcome.rows, currency, normalize, fx);
     let entries: Vec<Value> = warnings.iter().take(WARNINGS_CAP).map(|w| warning_entry_json(w, None)).collect();
     m.insert("warnings".into(), Value::Array(entries));
     m.insert("warnings_total".into(), json!(warnings.len()));
     m.insert("query".into(), json!(query));
     m.insert("untrusted_content".into(), json!(true));
-    m.insert("notice".into(), json!(NOTICE));
+    m.insert("notice".into(), json!(currency_notice(NOTICE, currency)));
     Value::Object(m)
 }
 
+/// Row currency with empty/whitespace falling back to the request currency.
+fn row_currency_or_request<'a>(row_cur: &'a str, currency: &'a str) -> &'a str {
+    let t = row_cur.trim();
+    if t.is_empty() {
+        currency.trim()
+    } else {
+        t
+    }
+}
+
+/// True when normalization is enabled and a priced row is in another currency
+/// (so exchange rates are needed).
+fn rows_need_fx(rows: &[Row], currency: &str, normalize: Option<&str>) -> bool {
+    let Some(target) = normalize.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    rows.iter().any(|r| {
+        r.p.is_some() && row_currency_or_request(&r.cur, currency).to_uppercase() != target
+    })
+}
+
+/// True when a kept row has a previous state entry in a different currency
+/// (so cross-currency price-drop conversion needs exchange rates).
+fn state_needs_fx(rows: &[Row], prev_offers: &Map<String, Value>) -> bool {
+    rows.iter().any(|r| {
+        let Some(key) = state_id_key(&r.id) else { return false };
+        let Some(prev_cur) = prev_offers
+            .get(&key)
+            .and_then(|v| v.get("cur"))
+            .and_then(|v| v.as_str())
+        else {
+            return false;
+        };
+        let prev_cur = prev_cur.trim().to_uppercase();
+        if prev_cur.is_empty() {
+            return false;
+        }
+        let row_cur = {
+            let c = r.cur.trim().to_uppercase();
+            if c.is_empty() { "UAH".to_string() } else { c }
+        };
+        prev_cur != row_cur
+    })
+}
+
+/// Cached value: (original stored_at, outcome snapshot). Keeping the original
+/// timestamp lets a hit restore the entry without extending its TTL.
+type SearchCacheEntry = (u64, Arc<SearchOutcome>);
+
+static SEARCH_CACHE: OnceLock<Mutex<SearchCache<SearchCacheEntry>>> = OnceLock::new();
+
+fn search_cache() -> &'static Mutex<SearchCache<SearchCacheEntry>> {
+    SEARCH_CACHE.get_or_init(|| Mutex::new(SearchCache::new()))
+}
+
+fn search_cache_lock(
+    cache: &Mutex<SearchCache<SearchCacheEntry>>,
+) -> std::sync::MutexGuard<'_, SearchCache<SearchCacheEntry>> {
+    cache.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Cache key inputs: every olx_search argument that affects the response
+/// (including post-processing knobs, matched against the contract key).
+#[allow(clippy::too_many_arguments)]
+fn search_cache_params(
+    query: &str,
+    exclude_words: &[String],
+    limit: i64,
+    pages: i64,
+    offset: i64,
+    currency: &str,
+    min_price: Option<i64>,
+    max_price: Option<i64>,
+    category_id: Option<i64>,
+    city_id: Option<i64>,
+    region_id: Option<i64>,
+    sort: &str,
+    skip_promoted: bool,
+    order: Order,
+    normalize: Option<&str>,
+    truncate: bool,
+) -> CacheParams {
+    CacheParams {
+        query: Some(query.to_string()),
+        exclude_words: Some(exclude_words.to_vec()),
+        limit: Some(limit),
+        pages: Some(pages),
+        offset: Some(offset),
+        currency: Some(currency.to_string()),
+        min_price,
+        max_price,
+        category_id,
+        city_id,
+        region_id,
+        sort: Some(sort.to_string()),
+        skip_promoted: Some(skip_promoted),
+        order: Some(order.as_str().to_string()),
+        normalize_currency: normalize.map(|s| s.to_string()),
+        truncate: Some(truncate),
+    }
+}
+
 fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
+    let now = unix_now_secs();
+    run_olx_search_with(args, search_cache(), now, search_olx)
+}
+
+/// Core olx_search implementation with an injectable cache, clock and search
+/// backend so the cache behavior is testable offline and without sleeping.
+fn run_olx_search_with<F>(
+    args: &Map<String, Value>,
+    cache: &Mutex<SearchCache<SearchCacheEntry>>,
+    now: u64,
+    search: F,
+) -> Result<Value, String>
+where
+    F: Fn(&SearchRequest) -> Result<SearchOutcome, OlxError>,
+{
     let invalid = |msg: &str| olx_error_json("INVALID_INPUT", msg, None);
     let (queries, used_multi) = parse_queries(args).map_err(|e| invalid(&e))?;
     let exclude_words = parse_word_list(args, "exclude_words").map_err(|e| invalid(&e))?;
@@ -1039,6 +1211,11 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     let category_id = opt_int_arg(args, "category_id").map_err(|e| invalid(&e))?;
     let sort = opt_str_arg(args, "sort").map_err(|e| invalid(&e))?.unwrap_or_else(|| DEFAULT_SORT.to_string());
     let skip_promoted = opt_bool_arg(args, "skip_promoted", false).map_err(|e| invalid(&e))?;
+    let order_raw = opt_str_arg(args, "order").map_err(|e| invalid(&e))?;
+    let order = Order::parse(order_raw.as_deref()).map_err(|e| invalid(&e))?;
+    let truncate = opt_bool_arg(args, "truncate", true).map_err(|e| invalid(&e))?;
+    let normalize_raw = opt_str_arg(args, "normalize_currency").map_err(|e| invalid(&e))?;
+    let normalize = parse_normalize_currency(normalize_raw.as_deref()).map_err(|e| invalid(&e))?;
     let resolved_fields = resolve_fields(fields.as_deref(), false);
     let state_file = opt_str_arg(args, "state_file").map_err(|e| invalid(&e))?;
     if let Some(p) = &state_file {
@@ -1056,6 +1233,8 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
         None => Map::new(),
     };
 
+    let bypass_cache = cache_bypass(state_file.as_deref(), only_new);
+    let mut all_cached = true;
     let mut results: Vec<Value> = Vec::new();
     let mut per_query_warnings: Vec<(String, Value)> = Vec::new();
     let mut total_returned = 0usize;
@@ -1066,6 +1245,9 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
     // All per-query price-drop lists, merged in original query order for the
     // multi-query response.
     let mut all_price_drops: Vec<Value> = Vec::new();
+    // Outcomes are cached only after every query succeeds, so a multi-query
+    // call that ends in a tool error leaves the cache untouched.
+    let mut pending_cache_puts: Vec<(String, Arc<SearchOutcome>)> = Vec::new();
     for q in &queries {
         let req = SearchRequest {
             query: q.clone(),
@@ -1083,26 +1265,110 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
             skip_promoted,
             timeout: DEFAULT_TIMEOUT_SECS,
         };
-        match search_olx(&req) {
+        let key = make_cache_key(&search_cache_params(
+            q,
+            &exclude_words,
+            limit,
+            pages,
+            offset,
+            &currency,
+            min_price,
+            max_price,
+            category_id,
+            city_id,
+            region_id,
+            &sort,
+            skip_promoted,
+            order,
+            normalize.as_deref(),
+            truncate,
+        ));
+        let cached_outcome = if bypass_cache {
+            None
+        } else {
+            let mut guard = search_cache_lock(cache);
+            match guard.get_at(&key, now) {
+                Some((stored_at, outcome)) => {
+                    // get_at consumes the entry; restore it with its original
+                    // timestamp so repeated hits do not extend the TTL.
+                    guard.put_at(&key, (stored_at, Arc::clone(&outcome)), stored_at);
+                    Some(outcome)
+                }
+                None => None,
+            }
+        };
+        if let Some(outcome) = cached_outcome {
+            // Cache hit: raw outcome is reused; order/truncate/fields/warnings
+            // are applied fresh, so cached payloads stay consistent.
+            let need_fx =
+                normalize.is_some() && rows_need_fx(&outcome.rows, &currency, normalize.as_deref());
+            let fx = if need_fx { load_rates() } else { None };
+            let payload = search_result_payload(
+                q,
+                &outcome,
+                &resolved_fields,
+                &currency,
+                normalize.as_deref(),
+                fx.as_ref(),
+                order,
+                truncate,
+                limit,
+                pages,
+                &[],
+                true,
+            );
+            total_returned += payload["returned"].as_u64().unwrap_or(0) as usize;
+            total_filtered += payload["filtered"].as_u64().unwrap_or(0) as usize;
+            if used_multi {
+                per_query_warnings.push((q.clone(), payload.clone()));
+            }
+            results.push(payload);
+            continue;
+        }
+        all_cached = false;
+        match search(&req) {
             Ok(mut outcome) => {
                 let mut price_drops: Vec<Value> = Vec::new();
+                // Exchange rates are loaded lazily, only when normalization is
+                // enabled and a priced row or previous state entry needs them.
+                let need_fx = normalize.is_some()
+                    && (rows_need_fx(&outcome.rows, &currency, normalize.as_deref())
+                        || (state_file.is_some() && state_needs_fx(&outcome.rows, &prev_offers)));
+                let fx = if need_fx { load_rates() } else { None };
                 if state_file.is_some() {
                     // Compare against the SAME previous-state snapshot for
                     // every query; filter and detect drops before the payload.
                     let pre_filter_rows = outcome.rows.clone();
-                    let (dropped, drops) = apply_state_to_rows(&mut outcome.rows, &prev_offers, only_new);
+                    let (dropped, drops) =
+                        apply_state_to_rows(&mut outcome.rows, &prev_offers, only_new, fx.as_ref());
                     outcome.filtered += dropped;
                     price_drops = drops;
                     state_rows.extend(pre_filter_rows);
                 }
                 all_price_drops.extend(price_drops.iter().cloned());
-                let payload = search_result_payload(q, &outcome, &resolved_fields, &currency, &price_drops);
+                let payload = search_result_payload(
+                    q,
+                    &outcome,
+                    &resolved_fields,
+                    &currency,
+                    normalize.as_deref(),
+                    fx.as_ref(),
+                    order,
+                    truncate,
+                    limit,
+                    pages,
+                    &price_drops,
+                    false,
+                );
                 total_returned += payload["returned"].as_u64().unwrap_or(0) as usize;
                 total_filtered += payload["filtered"].as_u64().unwrap_or(0) as usize;
                 if used_multi {
                     per_query_warnings.push((q.clone(), payload.clone()));
                 }
                 results.push(payload);
+                if !bypass_cache {
+                    pending_cache_puts.push((key, Arc::new(outcome)));
+                }
             }
             Err(e) => {
                 if used_multi {
@@ -1115,6 +1381,10 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
                 return Err(olx_error_json(&e.code, &e.message, e.status));
             }
         }
+    }
+    for (key, outcome) in pending_cache_puts {
+        let mut guard = search_cache_lock(cache);
+        guard.put_at(&key, (now, outcome), now);
     }
     // Update the state file after all queries succeeded: merge every fetched
     // row into the previous snapshot and write it once.
@@ -1132,12 +1402,13 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
         m.insert("results".into(), Value::Array(results));
         m.insert("returned".into(), json!(total_returned));
         m.insert("filtered".into(), json!(total_filtered));
+        m.insert("cached".into(), json!(all_cached));
         m.insert("price_drops".into(), Value::Array(all_price_drops));
         let (merged, warnings_total) = merge_warning_entries(&per_query_warnings, WARNINGS_CAP);
         m.insert("warnings".into(), Value::Array(merged));
         m.insert("warnings_total".into(), json!(warnings_total));
         m.insert("untrusted_content".into(), json!(true));
-        m.insert("notice".into(), json!(NOTICE));
+        m.insert("notice".into(), json!(currency_notice(NOTICE, &currency)));
         return Ok(Value::Object(m));
     }
     // Single query: keep today's response shape (no per-query "query" key);
@@ -1147,6 +1418,49 @@ fn run_olx_search(args: &Map<String, Value>) -> Result<Value, String> {
         map.remove("query");
     }
     Ok(payload)
+}
+
+/// Warnings attached to an olx_price_stats result: MIXED_CATEGORIES when the
+/// sample spans several categories (or one below 60%); FX_UNAVAILABLE when
+/// normalization skipped at least one priced row because no rate was usable.
+fn price_stats_warnings(
+    stats: &Value,
+    rows: &[Row],
+    currency: &str,
+    normalize: Option<&str>,
+    fx: Option<&FxRates>,
+) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let count = stats.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    if let Some(cats) = stats.get("cats").and_then(|v| v.as_object()) {
+        let pairs: Vec<(&str, usize)> = cats
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_u64().unwrap_or(0) as usize))
+            .collect();
+        if let Some(w) = mixed_categories_warning(count, &pairs) {
+            out.push(w);
+        }
+    }
+    if let Some(target) = normalize.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()) {
+        let skipped = rows
+            .iter()
+            .filter(|r| {
+                let Some(p) = r.p else { return false };
+                let eff = row_currency_or_request(&r.cur, currency);
+                if eff.to_uppercase() == target {
+                    return false;
+                }
+                fx.and_then(|f| f.convert(p, eff, &target)).is_none()
+            })
+            .count();
+        if skipped > 0 {
+            out.push(json!({
+                "code": "FX_UNAVAILABLE",
+                "hint": "Exchange rate unavailable; only prices in the target currency were used. Set OLX_MCP_FX_USD / OLX_MCP_FX_EUR or check network access to bank.gov.ua.",
+            }));
+        }
+    }
+    out
 }
 
 /// olx_price_stats: same search arguments as olx_search minus 'fields', plus
@@ -1195,6 +1509,8 @@ fn run_olx_price_stats(args: &Map<String, Value>) -> Result<Value, String> {
     let category_id = opt_int_arg(args, "category_id").map_err(|e| invalid(&e))?;
     let sort = opt_str_arg(args, "sort").map_err(|e| invalid(&e))?.unwrap_or_else(|| DEFAULT_SORT.to_string());
     let skip_promoted = opt_bool_arg(args, "skip_promoted", false).map_err(|e| invalid(&e))?;
+    let normalize_raw = opt_str_arg(args, "normalize_currency").map_err(|e| invalid(&e))?;
+    let normalize = parse_normalize_currency(normalize_raw.as_deref()).map_err(|e| invalid(&e))?;
 
     let mut all_rows: Vec<Row> = Vec::new();
     let mut results: Vec<Value> = Vec::new();
@@ -1218,7 +1534,25 @@ fn run_olx_price_stats(args: &Map<String, Value>) -> Result<Value, String> {
         };
         match search_olx(&req) {
             Ok(outcome) => {
-                let stats = price_stats_with_top(&outcome.rows, &currency, top);
+                // Rates are loaded lazily, only when some priced row is not
+                // already in the normalization target currency.
+                let need_fx = normalize.is_some()
+                    && rows_need_fx(&outcome.rows, &currency, normalize.as_deref());
+                let fx = if need_fx { load_rates() } else { None };
+                let stats = price_stats_with_top(
+                    &outcome.rows,
+                    &currency,
+                    top,
+                    normalize.as_deref(),
+                    fx.as_ref(),
+                );
+                let warnings = price_stats_warnings(
+                    &stats,
+                    &outcome.rows,
+                    &currency,
+                    normalize.as_deref(),
+                    fx.as_ref(),
+                );
                 total_returned += outcome.rows.len();
                 all_rows.extend(outcome.rows.iter().cloned());
                 let mut entry = Map::new();
@@ -1227,9 +1561,10 @@ fn run_olx_price_stats(args: &Map<String, Value>) -> Result<Value, String> {
                 entry.insert("source".into(), json!(outcome.source));
                 let unapplied: Vec<Value> = outcome.unapplied_filters.iter().map(|s| json!(s)).collect();
                 entry.insert("unapplied_filters".into(), Value::Array(unapplied));
+                entry.insert("warnings".into(), Value::Array(warnings));
                 entry.insert("stats".into(), stats);
                 entry.insert("untrusted_content".into(), json!(true));
-                entry.insert("notice".into(), json!(NOTICE));
+                entry.insert("notice".into(), json!(currency_notice(NOTICE, &currency)));
                 results.push(Value::Object(entry));
             }
             Err(e) => {
@@ -1249,8 +1584,24 @@ fn run_olx_price_stats(args: &Map<String, Value>) -> Result<Value, String> {
         for (q, entry) in queries.iter().zip(results.iter()) {
             by_query.insert(q.clone(), entry["stats"].clone());
         }
+        let total_fx = if normalize.is_some()
+            && rows_need_fx(&all_rows, &currency, normalize.as_deref())
+        {
+            load_rates()
+        } else {
+            None
+        };
         let mut stats = Map::new();
-        stats.insert("total".into(), price_stats_with_top(&all_rows, &currency, top));
+        stats.insert(
+            "total".into(),
+            price_stats_with_top(
+                &all_rows,
+                &currency,
+                top,
+                normalize.as_deref(),
+                total_fx.as_ref(),
+            ),
+        );
         stats.insert("by_query".into(), Value::Object(by_query));
         let mut m = Map::new();
         m.insert("queries".into(), Value::Array(queries.iter().map(|q| json!(q)).collect()));
@@ -1258,7 +1609,7 @@ fn run_olx_price_stats(args: &Map<String, Value>) -> Result<Value, String> {
         m.insert("stats".into(), Value::Object(stats));
         m.insert("results".into(), Value::Array(results));
         m.insert("untrusted_content".into(), json!(true));
-        m.insert("notice".into(), json!(NOTICE));
+        m.insert("notice".into(), json!(currency_notice(NOTICE, &currency)));
         return Ok(Value::Object(m));
     }
     Ok(results.into_iter().next().expect("single query produced a result"))
@@ -1765,6 +2116,18 @@ mod tests {
         );
         assert!(tools[0]["inputSchema"]["properties"].get("queries").is_some());
         assert!(tools[0]["inputSchema"]["properties"].get("exclude_words").is_some());
+        // local sort / truncation / currency normalization knobs
+        assert_eq!(
+            tools[0]["inputSchema"]["properties"]["order"]["enum"],
+            json!(["price_asc", "price_desc", "newest", "relevance"])
+        );
+        assert_eq!(tools[0]["inputSchema"]["properties"]["order"]["default"], json!("relevance"));
+        assert_eq!(tools[0]["inputSchema"]["properties"]["truncate"]["default"], json!(true));
+        assert_eq!(
+            tools[0]["inputSchema"]["properties"]["normalize_currency"]["enum"],
+            json!(["UAH", "USD", "EUR", "none"])
+        );
+        assert_eq!(tools[0]["inputSchema"]["properties"]["normalize_currency"]["default"], json!("UAH"));
         // olx_price_stats: same anyOf, 'top' 0..20 default 5, no fields/desc_chars
         assert_eq!(
             tools[1]["inputSchema"]["anyOf"],
@@ -1775,6 +2138,9 @@ mod tests {
         assert_eq!(tools[1]["inputSchema"]["properties"]["top"]["default"], json!(5));
         assert!(tools[1]["inputSchema"]["properties"].get("fields").is_none());
         assert!(tools[1]["inputSchema"]["properties"].get("desc_chars").is_none());
+        assert_eq!(tools[1]["inputSchema"]["properties"]["normalize_currency"]["default"], json!("UAH"));
+        assert!(tools[1]["inputSchema"]["properties"].get("order").is_none());
+        assert!(tools[1]["inputSchema"]["properties"].get("truncate").is_none());
         // olx_details_batch requires 'targets', capped at 10 items
         assert_eq!(tools[3]["inputSchema"]["required"], json!(["targets"]));
         assert_eq!(tools[3]["inputSchema"]["properties"]["targets"]["maxItems"], json!(10));
@@ -1942,6 +2308,16 @@ mod tests {
     }
 
     #[test]
+    fn search_and_stats_reject_bad_order_truncate_and_normalize_currency() {
+        assert_invalid_tool_call(93, "olx_search", r#"{"query":"x","order":"cheapest"}"#);
+        assert_invalid_tool_call(94, "olx_search", r#"{"query":"x","order":"PRICE_ASC"}"#);
+        assert_invalid_tool_call(95, "olx_search", r#"{"query":"x","order":""}"#);
+        assert_invalid_tool_call(96, "olx_search", r#"{"query":"x","truncate":"yes"}"#);
+        assert_invalid_tool_call(97, "olx_search", r#"{"query":"x","normalize_currency":"GBP"}"#);
+        assert_invalid_tool_call(98, "olx_price_stats", r#"{"query":"x","normalize_currency":"PLN"}"#);
+    }
+
+    #[test]
     fn search_rejects_min_price_above_max_price() {
         // no network needed: validation fails before any fetch
         let resp = handle_line(
@@ -2105,6 +2481,7 @@ mod tests {
             characteristics: Vec::new(),
             photos: Vec::new(),
             seller: None,
+            seller_details: None,
             negotiable: None,
             delivery: None,
             dup_of: None,
@@ -2252,6 +2629,7 @@ mod tests {
             characteristics: Vec::new(),
             photos: Vec::new(),
             seller: None,
+            seller_details: None,
             negotiable: None,
             delivery: None,
             dup_of: None,
@@ -2279,7 +2657,7 @@ mod tests {
             has_more: false,
             unapplied_filters: vec![],
         };
-        let payload = search_result_payload("laptop", &outcome, &[], "UAH", &[]);
+        let payload = search_result_payload("laptop", &outcome, &[], "UAH", None, None, Order::Relevance, true, 20, 1, &[], false);
         assert_eq!(payload["warnings_total"], json!(2));
         assert_eq!(
             payload["warnings"],
@@ -2321,7 +2699,7 @@ mod tests {
             has_more: false,
             unapplied_filters: vec![],
         };
-        let payload = search_result_payload("laptop", &outcome, &[], "UAH", &[]);
+        let payload = search_result_payload("laptop", &outcome, &[], "UAH", None, None, Order::Relevance, true, 20, 1, &[], false);
         // only marked rows appear, in the original row order
         assert_eq!(
             payload["duplicates"],
@@ -2348,11 +2726,123 @@ mod tests {
             unapplied_filters: vec![],
         };
         let drops = [json!({"id": 1, "old_price": 10000, "new_price": 8000, "drop": 2000})];
-        let payload = search_result_payload("laptop", &outcome, &[], "UAH", &drops);
+        let payload = search_result_payload("laptop", &outcome, &[], "UAH", None, None, Order::Relevance, true, 20, 1, &drops, false);
         assert_eq!(
             payload["price_drops"],
             json!([{"id": 1, "old_price": 10000, "new_price": 8000, "drop": 2000}])
         );
+    }
+
+    #[test]
+    fn search_result_payload_sorts_truncates_and_reports_meta() {
+        let outcome = SearchOutcome {
+            total_available: Some(3),
+            fetched: 3,
+            pages_fetched: 1,
+            rows: vec![
+                warn_row(1, "A", Some(300), None),
+                warn_row(2, "B", Some(100), None),
+                warn_row(3, "C", Some(200), None),
+            ],
+            source: "api".to_string(),
+            filtered: 0,
+            has_more: false,
+            unapplied_filters: vec![],
+        };
+        let fields = vec!["id".to_string()];
+        // price_asc + truncate=true/limit=2: items sorted cheapest first and
+        // capped; 'returned' still reports the pre-truncation count.
+        let payload = search_result_payload(
+            "q", &outcome, &fields, "UAH", None, None, Order::PriceAsc, true, 2, 1, &[], false,
+        );
+        let ids: Vec<i64> = payload["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![2, 3]);
+        assert_eq!(payload["returned"], json!(3));
+        assert_eq!(payload["sorted_locally"], json!(true));
+        assert_eq!(payload["cached"], json!(false));
+        assert_eq!(payload["notice"], json!(NOTICE));
+
+        // truncate=false returns every row; cached is echoed
+        let payload2 = search_result_payload(
+            "q", &outcome, &fields, "UAH", None, None, Order::Newest, false, 2, 1, &[], true,
+        );
+        assert_eq!(payload2["items"].as_array().unwrap().len(), 3);
+        assert_eq!(payload2["returned"], json!(3));
+        assert_eq!(payload2["sorted_locally"], json!(true));
+        assert_eq!(payload2["cached"], json!(true));
+
+        // relevance keeps API order and is not a local sort
+        let payload3 = search_result_payload(
+            "q", &outcome, &fields, "UAH", None, None, Order::Relevance, true, 20, 1, &[], false,
+        );
+        let ids3: Vec<i64> = payload3["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids3, vec![1, 2, 3]);
+        assert_eq!(payload3["sorted_locally"], json!(false));
+    }
+
+    #[test]
+    fn search_result_payload_appends_currency_notice_for_non_uah() {
+        let outcome = SearchOutcome {
+            total_available: Some(0),
+            fetched: 0,
+            pages_fetched: 1,
+            rows: vec![],
+            source: "api".to_string(),
+            filtered: 0,
+            has_more: false,
+            unapplied_filters: vec![],
+        };
+        let payload = search_result_payload(
+            "q", &outcome, &[], "USD", None, None, Order::Relevance, true, 20, 1, &[], false,
+        );
+        let notice = payload["notice"].as_str().expect("notice string");
+        assert!(notice.starts_with(NOTICE));
+        assert!(notice.contains("currency 'USD' is requested"));
+    }
+
+    #[test]
+    fn price_stats_warnings_mixed_categories_and_fx_unavailable() {
+        let mut a = warn_row(1, "A", Some(1000), None);
+        a.cat_id = Some(json!(7));
+        let mut b = warn_row(2, "B", Some(2000), None);
+        b.cat_id = Some(json!(7));
+        let single = vec![a.clone(), b.clone()];
+        let stats = price_stats_with_top(&single, "UAH", 0, Some("UAH"), None);
+        assert!(price_stats_warnings(&stats, &single, "UAH", Some("UAH"), None).is_empty());
+
+        // second category + a USD row that cannot be converted without rates
+        let mut b_usd = b;
+        b_usd.cur = "USD".to_string();
+        b_usd.cat_id = Some(json!(8));
+        let mixed = vec![a, b_usd];
+        let stats_nofx = price_stats_with_top(&mixed, "UAH", 0, Some("UAH"), None);
+        let warnings = price_stats_warnings(&stats_nofx, &mixed, "UAH", Some("UAH"), None);
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0]["code"], json!("MIXED_CATEGORIES"));
+        assert_eq!(warnings[1]["code"], json!("FX_UNAVAILABLE"));
+        assert!(warnings[1]["hint"].as_str().unwrap().contains("OLX_MCP_FX_USD"));
+
+        // with rates: only the category warning remains
+        let fx = FxRates {
+            usd: Some(40.0),
+            eur: Some(44.0),
+            source: "test".to_string(),
+            date: "2026-12-30".to_string(),
+        };
+        let stats_fx = price_stats_with_top(&mixed, "UAH", 0, Some("UAH"), Some(&fx));
+        let warnings_fx = price_stats_warnings(&stats_fx, &mixed, "UAH", Some("UAH"), Some(&fx));
+        assert_eq!(warnings_fx.len(), 1);
+        assert_eq!(warnings_fx[0]["code"], json!("MIXED_CATEGORIES"));
     }
 
     #[test]
@@ -2901,7 +3391,7 @@ mod tests {
         // only_new = false: nothing is dropped; drops only for strictly lower
         // prices of kept rows
         let mut kept = rows.clone();
-        let (dropped, drops) = apply_state_to_rows(&mut kept, &prev, false);
+        let (dropped, drops) = apply_state_to_rows(&mut kept, &prev, false, None);
         assert_eq!(dropped, 0);
         assert_eq!(kept.len(), 6);
         assert_eq!(
@@ -2913,7 +3403,7 @@ mod tests {
         // only_new = true: rows present in the previous state are dropped and
         // counted; the dropped row 1 also produces no price_drop entry
         let mut kept2 = rows.clone();
-        let (dropped2, drops2) = apply_state_to_rows(&mut kept2, &prev, true);
+        let (dropped2, drops2) = apply_state_to_rows(&mut kept2, &prev, true, None);
         assert_eq!(dropped2, 5, "ids 1,2,3,4,6 were seen before");
         assert_eq!(kept2.len(), 1);
         assert_eq!(kept2[0].id, json!(5), "only the unseen row survives");
@@ -3018,13 +3508,13 @@ mod tests {
 
         // Previous currency UAH, row now USD: not a comparable price drop.
         let mut rows_usd = vec![row_usd];
-        let (dropped, drops) = apply_state_to_rows(&mut rows_usd, &prev, false);
+        let (dropped, drops) = apply_state_to_rows(&mut rows_usd, &prev, false, None);
         assert_eq!(dropped, 0);
         assert!(drops.is_empty(), "currency changed: drop detection is skipped");
 
         // Same currency: the drop is detected.
         let mut rows_uah = vec![row_uah];
-        let (_, drops_uah) = apply_state_to_rows(&mut rows_uah, &prev, false);
+        let (_, drops_uah) = apply_state_to_rows(&mut rows_uah, &prev, false, None);
         assert_eq!(
             drops_uah,
             vec![json!({"id": 1, "old_price": 10000, "new_price": 8000, "drop": 2000})],
@@ -3032,11 +3522,39 @@ mod tests {
 
         // Backward compatibility: entry without "cur" behaves as before.
         let mut rows_legacy = vec![row_legacy];
-        let (_, drops_legacy) = apply_state_to_rows(&mut rows_legacy, &prev, false);
+        let (_, drops_legacy) = apply_state_to_rows(&mut rows_legacy, &prev, false, None);
         assert_eq!(
             drops_legacy,
             vec![json!({"id": 2, "old_price": 10000, "new_price": 8000, "drop": 2000})],
         );
+    }
+
+    #[test]
+    fn apply_state_to_rows_converts_cross_currency_drop_with_fx() {
+        let mut prev = Map::new();
+        // previous price was $100; current row is 3000 UAH.
+        prev.insert("1".to_string(), json!({"p": 100, "cur": "USD"}));
+        let mut row = warn_row(1, "Laptop", Some(3000), None);
+        row.cur = "UAH".to_string();
+
+        let fx = FxRates {
+            usd: Some(40.0),
+            eur: Some(44.0),
+            source: "test".to_string(),
+            date: "2026-12-30".to_string(),
+        };
+        let mut rows = vec![row.clone()];
+        let (_, drops) = apply_state_to_rows(&mut rows, &prev, false, Some(&fx));
+        // $100 -> 4000 UAH, so 3000 UAH is a 1000 UAH drop
+        assert_eq!(
+            drops,
+            vec![json!({"id": 1, "old_price": 4000, "new_price": 3000, "drop": 1000})]
+        );
+
+        // no rate available: the row is skipped rather than mis-compared
+        let mut rows_nofx = vec![row];
+        let (_, drops_nofx) = apply_state_to_rows(&mut rows_nofx, &prev, false, None);
+        assert!(drops_nofx.is_empty());
     }
 
     #[test]
@@ -3592,5 +4110,221 @@ mod tests {
         let text = v["content"][0]["text"].as_str().unwrap();
         let back: Value = serde_json::from_str(text).unwrap();
         assert_eq!(back, payload);
+    }
+
+    // -----------------------------------------------------------------------
+    // Search cache integration (offline: mocked search + injectable clock)
+    // -----------------------------------------------------------------------
+
+    fn cache_test_outcome(rows: Vec<Row>) -> SearchOutcome {
+        SearchOutcome {
+            total_available: Some(rows.len() as i64),
+            fetched: rows.len(),
+            pages_fetched: 1,
+            rows,
+            source: "api".to_string(),
+            filtered: 0,
+            has_more: false,
+            unapplied_filters: vec![],
+        }
+    }
+
+    fn cache_test_args(v: Value) -> Map<String, Value> {
+        v.as_object().expect("cache test args object").clone()
+    }
+
+    #[test]
+    fn search_cache_miss_then_hit_within_ttl_returns_cached_payload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: Mutex<SearchCache<SearchCacheEntry>> = Mutex::new(SearchCache::new());
+        let calls = AtomicUsize::new(0);
+        let mock = |_req: &SearchRequest| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(cache_test_outcome(vec![
+                warn_row(1, "Ноутбук A", Some(100), None),
+                warn_row(2, "Ноутбук B", Some(200), None),
+            ]))
+        };
+        let args = cache_test_args(json!({"query": "laptop", "limit": 10}));
+
+        let first = run_olx_search_with(&args, &cache, 1000, &mock).expect("first search ok");
+        assert_eq!(first["cached"], json!(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        let second = run_olx_search_with(&args, &cache, 1000, &mock).expect("second search ok");
+        assert_eq!(second["cached"], json!(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "cache hit must not call search");
+        let mut second_uncached = second.clone();
+        second_uncached["cached"] = json!(false);
+        assert_eq!(second_uncached, first, "cached payload matches the original apart from the flag");
+        assert_eq!(cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_cache_expires_at_ttl_boundary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: Mutex<SearchCache<SearchCacheEntry>> = Mutex::new(SearchCache::new());
+        let calls = AtomicUsize::new(0);
+        let mock = |_req: &SearchRequest| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(cache_test_outcome(vec![warn_row(1, "A", Some(100), None)]))
+        };
+        let args = cache_test_args(json!({"query": "laptop"}));
+
+        let first = run_olx_search_with(&args, &cache, 1000, &mock).expect("first ok");
+        assert_eq!(first["cached"], json!(false));
+        // 179s after store: still a hit
+        let hit = run_olx_search_with(&args, &cache, 1179, &mock).expect("hit ok");
+        assert_eq!(hit["cached"], json!(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // 180s after store: expired (a hit must not extend the TTL)
+        let expired = run_olx_search_with(&args, &cache, 1180, &mock).expect("expired ok");
+        assert_eq!(expired["cached"], json!(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn search_cache_key_covers_limit_order_normalize_and_truncate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: Mutex<SearchCache<SearchCacheEntry>> = Mutex::new(SearchCache::new());
+        let calls = AtomicUsize::new(0);
+        let mock = |_req: &SearchRequest| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(cache_test_outcome(vec![warn_row(1, "A", Some(100), None)]))
+        };
+        let base = cache_test_args(json!({"query": "laptop", "limit": 10}));
+
+        let first = run_olx_search_with(&base, &cache, 1000, &mock).expect("base ok");
+        assert_eq!(first["cached"], json!(false));
+        let hit = run_olx_search_with(&base, &cache, 1000, &mock).expect("base hit ok");
+        assert_eq!(hit["cached"], json!(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let variants = [
+            ("limit", json!({"query": "laptop", "limit": 5})),
+            ("order", json!({"query": "laptop", "limit": 10, "order": "price_asc"})),
+            ("normalize_currency", json!({"query": "laptop", "limit": 10, "normalize_currency": "none"})),
+            ("truncate", json!({"query": "laptop", "limit": 10, "truncate": false})),
+        ];
+        let mut expected_calls = 1usize;
+        for (name, v) in variants {
+            let args = cache_test_args(v);
+            let out = run_olx_search_with(&args, &cache, 1000, &mock)
+                .unwrap_or_else(|e| panic!("variant {} failed: {:?}", name, e));
+            expected_calls += 1;
+            assert_eq!(out["cached"], json!(false), "changing {} must miss the cache", name);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                expected_calls,
+                "changing {} must run the search again",
+                name
+            );
+        }
+        assert_eq!(cache.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn search_cache_bypass_with_state_file_or_only_new() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: Mutex<SearchCache<SearchCacheEntry>> = Mutex::new(SearchCache::new());
+        let calls = AtomicUsize::new(0);
+        let mock = |_req: &SearchRequest| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let rows = (1..=n as i64).map(|id| warn_row(id, "Row", Some(100), None)).collect();
+            Ok(cache_test_outcome(rows))
+        };
+
+        // state_file present: neither read nor write, cached stays false.
+        let state_a = unique_temp("olx_cache_bypass_state");
+        let args_state = cache_test_args(json!({
+            "query": "laptop", "limit": 10, "state_file": state_a.to_string_lossy()
+        }));
+        let a1 = run_olx_search_with(&args_state, &cache, 1000, &mock).expect("state call 1 ok");
+        let a2 = run_olx_search_with(&args_state, &cache, 1000, &mock).expect("state call 2 ok");
+        assert_eq!(a1["cached"], json!(false));
+        assert_eq!(a2["cached"], json!(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.lock().unwrap().len(), 0);
+        std::fs::remove_file(&state_a).ok();
+
+        // Prime the cache for the same query without state_file/only_new.
+        let plain = cache_test_args(json!({"query": "laptop", "limit": 10}));
+        let primed = run_olx_search_with(&plain, &cache, 1000, &mock).expect("prime ok");
+        assert_eq!(primed["cached"], json!(false));
+        assert_eq!(primed["returned"], json!(3));
+        assert_eq!(cache.lock().unwrap().len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // only_new + state_file: bypasses the cache both ways; must neither
+        // read the primed entry nor overwrite it.
+        let state_b = unique_temp("olx_cache_bypass_state");
+        let args_only_new = cache_test_args(json!({
+            "query": "laptop", "limit": 10,
+            "state_file": state_b.to_string_lossy(), "only_new": true
+        }));
+        let b1 = run_olx_search_with(&args_only_new, &cache, 1000, &mock).expect("only_new 1 ok");
+        let b2 = run_olx_search_with(&args_only_new, &cache, 1000, &mock).expect("only_new 2 ok");
+        assert_eq!(b1["cached"], json!(false));
+        assert_eq!(b2["cached"], json!(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(cache.lock().unwrap().len(), 1);
+        std::fs::remove_file(&state_b).ok();
+
+        // The primed entry survives untouched: next plain call is a hit with
+        // the original payload (3 rows), not the bypass run's output.
+        let after = run_olx_search_with(&plain, &cache, 1000, &mock).expect("after ok");
+        assert_eq!(after["cached"], json!(true));
+        assert_eq!(after["returned"], json!(3));
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn search_cache_does_not_store_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: Mutex<SearchCache<SearchCacheEntry>> = Mutex::new(SearchCache::new());
+        let calls = AtomicUsize::new(0);
+        let mock = |_req: &SearchRequest| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(OlxError::new("HTTP_500", "boom"))
+            } else {
+                Ok(cache_test_outcome(vec![warn_row(1, "A", Some(100), None)]))
+            }
+        };
+        let args = cache_test_args(json!({"query": "laptop"}));
+        assert!(run_olx_search_with(&args, &cache, 1000, &mock).is_err());
+        assert_eq!(cache.lock().unwrap().len(), 0, "error must not be cached");
+        let ok = run_olx_search_with(&args, &cache, 1000, &mock).expect("retry ok");
+        assert_eq!(ok["cached"], json!(false));
+        assert_eq!(cache.lock().unwrap().len(), 1);
+        let hit = run_olx_search_with(&args, &cache, 1000, &mock).expect("hit ok");
+        assert_eq!(hit["cached"], json!(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn search_cache_multi_query_hits_per_query() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: Mutex<SearchCache<SearchCacheEntry>> = Mutex::new(SearchCache::new());
+        let calls = AtomicUsize::new(0);
+        let mock = |req: &SearchRequest| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(cache_test_outcome(vec![warn_row(1, &req.query, Some(100), None)]))
+        };
+        let args = cache_test_args(json!({"queries": ["a", "b"]}));
+
+        let first = run_olx_search_with(&args, &cache, 1000, &mock).expect("multi 1 ok");
+        assert_eq!(first["cached"], json!(false));
+        assert_eq!(first["results"][0]["cached"], json!(false));
+        assert_eq!(first["results"][1]["cached"], json!(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        let second = run_olx_search_with(&args, &cache, 1000, &mock).expect("multi 2 ok");
+        assert_eq!(second["cached"], json!(true));
+        assert_eq!(second["results"][0]["cached"], json!(true));
+        assert_eq!(second["results"][1]["cached"], json!(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "all queries served from cache");
     }
 }

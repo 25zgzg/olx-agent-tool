@@ -1,6 +1,6 @@
 # olx-mcp — low-memory Rust MCP server for OLX.ua
 
-A stdio JSON-RPC 2.0 server (MCP protocol `2024-11-05`, server version **0.2.1**) exposing five tools: `olx_search`, `olx_price_stats`, `olx_detail`, `olx_details_batch`, `olx_facets`. It is a Rust port of the OLX search/detail logic in the parent project's `web_agent_tool.py`, built to run under a local model with a small memory footprint.
+A stdio JSON-RPC 2.0 server (MCP protocol `2024-11-05`, server version **0.2.2**) exposing five tools: `olx_search`, `olx_price_stats`, `olx_detail`, `olx_details_batch`, `olx_facets`. It is a Rust port of the OLX search/detail logic in the parent project's `web_agent_tool.py`, built to run under a local model with a small memory footprint.
 
 - **Binary:** `target/release/olx-mcp` (~2.3 MB, stripped; 2.30 MiB measured)
 - **Deps:** `ureq` 2 (json), `serde_json`, `url`, `urlencoding` — unchanged from 0.1.x, nothing added
@@ -48,7 +48,7 @@ Tool execution failures are reported as MCP results with `isError: true` carryin
 |---|---|
 | `INVALID_INPUT` | Bad arguments — fix and retry |
 | `INVALID_URL` | URL rejected: scheme, host, embedded credentials or missing hostname |
-| `API_403_NO_URL` | Offer API returned 403 — pass the listing HTML URL to get the JSON-LD fallback |
+| `API_403_NO_URL` | Offer API returned 403 — hint says to pass the listing URL in `url` or in `targets` (e.g. `{"url":"https://www.olx.ua/..."}`) instead of a numeric id, to get the HTML fallback |
 | `BOT_BLOCKED` | OLX refused or rate-limited the request — wait, or pass a listing URL |
 | `HTTP_429` | Rate-limited — retry after a short pause |
 | `HTTP_404` | Listing not found |
@@ -57,6 +57,8 @@ Tool execution failures are reported as MCP results with `isError: true` carryin
 | `INTERNAL_ERROR` | Unexpected internal failure (a recovered panic) — reported, the server keeps serving |
 
 In multi-query mode a failing query aborts the whole call with the message `query "X": <message>`.
+
+Requests retry at most once (`DEFAULT_RETRIES = 1`).
 
 ## Tools
 
@@ -77,6 +79,9 @@ Search OLX.ua listings by keyword. Primary path is the JSON API `https://www.olx
 | `category_id` | integer | — | — | OLX category filter |
 | `city_id`, `region_id` | integer | ≥1 | — | API path only; the HTML fallback lists them in `unapplied_filters` |
 | `sort` | string | — | `created_at:desc` | E.g. `price:asc`; forwarded verbatim to the API |
+| `order` | enum | `price_asc`, `price_desc`, `newest`, `relevance` | `relevance` | Local stable sort; `relevance` leaves API order unchanged; rows without price / empty date sort last; invalid → `INVALID_INPUT` |
+| `truncate` | boolean | — | true | `true`: `items.len() <= limit` always, even with `pages > 1`; `false`: old behaviour (all matching rows) |
+| `normalize_currency` | enum | `UAH`, `USD`, `EUR`, `none` | `UAH` | Case-insensitive; invalid → `INVALID_INPUT`; converts NBU rates for `price_drops` and warnings (item prices stay as returned) |
 | `skip_promoted` | boolean | — | false | Applied locally on the API path (the API ignores it); the HTML fallback passes the flag server-side |
 | `fields` | array or CSV | — | `id, title, price, city, url` | Allowed field names only; `description` is rejected here ("only available in olx_detail"); unknown names rejected |
 | `desc_chars` | integer | — | — | **Rejected** — only available in `olx_detail` |
@@ -91,6 +96,8 @@ Single-query response:
   "fetched": 5,
   "pages_fetched": 1,
   "returned": 5,
+  "sorted_locally": false,
+  "cached": false,
   "items": [
     {"id": 944804667, "title": "…", "price": 5999, "city": "Дніпро", "url": "…"}
   ],
@@ -108,11 +115,16 @@ Single-query response:
 ```
 
 - `total_available` is `null` when the API did not report `metadata.total_elements`. `has_more` compares collected+offset against the total when known, otherwise reports whether the last fetched page was full.
+- `returned` is the count after filters **before** local truncation, so `items` may be shorter.
+- `sorted_locally` is true when the response was locally sorted by `order` (any value other than `relevance`).
+- `cached` is always present (`true`/`false`): `true` when the search was served from the in-process cache (single query, or multi-query when every query was a cache hit), `false` on any live fetch.
+- **In-process search cache** (`rust_mcp/src/search_cache.rs`, TTL 180 s): key = the 14 search parameters + `normalize_currency` + `truncate` (16 fields); bypassed (neither read nor written) when `state_file` is set or `only_new` is true; errors are never cached (outcomes are stored only after the whole call succeeds); on a hit the raw per-query outcome is reused and `order`/`truncate`/`fields`/`normalize_currency`/warnings are re-applied fresh; repeated hits do not extend the TTL.
+- `warnings` are computed over all filtered rows **before** truncation, and `PRICE_MUCH_BELOW_MEDIAN` uses `normalize_currency` rates.
 - Search items never carry descriptions (matches the Python `--no-desc` behaviour).
 - **Near-duplicates are marked, never removed.** A row matching an earlier one (same normalized city, similar title, similar price, compatible seller) gets `dup_of` pointing at the canonical row's id; the top-level `duplicates` array lists every marked row. `dup_of` is opt-in via `fields`.
 - **`warnings` are additive hints; rows are never filtered because of them.** Codes: `PRICE_MUCH_BELOW_MEDIAN` (price > 0 and below half the median of ≥3 rows priced in the query currency; listed first within a row), then `PARTS`, `BARTER`, `PREPAYMENT`, `PROMPT_INJECTION` in that fixed order. `warnings_total` is the full count; the array is capped at 20 entries.
-- **`state_file`** format: `{"version": 1, "offers": {"<id>": {"p": price, "u": url, "t": title, "seen": unix_secs, "cur": currency}}}`. It is written only after all queries succeed; fetched rows are merged into the state *before* `only_new` filtering, so offers dropped as "already seen" stay tracked. `price_drops` (`{id, old_price, new_price, drop}`) is present on every response (empty unless a `state_file` was given); a drop only counts within the same currency.
-- **Multi-query** (`queries`) returns `{results, returned, filtered, price_drops, warnings, warnings_total, untrusted_content, notice}`: one entry per query in `results` (each entry carries its own `query`, `items`, `warnings`, … keys), warnings merged top-level with a `query` tag. There is no top-level `has_more`/`unapplied_filters`. Any failing query fails the whole call.
+- **`state_file`** format: `{"version": 1, "offers": {"<id>": {"p": price, "u": url, "t": title, "seen": unix_secs, "cur": currency}}}`. It is written only after all queries succeed; fetched rows are merged into the state *before* `only_new` filtering, so offers dropped as "already seen" stay tracked. `price_drops` (`{id, old_price, new_price, drop}`) is present on every response (empty unless a `state_file` was given); with `normalize_currency` set, cross-currency old/new prices are compared via NBU rates, the old price is reported converted into the new row's currency, and a missing rate skips the drop.
+- **Multi-query** (`queries`) returns `{results, returned, filtered, price_drops, warnings, warnings_total, untrusted_content, notice}`: one entry per query in `results` (each entry carries its own `query`, `items`, `warnings`, … keys), warnings merged top-level with a `query` tag. There is no top-level `has_more`/`unapplied_filters`. Any failing query fails the whole call. When `currency` (trimmed/uppercased) is non-empty and not `UAH`, the top-level `notice` keeps its base text and appends: ` Note: currency '<CUR>' is requested, but OLX prices are returned in UAH and are not converted.`
 
 ### `olx_price_stats`
 
@@ -121,12 +133,31 @@ Same search arguments as `olx_search` minus `fields` and `desc_chars` (both reje
 | Argument | Type | Range | Default | Notes |
 |---|---|---|---|---|
 | `top` | integer | 0..20 | 5 | Cheapest offers to include in `top` (0 → empty list) |
+| `normalize_currency` | enum | `UAH`, `USD`, `EUR`, `none` | `UAH` | Case-insensitive; invalid → `INVALID_INPUT`; converts `stats`/`top` into the target currency using NBU rates; `none` = legacy behaviour |
 
-Returns price statistics instead of listings. A price counts only when the row's currency (empty → the query currency) matches the query currency case-insensitively. The math matches the Python `compute_price_stats`: banker's rounding, exclusive quartiles.
+Returns price statistics instead of listings. With `normalize_currency=UAH`/`USD`/`EUR` prices are converted into the target currency, `stats.cur` equals the target, and rows that cannot be converted are skipped. With `none` (legacy) a price counts only when the row's currency (empty → the query currency) matches the query currency case-insensitively, and `currency` acts only as a filter. The math otherwise matches the Python `compute_price_stats`: banker's rounding, exclusive quartiles.
 
-Single query returns `{query, returned, source, unapplied_filters, stats, untrusted_content, notice}`. Multiple queries return `{queries, returned, stats: {total, by_query}, results: [{query, returned, source, unapplied_filters, stats, untrusted_content, notice}], untrusted_content, notice}`.
+Each result entry also carries a `warnings` array of `{code, hint}` entries:
+
+- `MIXED_CATEGORIES` — when `count > 0` and either more than one category appears in `cats` or the top category share is `< 0.60`; the hint mentions `category_id` and `olx_facets`.
+- `FX_UNAVAILABLE` — when normalization skipped at least one priced row; the hint mentions `OLX_MCP_FX_USD` / `OLX_MCP_FX_EUR` and `bank.gov.ua`.
+
+Single query returns `{query, returned, source, unapplied_filters, stats, warnings, untrusted_content, notice}`. Multiple queries return `{queries, returned, stats: {total, by_query}, results: [{query, returned, source, unapplied_filters, stats, warnings, untrusted_content, notice}], untrusted_content, notice}`. When `currency` (trimmed/uppercased) is non-empty and not `UAH`, `notice` keeps its base text and appends: ` Note: currency '<CUR>' is requested, but OLX prices are returned in UAH and are not converted.`
 
 `stats` keys: `count` (all rows), `priced`, `cur`, and — when at least one price is present — `min`, `max`, `avg`, `median`, `mid_range` (`[Q1, Q3]`) and `top`. With no priced rows only `{count, priced: 0, cur, cats}`. `cats` is the top-5 category counts (ties in first-seen order). Each `top` row is `{id, t, p, cur, c, u, code}`.
+
+### Exchange rates (NBU)
+
+FX rates (UAH per 1 USD / 1 EUR) come from the National Bank of Ukraine: `https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json`. Only USD and EUR are supported. Resolution order:
+
+1. Environment overrides: `OLX_MCP_FX_USD`, `OLX_MCP_FX_EUR`.
+2. In-memory cache (6 h freshness).
+3. Disk cache: `$OLX_MCP_FX_CACHE`, else `$XDG_CACHE_HOME/olx-mcp/fx-rates.json`, else `~/.cache/olx-mcp/fx-rates.json` (6 h freshness).
+4. Network via the allowlisted fetch (extra host `bank.gov.ua`; SSRF checks retained).
+5. Stale disk cache.
+6. None.
+
+Failures are silent (best-effort); when no rate is available conversion-dependent results are skipped (`FX_UNAVAILABLE` in `olx_price_stats`).
 
 ### `olx_detail`
 
@@ -146,6 +177,8 @@ Fetch strategy and `status` values (`active`, `removed`, `not_found`):
 - An API status of `removed`/`archived`/`inactive`/`blocked`/`deleted`/`expired` maps to `removed`; any other status maps to `active`.
 
 `status` is always present in the response. For `active`: the requested fields (default list above) plus `status`, `warnings` (`[{code, hint}]`, keyword hints from title + description — additive only, never filters), `untrusted_content` and `notice`. For `removed`/`not_found`: an honest minimal object `{status, id, url, title?, warnings: [], untrusted_content, notice}` — no invented price or description. `characteristics` is `[{name, value}]`; `photos` holds up to 10 URLs; `negotiable` and `delivery` (OLX Delivery) are booleans or `null` when unknown.
+
+`seller` is an object with exactly six keys `{name, rating, reviews, registered, ads_count, verified}`; unknown values are `null`, and `seller` is `null` when there is no seller. It is built from the API user, `__PRERENDERED_STATE__`, JSON-LD seller name, and HTML `data-testid` badges (`user-profile-user-name`, `member-since`, rating/reviews/ads/verified). `condition` is normalized to `"new"` or `"used"` (JSON-LD `NewCondition`/`UsedCondition`, state `params[state].normalizedValue`, `«Нове»`/`«Вживане»`/`«Б/у»`), otherwise `""`. `date` is ISO `YYYY-MM-DD` (JSON-LD `datePublished` → state `createdTime` → `lastRefreshTime`; otherwise `""`). `registered` is `YYYY-MM-DD` from state, `YYYY-MM` from HTML `member-since`, or `null`. The HTML fallback may still lack date/condition/seller when the page does not carry them.
 
 ### `olx_details_batch`
 
@@ -173,10 +206,10 @@ Returns `{query, scanned, facets: [{cat_id, count, sample}]}` — `sample` is th
 ## Tests
 
 ```bash
-cargo test --offline --locked   # 213 passed (211 unit + 2 integration), 0 failed
+cargo test --offline --locked   # all unit and integration tests pass
 ```
 
-All tests are offline — nothing touches the network. Most use inline fixtures and call the pure parsing/validation functions directly (host validation is tested without DNS resolution); `tests/server_loop.rs` spawns the real binary over stdio pipes with bounded timeouts, and the `fetch.rs` tests construct real `ureq` agents without sending any requests. Fixture names and coverage live in `src/olx_tests.rs` plus inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`, `src/fetch.rs`, and the integration test in `tests/server_loop.rs`.
+All tests are offline — nothing touches the network. Most use inline fixtures and call the pure parsing/validation functions directly (host validation is tested without DNS resolution); `tests/server_loop.rs` spawns the real binary over stdio pipes with bounded timeouts, and the `fetch.rs` tests construct real `ureq` agents without sending any requests. Fixture names and coverage live in `src/olx_tests.rs` plus inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`, `src/fetch.rs`, newer modules `src/search_order.rs`, `src/search_cache.rs`, `src/rates.rs`, `src/detail_extras.rs`, `src/extra_warnings.rs`, and the integration test in `tests/server_loop.rs`.
 
 ## Measured footprint (live, 2026-12-26; 0.1.0 build)
 
@@ -210,15 +243,17 @@ All well under the ~15 MB target. Peaks come from transiently buffered HTTP resp
 
 Live-verified 2026-12-26, same behaviour as the Python tool:
 
-- **The detail API by id answers HTTP 403 to plain clients.** The tool then falls back to listing HTML (JSON-LD), so `date`, `condition`, `seller`, `characteristics` and `photos` may be empty on that path (the page carries no publication date). Pass the listing URL to get the fallback; without a URL, a 403 fails the call with `API_403_NO_URL`. Search results do carry dates.
-- **The API may ignore `limit` and `sort_by`.** The server forwards them verbatim and does not re-sort or truncate the response.
-- **`currency=USD` returns UAH-priced offers.** The API path for non-UAH currencies returns offers priced in UAH; no conversion is performed.
+- **The detail API by id answers HTTP 403 to plain clients.** The tool then falls back to listing HTML (JSON-LD), which now extracts `seller`, `date` and `condition` when present, while `characteristics` and `photos` may still be empty on that path. Pass the listing URL to get the fallback; without a URL, a 403 fails the call with `API_403_NO_URL`. Search results do carry dates.
+- **The API may ignore `limit` and `sort`.** The server forwards them verbatim; local `order` (default `relevance`) sorts the response and `truncate` (default `true`) caps `items` at `limit` even with `pages > 1`. The argument is `sort`, not `sort_by`.
+- **`currency=USD` returns UAH-priced offers.** The API path for non-UAH currencies returns offers priced in UAH; item prices are never converted. `normalize_currency` (default `UAH`, or `USD` / `EUR` / `none`) converts only `olx_price_stats` stats+top, `olx_search` warnings and `price_drops` via NBU rates.
 - **Login/CSRF-protected pages are not accessible.**
 - **Synthetic ids in fallback tiers without a real id.** When neither the API payload nor JSON-LD/prerendered state carries an id, the seed is the listing URL (or `title|price` when the URL equals the base URL) and ids are derived with FNV-1a; Python uses md5[:8] over the same seeds. They are stable within a run but differ from Python's values.
 - **Bot-block detection matches Python.** On HTTP 403 the server switches to the HTML fallback; responses that look like a challenge page are also detected from body/header signatures (known bot tokens, `cf-mitigated`, captcha hints) and surface as `BOT_BLOCKED`.
 - **Entity unescaping runs once** per text run (Python additionally double-unescapes `title`/`aria-label` attributes — `_html_attr` then `_clean_text`; only double-escaped entities would differ, which does not occur on OLX pages).
 - **No descriptions in `olx_search`** — by design, to keep responses compact.
-- **`Retry-After` is honored on 429/5xx retries** — integer seconds, clamped to 5 s; the delay is `max(linear backoff, server value)`. Rust-only divergence: the Python tool ignores `Retry-After`.
+- **`Retry-After` is honored on 429/5xx retries** — integer seconds, clamped to 5 s; the delay is `max(linear backoff, server value)`. Requests retry at most once (`DEFAULT_RETRIES = 1`). Rust-only divergence: the Python tool ignores `Retry-After`.
+- **Search cache is in-process and short-lived.** `rust_mcp/src/search_cache.rs`: TTL 180 s, key over the 14 search parameters + `normalize_currency` + `truncate`; bypassed on `state_file`/`only_new`; errors are not cached; it does not survive a server restart.
+- **FX rates are USD/EUR only, best-effort and silent.** Missing/stale rates never fail a call; conversion-dependent results are skipped or warn (`FX_UNAVAILABLE`, `PRICE_MUCH_BELOW_MEDIAN` uses converted prices).
 - **`olx_details_batch` is parallel with a 3-way cap** (`BATCH_CONCURRENCY = 3`) — Rust-only divergence: the Python CLI has a batch command with concurrency 3, while the Rust server fetches in chunks of at most 3 concurrent targets and keeps the input order in `results`.
 - **Panic recovery surfaces as `INTERNAL_ERROR`** — a panic in a request handler becomes an `INTERNAL_ERROR` response and the server keeps serving; in `olx_details_batch` it becomes a per-item `INTERNAL_ERROR` entry and the other items are unaffected.
 
