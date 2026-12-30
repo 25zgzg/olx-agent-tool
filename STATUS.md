@@ -2,9 +2,9 @@
 
 Оновлено: 2026-12-30
 
-## olx-mcp 0.2.2 — WIP-фікси + NBU FX (у роботі, 2026-12-30)
+## olx-mcp 0.2.2 — WIP-фікси + NBU FX (закомічено, 2026-12-30)
 - Worktree `/tmp/opencode/olx-022`, гілка `feature/olx-mcp-0.2.2` від `dev` `57cbabd`; версія 0.2.2;
-  зміни некомічені, не запушені, не змерджені (нових хешів комітів немає).
+  коміт `84dac88` у гілці, не запушено, не змерджено в `dev`.
 - Портовано WIP-фікси: `detail_extras.rs` (об'єкт `seller` з 6 ключів, нормалізовані `condition`/`date`,
   `registered`, HTML-фолбек); `olx_search` — `order`, `truncate`, `normalize_currency` + метадані
   `returned` (до локального обрізання), `sorted_locally`, `cached`; `olx_price_stats` — `normalize_currency`
@@ -98,9 +98,9 @@
   sha256 assets звірені з `SHA256SUMS.txt`.
 
 ## Де зупинились
-Rust MCP-сервер `olx-mcp` **0.2.2** у роботі — worktree `/tmp/opencode/olx-022`, гілка
-`feature/olx-mcp-0.2.2` від `dev` `57cbabd`, версія 0.2.2, зміни не закомічені (очікують коміту),
-не запушені й не змерджені; тести — усі unit+інтеграційні проходять (див. розділ
+Rust MCP-сервер `olx-mcp` **0.2.2** закомічено — worktree `/tmp/opencode/olx-022`, гілка
+`feature/olx-mcp-0.2.2` від `dev` `57cbabd`, версія 0.2.2, коміт `84dac88`,
+не запушено й не змерджено; тести 282 unit + 2 integration passed, release build чистий (див. розділ
 «olx-mcp 0.2.2 — WIP-фікси + NBU FX» вище).
 
 Попереднє (реліз v0.2.1): Rust MCP-сервер `olx-mcp` **0.2.1** — опубліковано на GitHub: релізний зріз `dev` = `d0f7fd0`
@@ -340,8 +340,8 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
-- olx-mcp 0.2.2 (worktree `/tmp/opencode/olx-022`, гілка `feature/olx-mcp-0.2.2`) очікує коміту, push і
-  мерджу — мердж у `dev` лише після test-merge.
+- olx-mcp 0.2.2 (worktree `/tmp/opencode/olx-022`, гілка `feature/olx-mcp-0.2.2`, коміт `84dac88`) очікує
+  push і мерджу — мердж у `dev` лише після test-merge.
 - Реліз v0.2.1 опубліковано на GitHub (релізний зріз `dev` = `d0f7fd0`, тег `v0.2.1`, Release з 6 assets — див.
   розділ «Реліз v0.2.1»); попередній v0.2.0 — `98f4a3c`, тег `v0.2.0`. Локальні гілки
   `feature/local-qwen-rust-mcp` і `feature/search-olx-pagination` лишились.
@@ -378,7 +378,7 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 
 ## Знімок репо
 - Worktree `/tmp/opencode/olx-022` — гілка `feature/olx-mcp-0.2.2` (від `dev` `57cbabd`), версія 0.2.2,
-  зміни некомічені (очікують коміту), не запушені; нових хешів комітів ще немає.
+  коміт `84dac88`, не запушено.
 - `dev` = `57cbabd` (релізний зріз 0.2.1 `d0f7fd0` + STATUS-коміти, merge `feature/status-0.2.1-snapshot-fix`):
   0.2.0 (`98f4a3c`, тег `v0.2.0`) + 0.2.1 (merge `feature/olx-mcp-0.2.1-release`, `d0f7fd0`) + STATUS-коміти
   `01a3c59`, `8b75235`; тег `v0.2.1` (annotated, `9455130`) → `d0f7fd0`.
