@@ -2,9 +2,9 @@
 
 Оновлено: 2026-12-30
 
-## olx-mcp 0.2.2 — WIP-фікси + NBU FX (закомічено, 2026-12-30)
+## olx-mcp 0.2.2 — WIP-фікси + NBU FX (реліз v0.2.2, 2026-12-30)
 - Worktree `/tmp/opencode/olx-022`, гілка `feature/olx-mcp-0.2.2` від `dev` `57cbabd`; версія 0.2.2;
-  коміт `84dac88` у гілці, не запушено, не змерджено в `dev`.
+  змерджено в `dev` (`6c3cf6f`) і опубліковано як реліз `v0.2.2` (див. «Реліз v0.2.2» нижче).
 - Портовано WIP-фікси: `detail_extras.rs` (об'єкт `seller` з 6 ключів, нормалізовані `condition`/`date`,
   `registered`, HTML-фолбек); `olx_search` — `order`, `truncate`, `normalize_currency` + метадані
   `returned` (до локального обрізання), `sorted_locally`, `cached`; `olx_price_stats` — `normalize_currency`
@@ -14,7 +14,7 @@
 - Новий `rust_mcp/src/rates.rs`: курси НБУ (UAH за 1 USD/EUR) з `bank.gov.ua`; порядок: env
   `OLX_MCP_FX_USD`/`OLX_MCP_FX_EUR` → memory-cache 6 год → disk-cache (`OLX_MCP_FX_CACHE` / XDG / `~/.cache`)
   → мережа (allowlist `bank.gov.ua`, SSRF-перевірки збережено) → stale disk → none; збої тихі.
-- Тести: усі unit+інтеграційні проходять (offline); кількість не фіксуємо. Документація оновлена:
+- Тести: 282 unit + 2 integration stdio (offline), release build чистий. Документація оновлена:
   root `README.md`, `rust_mcp/README.md`, `skill/olx-marketplace/SKILL.md`, `STATUS.md`, денний лог.
 - Кеш пошуку підключено до `olx_search`: `rust_mcp/src/search_cache.rs`, TTL 180 s; ключ — 14 параметрів
   пошуку + `normalize_currency` + `truncate` (16 полів); bypass (не читає й не пише) при `state_file` або
@@ -70,6 +70,29 @@
   0 failed; product-код під час probe-раунду не змінювався. Описи тулів
   «sequential → parallel» оновлені в schema та README (root і rust_mcp).
 
+## Реліз v0.2.2 — опубліковано 2026-12-30 (GitHub)
+- Гілка `feature/olx-mcp-0.2.2` (фічі `84dac88` — WIP-фікси + NBU FX, `0731573` — STATUS-знімок) змерджена
+  `--no-ff` у `dev`: merge `6c3cf6f` (батьки `57cbabd` + `0731573`), запушено в `github`
+  (`dev` + `feature/olx-mcp-0.2.2`); локальний `dev` тепер трекає `github/dev`.
+- Test-merge у worktree `/tmp/opencode/olx-022-dev`: compile + тести зелені — 282 unit + 2 інтеграційні
+  stdio (Rust), release build чистий. Python-pytest локально не ганявся: модуль `pytest` не встановлено
+  (ставити не дозволено правилами) — його проганяє GitHub Actions CI на push.
+- annotated-тег `v0.2.2` (`61d1a24`) → `6c3cf6f`, повідомлення «olx-mcp 0.2.2»; запушено.
+- Крос-білд — той самий ручний флоу, що для v0.2.1 (обгортки перестворено у `/tmp/opencode/olx-release-build/`:
+  zig 0.16.0 для musl/aarch64, llvm-mingw 20261215 для windows). Бінарники: linux-gnu 2 480 800 B,
+  linux-musl 2 610 456 B (static-pie), aarch64-linux-gnu 2 182 792 B, windows-gnu 2 187 264 B (PE32+).
+  Smoke з розпакованого linux-gnu пакета: initialize → serverInfo `{name:"olx-mcp", version:"0.2.2"}`
+  (musl — те саме).
+- GitHub Release v0.2.2 (id 503897456, non-draft, non-prerelease, latest, опубліковано
+  2026-12-30T12:28:11Z): https://github.com/25zgzg/olx-agent-tool/releases/tag/v0.2.2 — 6 assets:
+  `olx-mcp-0.2.2-x86_64-unknown-linux-gnu.zip` 1 202 831 B,
+  `olx-mcp-0.2.2-x86_64-unknown-linux-musl.zip` 1 287 278 B,
+  `olx-mcp-0.2.2-aarch64-unknown-linux-gnu.zip` 1 172 325 B,
+  `olx-mcp-0.2.2-x86_64-pc-windows-gnu.zip` 1 132 093 B, `olx-marketplace-skill.zip` 5 316 B,
+  `SHA256SUMS.txt` 527 B.
+- Копії assets — `logs/olx_agent_tool(olx_Parser)/releases/v0.2.2/`; дигести на GitHub звірені з
+  `SHA256SUMS.txt`, тіло release notes — байт-у-байт як у `/tmp/opencode/v022_notes.md`.
+
 ## Реліз v0.2.1 — опубліковано 2026-12-29/30 (GitHub)
 - Гілка друга `feature/server-reliability-2026-12-30` (`a3d0f50`; коміти `cdfdefa`/`a3d0f50`) змерджена
   нашою гілкою `feature/olx-mcp-0.2.1-release` (`9f78cbc` review-фікси, `4c53045` docs/CI) у `dev`
@@ -98,10 +121,10 @@
   sha256 assets звірені з `SHA256SUMS.txt`.
 
 ## Де зупинились
-Rust MCP-сервер `olx-mcp` **0.2.2** закомічено — worktree `/tmp/opencode/olx-022`, гілка
-`feature/olx-mcp-0.2.2` від `dev` `57cbabd`, версія 0.2.2, коміт `84dac88`,
-не запушено й не змерджено; тести 282 unit + 2 integration passed, release build чистий (див. розділ
-«olx-mcp 0.2.2 — WIP-фікси + NBU FX» вище).
+Rust MCP-сервер `olx-mcp` **0.2.2** — опубліковано на GitHub 2026-12-30: `dev` = `6c3cf6f` (merge
+`--no-ff` гілки `feature/olx-mcp-0.2.2`), annotated-тег `v0.2.2` (`61d1a24`) → `6c3cf6f`, Release з
+6 assets; тести 282 unit + 2 інтеграційні stdio (Rust), release build чистий; Python-pytest локально
+не ганявся — його проганяє CI (див. розділ «Реліз v0.2.2» вище).
 
 Попереднє (реліз v0.2.1): Rust MCP-сервер `olx-mcp` **0.2.1** — опубліковано на GitHub: релізний зріз `dev` = `d0f7fd0`
 (після нього — лише STATUS-коміти, без змін коду), annotated-тег
@@ -340,8 +363,13 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
-- olx-mcp 0.2.2 (worktree `/tmp/opencode/olx-022`, гілка `feature/olx-mcp-0.2.2`, коміт `84dac88`) очікує
-  push і мерджу — мердж у `dev` лише після test-merge.
+- Реліз v0.2.2 опубліковано на GitHub 2026-12-30 (релізний зріз `dev` = `6c3cf6f`, тег `v0.2.2`,
+  Release id 503897456, 6 assets — див. розділ «Реліз v0.2.2»); push і мердж зроблено.
+- Прибирання не робилось (кандидати): worktree+гілки `/tmp/opencode/olx-022` (`feature/olx-mcp-0.2.2`),
+  `/tmp/opencode/olx-022-dev` (`_test-merge/olx-mcp-0.2.2`), `/tmp/opencode/olx-022-notes`
+  (`feature/release-0.2.2-notes`), `/tmp/opencode/olx-022-rates` (`feature/olx-mcp-0.2.2-rates`);
+  локальний `dev` тепер трекає `github/dev`; локального прогону Python-pytest для 0.2.2 немає
+  (покриває GitHub Actions CI).
 - Реліз v0.2.1 опубліковано на GitHub (релізний зріз `dev` = `d0f7fd0`, тег `v0.2.1`, Release з 6 assets — див.
   розділ «Реліз v0.2.1»); попередній v0.2.0 — `98f4a3c`, тег `v0.2.0`. Локальні гілки
   `feature/local-qwen-rust-mcp` і `feature/search-olx-pagination` лишились.
@@ -377,9 +405,14 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - Rust PoC: `powershell -ExecutionPolicy Bypass -File rust_poc\run_poc.ps1`.
 
 ## Знімок репо
-- Worktree `/tmp/opencode/olx-022` — гілка `feature/olx-mcp-0.2.2` (від `dev` `57cbabd`), версія 0.2.2,
-  коміт `84dac88`, не запушено.
-- `dev` = `57cbabd` (релізний зріз 0.2.1 `d0f7fd0` + STATUS-коміти, merge `feature/status-0.2.1-snapshot-fix`):
+- `dev` = `6c3cf6f` — merge `--no-ff` гілки `feature/olx-mcp-0.2.2` (батьки `57cbabd` + `0731573`,
+  фічі `84dac88`) + STATUS-коміт про реліз (merge `feature/release-0.2.2-notes`); запушено в `github`
+  (`dev` + `feature/olx-mcp-0.2.2`), `github/dev` = `6c3cf6f` + STATUS-коміт; локальний `dev` трекає `github/dev`.
+- Тег `v0.2.2` (annotated, `61d1a24`) → `6c3cf6f`.
+- Worktree (не прибрані): `/tmp/opencode/olx-022` — `feature/olx-mcp-0.2.2` (від `57cbabd`, `84dac88` + `0731573`);
+  `/tmp/opencode/olx-022-dev` — `_test-merge/olx-mcp-0.2.2`; `/tmp/opencode/olx-022-notes` —
+  `feature/release-0.2.2-notes`; `/tmp/opencode/olx-022-rates` — `feature/olx-mcp-0.2.2-rates`.
+- Історія: `57cbabd` = релізний зріз 0.2.1 `d0f7fd0` + STATUS-коміти (merge `feature/status-0.2.1-snapshot-fix`):
   0.2.0 (`98f4a3c`, тег `v0.2.0`) + 0.2.1 (merge `feature/olx-mcp-0.2.1-release`, `d0f7fd0`) + STATUS-коміти
   `01a3c59`, `8b75235`; тег `v0.2.1` (annotated, `9455130`) → `d0f7fd0`.
 - `feature/release-0.2.1-notes` — STATUS-коміт про реліз 0.2.1 (запушено в `github`).
