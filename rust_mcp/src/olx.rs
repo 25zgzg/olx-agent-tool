@@ -9,11 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use crate::detail_extras::extract_detail_extras;
 use crate::fetch::{FetchError, fetch_url};
 use crate::html::{
     clean_text, extract_json_ld_objects, extract_prerendered_state, parse_html,
     prerendered_listing_meta, strip_scripts_styles_comments,
 };
+use crate::rates::FxRates;
 use crate::urls::{
     clean_olx_url, extract_short_id, normalize_olx_url, normalize_url,
     short_id_search_url, slug_from_olx_url, url_is_promoted,
@@ -25,7 +27,7 @@ pub const DEFAULT_CURRENCY: &str = "UAH";
 pub const DEFAULT_SORT: &str = "created_at:desc";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
 pub const MAX_BYTES: usize = 5 * 1024 * 1024; // 5 MB, same as Python
-pub const DEFAULT_RETRIES: i32 = 2;
+pub const DEFAULT_RETRIES: i32 = 1;
 
 // ---------------------------------------------------------------------------
 // MCP field selection (token economy)
@@ -148,6 +150,10 @@ pub struct Row {
     pub characteristics: Vec<(String, String)>, // (name, value) pairs, detail view
     pub photos: Vec<String>,                    // up to 10 photo URLs
     pub seller: Option<String>,
+    /// Structured seller info (exactly 6 keys: name, rating, reviews,
+    /// registered, ads_count, verified); `seller` keeps the plain name for
+    /// deduplication.
+    pub seller_details: Option<Value>,
     pub negotiable: Option<bool>,
     pub delivery: Option<bool>,
     /// Set when an earlier row in the same search result looks like a near
@@ -214,6 +220,16 @@ impl Row {
             m.insert("description".into(), json!(self.desc.as_deref().unwrap_or("")));
         }
         Value::Object(m)
+    }
+}
+
+impl crate::search_order::SortableRow for Row {
+    fn price(&self) -> Option<i64> {
+        self.p
+    }
+
+    fn date(&self) -> &str {
+        &self.d
     }
 }
 
@@ -284,9 +300,10 @@ pub fn row_to_mcp_fields(row: &Row, fields: &[String], desc_chars: usize) -> Val
             "photos" => {
                 m.insert("photos".into(), Value::Array(row.photos.iter().map(|p| json!(p)).collect()));
             }
-            "seller" => match &row.seller {
-                Some(s) => { m.insert("seller".into(), json!(s)); }
-                None => { m.insert("seller".into(), Value::Null); }
+            "seller" => match (&row.seller_details, &row.seller) {
+                (Some(d), _) => { m.insert("seller".into(), d.clone()); }
+                (None, Some(s)) => { m.insert("seller".into(), json!(s)); }
+                (None, None) => { m.insert("seller".into(), Value::Null); }
             },
             "negotiable" => match row.negotiable {
                 Some(b) => { m.insert("negotiable".into(), json!(b)); }
@@ -498,6 +515,141 @@ fn jsonld_seller_name(v: &Value) -> Option<String> {
     }
 }
 
+/// Normalize an OLX condition label/key: new/нове/новое -> "new",
+/// used/вживане/б/у/бу -> "used"; anything else stays trimmed as given.
+fn normalize_condition_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_lowercase().as_str() {
+        "new" | "нове" | "новое" | "новий" | "нова" => "new".to_string(),
+        "used" | "вживане" | "б/у" | "бу" | "вживаний" | "вживана" => "used".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// First 10 chars when `s` starts with a valid YYYY-MM-DD date.
+fn valid_iso_date_prefix(s: &str) -> Option<String> {
+    let t = s.trim();
+    let b = t.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|x| x.iter().all(u8::is_ascii_digit));
+    if b.len() < 10 || !digits(0..4) || b[4] != b'-' || !digits(5..7) || b[7] != b'-' || !digits(8..10) {
+        return None;
+    }
+    if b.len() > 10 && !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let month: u32 = t[5..7].parse().ok()?;
+    let day: u32 = t[8..10].parse().ok()?;
+    if (1..=12).contains(&month) && (1..=31).contains(&day) {
+        Some(t[..10].to_string())
+    } else {
+        None
+    }
+}
+
+/// "4,8", "4.8 (17)" -> 4.8; outside 0.0..=5.0 -> None.
+fn seller_rating(v: &Value) -> Option<f64> {
+    let r = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let trimmed = s.trim_start();
+            let mut buf = String::new();
+            if trimmed.starts_with('-') {
+                buf.push('-');
+            }
+            let mut started = false;
+            for ch in trimmed.chars() {
+                let c = if ch == ',' { '.' } else { ch };
+                if c.is_ascii_digit() || (c == '.' && started) {
+                    buf.push(c);
+                    started = true;
+                } else if started {
+                    break;
+                }
+            }
+            buf.parse::<f64>().ok()
+        }
+        _ => None,
+    }?;
+    if r.is_finite() && (0.0..=5.0).contains(&r) {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+/// "17", "17 відгуків" -> 17; negative or non-numeric -> None.
+fn seller_count(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .filter(|i| *i >= 0)
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
+        Value::String(s) => {
+            let digits: String = s
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<i64>().ok().filter(|i| *i >= 0)
+        }
+        _ => None,
+    }
+}
+
+fn first_seller_count(user: &Map<String, Value>, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|k| user.get(*k).and_then(seller_count))
+}
+
+/// Structured 6-key seller object from an API `user` object; None when the
+/// user has no usable (non-blank) name. Missing fields stay null.
+fn seller_details_from_user(user: &Map<String, Value>) -> Option<Value> {
+    let name = user
+        .get("name")
+        .filter(|v| is_truthy(v))
+        .map(val_to_string)?
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let registered = user
+        .get("created")
+        .map(val_to_string)
+        .and_then(|s| valid_iso_date_prefix(&s));
+    let rating = user.get("rating").and_then(seller_rating);
+    let reviews = first_seller_count(user, &["reviews", "reviewsCount", "reviews_count", "feedbackCount"]);
+    let ads_count = first_seller_count(user, &["adsCount", "ads_count", "adsTotal"]);
+    let verified = user
+        .get("verified")
+        .or_else(|| user.get("isVerified"))
+        .or_else(|| user.get("is_verified"))
+        .and_then(|v| v.as_bool());
+    let mut m = Map::new();
+    m.insert("name".into(), Value::String(name));
+    m.insert("rating".into(), rating.map(Value::from).unwrap_or(Value::Null));
+    m.insert("reviews".into(), reviews.map(Value::from).unwrap_or(Value::Null));
+    m.insert("registered".into(), registered.map(Value::String).unwrap_or(Value::Null));
+    m.insert("ads_count".into(), ads_count.map(Value::from).unwrap_or(Value::Null));
+    m.insert("verified".into(), verified.map(Value::Bool).unwrap_or(Value::Null));
+    Some(Value::Object(m))
+}
+
+/// Structured 6-key seller object carrying only a JSON-LD seller name.
+fn seller_details_from_name(name: &str) -> Option<Value> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut m = Map::new();
+    m.insert("name".into(), Value::String(trimmed.to_string()));
+    m.insert("rating".into(), Value::Null);
+    m.insert("reviews".into(), Value::Null);
+    m.insert("registered".into(), Value::Null);
+    m.insert("ads_count".into(), Value::Null);
+    m.insert("verified".into(), Value::Null);
+    Some(Value::Object(m))
+}
+
 pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -> Result<Row, String> {
     let obj = item.as_object().ok_or_else(|| "Missing 'id'".to_string())?;
     let raw_id = obj.get("id").ok_or_else(|| "Missing 'id'".to_string())?;
@@ -548,7 +700,7 @@ pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -
                     Some(v) => val_to_string(v),
                     None => String::new(),
                 };
-                condition = s.trim().to_string();
+                condition = normalize_condition_label(&s);
             } else {
                 // every other param becomes a (name, value) characteristic
                 let name = match po.get("name").and_then(|n| n.as_str()) {
@@ -586,13 +738,14 @@ pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -
         })
         .unwrap_or_default();
 
-    let seller = obj.get("user")
-        .and_then(|u| u.as_object())
+    let user_obj = obj.get("user").and_then(|u| u.as_object());
+    let seller = user_obj
         .and_then(|u| u.get("name"))
         .filter(|v| is_truthy(v))
         .map(val_to_string)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let seller_details = user_obj.and_then(seller_details_from_user);
 
     // OLX Delivery: rock.active bool, else active/enabled bool, else a bare bool
     let delivery = match obj.get("delivery") {
@@ -671,6 +824,7 @@ pub fn parse_olx_item(item: &Value, max_desc_chars: usize, include_desc: bool) -
         characteristics,
         photos,
         seller,
+        seller_details,
         negotiable,
         delivery,
         dup_of: None,
@@ -751,7 +905,14 @@ fn apply_jsonld_detail(out: &mut Row, obj: &Value, url: &str, max_desc_chars: us
                 .unwrap_or(&s);
             let s = clean_text(s).trim().to_string();
             if !s.is_empty() {
-                out.cond = s;
+                let l = s.to_ascii_lowercase();
+                out.cond = if l == "new" || l.contains("newcondition") {
+                    "new".to_string()
+                } else if l == "used" || l.contains("usedcondition") {
+                    "used".to_string()
+                } else {
+                    s
+                };
             }
         }
     }
@@ -775,6 +936,9 @@ fn apply_jsonld_detail(out: &mut Row, obj: &Value, url: &str, max_desc_chars: us
             .and_then(jsonld_seller_name)
             .or_else(|| offers.and_then(|o| o.get("provider")).and_then(jsonld_seller_name))
             .or_else(|| obj.get("provider").and_then(jsonld_seller_name));
+        if let Some(name) = &out.seller {
+            out.seller_details = seller_details_from_name(name);
+        }
     }
     true
 }
@@ -800,6 +964,7 @@ pub fn parse_olx_html_detail(raw_html: &str, url: &str, max_desc_chars: usize) -
         characteristics: Vec::new(),
         photos: Vec::new(),
         seller: None,
+        seller_details: None,
         negotiable: None,
         delivery: None,
         dup_of: None,
@@ -829,6 +994,22 @@ pub fn parse_olx_html_detail(raw_html: &str, url: &str, max_desc_chars: usize) -
             let base = if meta_desc.is_empty() { parsed.text.clone() } else { meta_desc };
             out.desc = Some(truncate_desc(&base, max_desc_chars));
         }
+    }
+
+    // R1 extras from __PRERENDERED_STATE__, JSON-LD and HTML data-testid
+    // fallbacks: seller (6-key object), date and normalized condition.
+    let extras = extract_detail_extras(raw_html);
+    if !extras.date.is_empty() {
+        out.d = extras.date;
+    }
+    if !extras.condition.is_empty() {
+        out.cond = extras.condition;
+    }
+    if let Some(seller) = extras.seller {
+        if let Some(name) = seller.get("name").and_then(|v| v.as_str()) {
+            out.seller = Some(name.to_string());
+        }
+        out.seller_details = Some(seller);
     }
 
     let u = clean_olx_url(&normalize_olx_url(&out.u));
@@ -1040,6 +1221,10 @@ pub fn error_hint(code: &str) -> (bool, &'static str) {
         "INVALID_INPUT" | "INVALID_URL" | "INVALID_SCHEME" | "BAD_URL" | "SSRF_BLOCKED" => (
             false,
             "Fix the arguments and retry.",
+        ),
+        "API_403_NO_URL" => (
+            false,
+            "Pass 'url' in targets (e.g. {\"url\":\"https://www.olx.ua/...\"}) instead of a numeric id.",
         ),
         "NO_LISTING_DATA" | "API_INVALID_RESPONSE" | "INVALID_JSON" | "PRERENDERED_STATE_ERROR" => {
             (false, "The response could not be parsed as a listing. Try another URL or retry later.")
@@ -1628,6 +1813,7 @@ pub fn parse_olx_html_search(
                     characteristics: Vec::new(),
                     photos: Vec::new(),
                     seller: None,
+                    seller_details: None,
                     negotiable: None,
                     delivery: None,
                     dup_of: None,
@@ -1680,6 +1866,7 @@ pub fn parse_olx_html_search(
                 characteristics: Vec::new(),
                 photos: Vec::new(),
                 seller: None,
+                seller_details: None,
                 negotiable: None,
                 delivery: None,
                 dup_of: None,
@@ -1738,6 +1925,7 @@ pub fn parse_olx_html_search(
                 characteristics: rec.characteristics,
                 photos: rec.photos,
                 seller: rec.seller,
+                seller_details: rec.seller_details,
                 negotiable: rec.negotiable,
                 delivery: rec.delivery,
                 dup_of: None,
@@ -1787,6 +1975,7 @@ pub fn parse_olx_html_search(
                 characteristics: Vec::new(),
                 photos: Vec::new(),
                 seller: None,
+                seller_details: None,
                 negotiable: None,
                 delivery: None,
                 dup_of: None,
@@ -1926,14 +2115,61 @@ fn effective_currency<'a>(row_cur: &'a str, currency: &'a str) -> &'a str {
     }
 }
 
+/// Uppercased non-empty normalize target, if normalization is enabled.
+fn normalize_target(normalize: Option<&str>) -> Option<String> {
+    normalize
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// Convert one row price into the stats/warnings target currency (`target`
+/// is uppercased). normalize None keeps the legacy rule: only rows already in
+/// `currency` count. normalize Some: same-currency rows pass through, other
+/// currencies require an FX rate (`None` when unavailable).
+fn row_price_in_target(
+    p: i64,
+    row_cur: &str,
+    currency: &str,
+    normalize: Option<&str>,
+    fx: Option<&FxRates>,
+    target: &str,
+) -> Option<i64> {
+    if normalize_target(normalize).is_none() {
+        if effective_currency(row_cur, currency).to_uppercase() == currency.to_uppercase() {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        let eff = effective_currency(row_cur, currency);
+        if eff.trim().to_uppercase() == target {
+            Some(p)
+        } else {
+            fx.and_then(|f| f.convert(p, eff, target))
+        }
+    }
+}
+
 /// Port of compute_price_stats(offers, currency) from web_agent_tool.py:
 /// count/priced/cur plus min/max/avg/median/mid_range when at least one price
-/// is present, and the top-5 category counts. A price counts only when the
-/// row's currency (empty -> query currency) matches the query currency
-/// case-insensitively. avg/median/mid_range use Python's banker's rounding
-/// (py_round). The "cur" field echoes the currency argument as passed.
-pub fn compute_price_stats(rows: &[Row], currency: &str) -> Value {
-    let target = currency.to_uppercase();
+/// is present, and the top-5 category counts. With `normalize` None a price
+/// counts only when the row's currency (empty -> query currency) matches the
+/// query currency case-insensitively and "cur" echoes the currency argument
+/// as passed. With `normalize` Some(target) all prices are converted into the
+/// target currency via `fx` (same-currency rows pass through; rows without a
+/// usable rate are skipped) and "cur" is the target. avg/median/mid_range use
+/// Python's banker's rounding (py_round).
+pub fn compute_price_stats(
+    rows: &[Row],
+    currency: &str,
+    normalize: Option<&str>,
+    fx: Option<&FxRates>,
+) -> Value {
+    let norm_target = normalize_target(normalize);
+    let target = norm_target
+        .clone()
+        .unwrap_or_else(|| currency.to_uppercase());
+    let cur_report = norm_target.unwrap_or_else(|| currency.to_string());
     let mut prices: Vec<i64> = Vec::new();
     // (key, count) in first-seen order; most_common(5) = count descending with
     // ties in first-seen order (Python's Counter.most_common).
@@ -1955,8 +2191,8 @@ pub fn compute_price_stats(rows: &[Row], currency: &str) -> Value {
             }
         }
         if let Some(p) = r.p {
-            if effective_currency(&r.cur, currency).to_uppercase() == target {
-                prices.push(p);
+            if let Some(v) = row_price_in_target(p, &r.cur, currency, normalize, fx, &target) {
+                prices.push(v);
             }
         }
     }
@@ -1971,7 +2207,7 @@ pub fn compute_price_stats(rows: &[Row], currency: &str) -> Value {
         let mut m = Map::new();
         m.insert("count".into(), json!(rows.len()));
         m.insert("priced".into(), json!(0));
-        m.insert("cur".into(), json!(currency));
+        m.insert("cur".into(), json!(cur_report));
         m.insert("cats".into(), Value::Object(cats));
         return Value::Object(m);
     }
@@ -1986,7 +2222,7 @@ pub fn compute_price_stats(rows: &[Row], currency: &str) -> Value {
     let mut m = Map::new();
     m.insert("count".into(), json!(rows.len()));
     m.insert("priced".into(), json!(n));
-    m.insert("cur".into(), json!(currency));
+    m.insert("cur".into(), json!(cur_report));
     m.insert("min".into(), json!(prices[0]));
     m.insert("max".into(), json!(last));
     m.insert("avg".into(), json!(py_round(sum as f64 / n as f64)));
@@ -1997,28 +2233,43 @@ pub fn compute_price_stats(rows: &[Row], currency: &str) -> Value {
 }
 
 /// compute_price_stats plus the summary-mode "top" rows from web_agent_tool.py:
-/// the `top` cheapest rows priced in the query currency, sorted by price
-/// ascending (stable: ties keep original order), each with id/t/p/cur/c/u/code.
-/// `top` <= 0 -> empty array; "cur" falls back to the query currency when a
-/// row's own code is empty.
-pub fn price_stats_with_top(rows: &[Row], currency: &str, top: i64) -> Value {
-    let mut result = compute_price_stats(rows, currency);
+/// the `top` cheapest rows priced in the query currency (converted to the
+/// normalize target when enabled), sorted by price ascending (stable: ties
+/// keep original order), each with id/t/p/cur/c/u/code. `top` <= 0 -> empty
+/// array; "cur" falls back to the query currency when a row's own code is
+/// empty.
+pub fn price_stats_with_top(
+    rows: &[Row],
+    currency: &str,
+    top: i64,
+    normalize: Option<&str>,
+    fx: Option<&FxRates>,
+) -> Value {
+    let mut result = compute_price_stats(rows, currency, normalize, fx);
     let mut top_rows: Vec<Value> = Vec::new();
     if top > 0 {
-        let target = currency.to_uppercase();
-        let mut priced: Vec<&Row> = rows
+        let norm_target = normalize_target(normalize);
+        let target = norm_target
+            .clone()
+            .unwrap_or_else(|| currency.to_uppercase());
+        let mut priced: Vec<(i64, &Row)> = rows
             .iter()
-            .filter(|r| {
-                r.p.is_some() && effective_currency(&r.cur, currency).to_uppercase() == target
+            .filter_map(|r| {
+                let p = r.p?;
+                row_price_in_target(p, &r.cur, currency, normalize, fx, &target).map(|v| (v, r))
             })
             .collect();
-        priced.sort_by(|a, b| a.p.cmp(&b.p)); // stable: ties keep original order
-        for r in priced.iter().take(top as usize) {
+        priced.sort_by(|a, b| a.0.cmp(&b.0)); // stable: ties keep original order
+        for (p, r) in priced.iter().take(top as usize) {
             let mut m = Map::new();
             m.insert("id".into(), r.id.clone());
             m.insert("t".into(), json!(r.t));
-            m.insert("p".into(), json!(r.p));
-            m.insert("cur".into(), json!(effective_currency(&r.cur, currency)));
+            m.insert("p".into(), json!(p));
+            let cur_val = match &norm_target {
+                Some(t) => t.clone(),
+                None => effective_currency(&r.cur, currency).to_string(),
+            };
+            m.insert("cur".into(), json!(cur_val));
             m.insert("c".into(), json!(r.c));
             m.insert("u".into(), json!(r.u));
             m.insert("code".into(), json!(r.code));
@@ -2104,28 +2355,27 @@ pub struct RowWarning {
     pub hint: &'static str,
 }
 
-/// Whether a row is priced in the query currency: the row's own code (trimmed,
-/// uppercased), falling back to the query currency when empty.
-fn row_in_target_currency(row_cur: &str, currency: &str, target: &str) -> bool {
-    let trimmed = row_cur.trim();
-    let effective = if trimmed.is_empty() { currency.trim() } else { trimmed };
-    effective.to_uppercase() == target
-}
-
 /// Build additive warnings for search rows (never used to filter rows). The
-/// price rule needs at least 3 rows priced in the query currency; a row is
+/// price rule needs at least 3 rows priced in the target currency; a row is
 /// flagged PRICE_MUCH_BELOW_MEDIAN when its price is positive and below half
-/// the sorted median of that sample. Keyword warnings come from title +
+/// the sorted median of that sample. With `normalize` Some(target) prices
+/// from other currencies are converted via `fx` before comparison (rows
+/// without a usable rate are skipped). Keyword warnings come from title +
 /// (optional) description. Within a row, PRICE_MUCH_BELOW_MEDIAN is listed
 /// first, then keyword codes in their fixed order; rows without warnings are
 /// skipped and the original row order is preserved.
-pub fn compute_row_warnings(rows: &[Row], currency: &str) -> Vec<RowWarning> {
-    let target = currency.trim().to_uppercase();
+pub fn compute_row_warnings(
+    rows: &[Row],
+    currency: &str,
+    normalize: Option<&str>,
+    fx: Option<&FxRates>,
+) -> Vec<RowWarning> {
+    let target = normalize_target(normalize).unwrap_or_else(|| currency.trim().to_uppercase());
     let mut prices: Vec<i64> = Vec::new();
     for r in rows {
         if let Some(p) = r.p {
-            if row_in_target_currency(&r.cur, currency, &target) {
-                prices.push(p);
+            if let Some(v) = row_price_in_target(p, &r.cur, currency, normalize, fx, &target) {
+                prices.push(v);
             }
         }
     }
@@ -2137,8 +2387,10 @@ pub fn compute_row_warnings(rows: &[Row], currency: &str) -> Vec<RowWarning> {
         let mut codes: Vec<&'static str> = Vec::new();
         if let Some(m) = median {
             if let Some(p) = r.p {
-                if row_in_target_currency(&r.cur, currency, &target) && p > 0 && (p as f64) < 0.5 * m {
-                    codes.push("PRICE_MUCH_BELOW_MEDIAN");
+                if let Some(v) = row_price_in_target(p, &r.cur, currency, normalize, fx, &target) {
+                    if v > 0 && (v as f64) < 0.5 * m {
+                        codes.push("PRICE_MUCH_BELOW_MEDIAN");
+                    }
                 }
             }
         }

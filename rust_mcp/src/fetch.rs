@@ -99,8 +99,8 @@ fn bot_blocked_in_sample(sample: &str) -> bool {
 
 // Upper bound (seconds) for a server-provided Retry-After. The stdio loop is
 // single-threaded, so a long server-supplied sleep stalls every other request:
-// 5s keeps that bounded (a request retries at most twice, so the worst case is
-// ~10s instead of ~60s). Deliberate Rust-only behavior: Python ignores
+// 5s keeps that bounded (a request retries at most once, so the worst case is
+// ~5s instead of ~60s). Deliberate Rust-only behavior: Python ignores
 // Retry-After entirely.
 const RETRY_AFTER_MAX_SECS: u64 = 5;
 
@@ -266,11 +266,32 @@ fn is_olx_host(host: &str) -> bool {
     h == "olx.ua" || h.ends_with(".olx.ua")
 }
 
+/// True when the lowercased host is an exact, case-insensitive match for one of the
+/// extra allowlisted hosts (no wildcards, no implicit subdomains).
+fn is_extra_host(host_l: &str, extra_hosts: &[&str]) -> bool {
+    extra_hosts.iter().any(|e| e.trim().eq_ignore_ascii_case(host_l))
+}
+
+/// Human-readable description of the effective allowlist for error messages.
+fn allowlist_desc(extra_hosts: &[&str]) -> String {
+    let extras: Vec<&str> = extra_hosts.iter().map(|e| e.trim()).filter(|e| !e.is_empty()).collect();
+    if extras.is_empty() {
+        "olx.ua / *.olx.ua only".to_string()
+    } else {
+        format!("olx.ua / *.olx.ua or extra hosts: {}", extras.join(", "))
+    }
+}
+
 /// Full URL validation except DNS resolution. Returns the normalized URL (scheme and host
 /// lowercased, default port and fragment stripped) plus the (host, port) pair that still
 /// needs a DNS lookup, or None when the host is an IP literal.
 /// Port of validate_url from web_agent_tool.py + the olx.ua host allowlist.
 fn validate_url_host(url: &str) -> Result<(String, Option<(String, u16)>), FetchError> {
+    validate_url_host_allowed(url, &[])
+}
+
+/// Like validate_url_host, but additionally allows the exact hosts in `extra_hosts`.
+fn validate_url_host_allowed(url: &str, extra_hosts: &[&str]) -> Result<(String, Option<(String, u16)>), FetchError> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(FetchError::new("INVALID_URL", "URL is empty", None));
@@ -289,8 +310,12 @@ fn validate_url_host(url: &str) -> Result<(String, Option<(String, u16)>), Fetch
         return Err(FetchError::new("INVALID_URL", format!("Missing hostname in URL: {}", trimmed), None));
     }
     let host_l = host.to_ascii_lowercase();
-    if !is_olx_host(&host_l) {
-        return Err(FetchError::new("SSRF_BLOCKED", format!("Host {} is not allowed (olx.ua / *.olx.ua only)", host_l), None));
+    if !is_olx_host(&host_l) && !is_extra_host(&host_l, extra_hosts) {
+        return Err(FetchError::new(
+            "SSRF_BLOCKED",
+            format!("Host {} is not allowed ({})", host_l, allowlist_desc(extra_hosts)),
+            None,
+        ));
     }
     if host_l == "localhost" || host_l == "localhost.localdomain" || host_l.ends_with(".local") {
         return Err(FetchError::new("SSRF_BLOCKED", format!("Blocked local hostname: {}", host_l), None));
@@ -315,7 +340,17 @@ fn validate_url_host(url: &str) -> Result<(String, Option<(String, u16)>), Fetch
 /// Hostnames are resolved via std ToSocketAddrs and rejected when any resolved IP is
 /// forbidden (SSRF_BLOCKED); resolution failures give DNS_ERROR.
 pub fn validate_url(url: &str) -> Result<String, FetchError> {
-    let (normalized, dns_target) = validate_url_host(url)?;
+    validate_url_allowed(url, &[])
+}
+
+/// Like validate_url, but additionally allows the exact hosts in `extra_hosts`
+/// (case-insensitive; no wildcards/subdomains unless explicitly listed).
+fn validate_url_allowed(url: &str, extra_hosts: &[&str]) -> Result<String, FetchError> {
+    let (normalized, dns_target) = if extra_hosts.is_empty() {
+        validate_url_host(url)?
+    } else {
+        validate_url_host_allowed(url, extra_hosts)?
+    };
     if let Some((host, port)) = dns_target {
         let addrs = (host.as_str(), port)
             .to_socket_addrs()
@@ -361,10 +396,17 @@ fn redirect_hop(
 /// SSRF-guarded: the URL is validated before the first request and every redirect hop
 /// is validated before it is followed (see validate_url / redirect_hop).
 pub fn fetch_url(url: &str, timeout_secs: u64, retries: i32, max_bytes: usize) -> Result<FetchResponse, FetchError> {
+    fetch_url_allowed(url, &[], timeout_secs, retries, max_bytes)
+}
+
+/// Like fetch_url, but additionally allows the exact hosts in `extra_hosts`
+/// (case-insensitive; no wildcards). Redirect hops use the same extended allowlist.
+pub fn fetch_url_allowed(url: &str, extra_hosts: &[&str], timeout_secs: u64, retries: i32, max_bytes: usize) -> Result<FetchResponse, FetchError> {
     if url.is_empty() {
         return Err(FetchError::new("BAD_URL", "empty url", None));
     }
-    let clean_url = validate_url(url)?;
+    let clean_url = validate_url_allowed(url, extra_hosts)?;
+    let validate_hop = |u: &str| validate_url_allowed(u, extra_hosts);
     let retries = retries.max(0) as i32;
     let agent = agent_for(timeout_secs);
     let mut last_err: Option<FetchError> = None;
@@ -389,7 +431,7 @@ pub fn fetch_url(url: &str, timeout_secs: u64, retries: i32, max_bytes: usize) -
                             return Err(FetchError::new(&format!("HTTP_{}", code), format!("HTTP {} at {} (redirect without Location)", code, current_url), Some(code)));
                         }
                     };
-                    current_url = redirect_hop(&current_url, &location, hops, resp.status(), &mut visited, &validate_url)?;
+                    current_url = redirect_hop(&current_url, &location, hops, resp.status(), &mut visited, &validate_hop)?;
                     hops += 1;
                 }
                 Ok(resp) => {
@@ -760,5 +802,30 @@ mod tests {
             before,
             after
         );
+    }
+
+    #[test]
+    fn validate_extra_hosts() {
+        let extra = ["bank.gov.ua"];
+        // exact extra host is allowed (case-insensitive), still validated by SSRF rules
+        assert!(validate_url_host_allowed("https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json", &extra).is_ok());
+        assert!(validate_url_host_allowed("https://BANK.GOV.UA/x", &extra).is_ok());
+        // default allowlist is unchanged
+        assert_eq!(validate_url_host("https://bank.gov.ua/x").unwrap_err().code, "SSRF_BLOCKED");
+        assert_eq!(validate_url_host_allowed("https://bank.gov.ua/x", &[]).unwrap_err().code, "SSRF_BLOCKED");
+        // no implicit subdomains or wildcards for extra hosts
+        assert_eq!(validate_url_host_allowed("https://www.bank.gov.ua/x", &extra).unwrap_err().code, "SSRF_BLOCKED");
+        assert_eq!(validate_url_host_allowed("http://evil.com/x", &extra).unwrap_err().code, "SSRF_BLOCKED");
+        // scheme/credentials rules still apply to extra hosts
+        assert_eq!(validate_url_host_allowed("ftp://bank.gov.ua/x", &extra).unwrap_err().code, "INVALID_SCHEME");
+        assert_eq!(validate_url_host_allowed("https://u:p@bank.gov.ua/x", &extra).unwrap_err().code, "INVALID_URL");
+        // olx hosts remain allowed when extra hosts are provided
+        assert!(validate_url_host_allowed("https://www.olx.ua/x", &extra).is_ok());
+        // blocked-host message reflects the effective allowlist
+        let msg = validate_url_host_allowed("http://evil.com/x", &extra).unwrap_err().message;
+        assert!(msg.contains("bank.gov.ua"), "message should mention extra host: {}", msg);
+        assert!(!msg.contains("only"), "message must not claim olx-only when extras exist: {}", msg);
+        let msg = validate_url_host_allowed("http://evil.com/x", &[]).unwrap_err().message;
+        assert!(msg.contains("olx.ua / *.olx.ua only"), "default message: {}", msg);
     }
 }

@@ -2,6 +2,28 @@
 
 Оновлено: 2026-12-30
 
+## olx-mcp 0.2.2 — WIP-фікси + NBU FX (закомічено, 2026-12-30)
+- Worktree `/tmp/opencode/olx-022`, гілка `feature/olx-mcp-0.2.2` від `dev` `57cbabd`; версія 0.2.2;
+  коміт `84dac88` у гілці, не запушено, не змерджено в `dev`.
+- Портовано WIP-фікси: `detail_extras.rs` (об'єкт `seller` з 6 ключів, нормалізовані `condition`/`date`,
+  `registered`, HTML-фолбек); `olx_search` — `order`, `truncate`, `normalize_currency` + метадані
+  `returned` (до локального обрізання), `sorted_locally`, `cached`; `olx_price_stats` — `normalize_currency`
+  і `warnings` (`MIXED_CATEGORIES`, `FX_UNAVAILABLE`); суфікс `notice` для ненульової не-UAH валюти.
+- `DEFAULT_RETRIES = 1` (було 2); підказка `API_403_NO_URL` тепер радить передавати `url`/`targets`
+  з URL замість числового id.
+- Новий `rust_mcp/src/rates.rs`: курси НБУ (UAH за 1 USD/EUR) з `bank.gov.ua`; порядок: env
+  `OLX_MCP_FX_USD`/`OLX_MCP_FX_EUR` → memory-cache 6 год → disk-cache (`OLX_MCP_FX_CACHE` / XDG / `~/.cache`)
+  → мережа (allowlist `bank.gov.ua`, SSRF-перевірки збережено) → stale disk → none; збої тихі.
+- Тести: усі unit+інтеграційні проходять (offline); кількість не фіксуємо. Документація оновлена:
+  root `README.md`, `rust_mcp/README.md`, `skill/olx-marketplace/SKILL.md`, `STATUS.md`, денний лог.
+- Кеш пошуку підключено до `olx_search`: `rust_mcp/src/search_cache.rs`, TTL 180 s; ключ — 14 параметрів
+  пошуку + `normalize_currency` + `truncate` (16 полів); bypass (не читає й не пише) при `state_file` або
+  `only_new`; на влучення `cached: true` (single; у multi — коли всі запити з кешу); помилки не кешуються
+  (outcome пишеться лише після успіху всього виклику); кешується сирий outcome, а `order`/`truncate`/`fields`/
+  `normalize_currency`/warnings накладаються заново; повторні влучення не продовжують TTL.
+  `SERVER_VERSION` = `0.2.2` (`rust_mcp/src/rpc.rs`), Cargo.toml/Cargo.lock — 0.2.2; описи схеми тулів
+  згадують `order`, `truncate`, `normalize_currency`.
+
 ## Доопрацювання 2026-12-30 (надійність сервера + CI)
 
 - **Атомарний запис стану:** `save_state_file` (`rust_mcp/src/rpc.rs`) пише
@@ -76,7 +98,12 @@
   sha256 assets звірені з `SHA256SUMS.txt`.
 
 ## Де зупинились
-Rust MCP-сервер `olx-mcp` **0.2.1** — опубліковано на GitHub: релізний зріз `dev` = `d0f7fd0`
+Rust MCP-сервер `olx-mcp` **0.2.2** закомічено — worktree `/tmp/opencode/olx-022`, гілка
+`feature/olx-mcp-0.2.2` від `dev` `57cbabd`, версія 0.2.2, коміт `84dac88`,
+не запушено й не змерджено; тести 282 unit + 2 integration passed, release build чистий (див. розділ
+«olx-mcp 0.2.2 — WIP-фікси + NBU FX» вище).
+
+Попереднє (реліз v0.2.1): Rust MCP-сервер `olx-mcp` **0.2.1** — опубліковано на GitHub: релізний зріз `dev` = `d0f7fd0`
 (після нього — лише STATUS-коміти, без змін коду), annotated-тег
 `v0.2.1`, Release на 6 assets; тести 213 Rust / 766 Python (див. розділ «Реліз v0.2.1» вище).
 Локальна WIP-гілка користувача `feature/olx-mcp-0.2.1-fixes` лишається незмердженою.
@@ -313,6 +340,8 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - Circuit breaker / rate limiter; MCP-сервер (18.2); named watchlists.
 
 ## Відкриті питання
+- olx-mcp 0.2.2 (worktree `/tmp/opencode/olx-022`, гілка `feature/olx-mcp-0.2.2`, коміт `84dac88`) очікує
+  push і мерджу — мердж у `dev` лише після test-merge.
 - Реліз v0.2.1 опубліковано на GitHub (релізний зріз `dev` = `d0f7fd0`, тег `v0.2.1`, Release з 6 assets — див.
   розділ «Реліз v0.2.1»); попередній v0.2.0 — `98f4a3c`, тег `v0.2.0`. Локальні гілки
   `feature/local-qwen-rust-mcp` і `feature/search-olx-pagination` лишились.
@@ -321,8 +350,8 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
   OLX Partner API (своє оголошення через OAuth, developer.olx.ua/api/doc) — лише roadmap;
   `tests/test_parity_py_vs_rust.py` поза репо.
 - Не-коммічена правка README.md (лінк https://github.com/25zgzg/olx-agent-tool/releases/latest).
-- `sort`/`limit` на API-шляху ігноруються OLX API — задокументовано як обмеження, локального
-  пересортування/обрізання немає.
+- `sort`/`limit` на API-шляху OLX API може ігнорувати — задокументовано як обмеження; у 0.2.2 є локальні
+  `order` (деф. `relevance`) і `truncate` (деф. true), але локального пересортування за ціною/датою без явного `order` немає.
 - `rust_poc/ref_web_agent_tool.py` (2546 рядків) відстає від `web_agent_tool.py` (2729) після пагінації.
 - Гілку `feature/olx-tests-hardening` змерджено ff у `dev` і запушено в `origin/dev` (`0dd2416`); локальна feature-гілка не видалена.
 - Rust PoC повертає `INVALID_INPUT` замість `INVALID_SCHEME` (Python уже `INVALID_SCHEME`/exit 2).
@@ -341,15 +370,18 @@ live-тести по stdio пройдено (пошук 1:1 з Python, detail п
 - `.venv\Scripts\python.exe web_agent_tool.py --help` (`fetch`, `search-olx`, `facets-olx`,
   `detail-olx`, `cache-purge`); `olx_agent_tool.py --help` (`search`, `detail`, `gpu-watch`).
 - Rust MCP-сервер (`rust_mcp/`): `cargo build --release --offline` → `target/release/olx-mcp`;
-  `cargo test --offline` → 213 passed (211 unit + 2 інтеграційні). Запуск: stdio JSON-RPC (деталі в `rust_mcp/README.md`).
+  `cargo test --offline` → (0.2.1: 213 passed; на 0.2.2 — усі unit+інтеграційні проходять, кількість не фіксуємо).
+  Запуск: stdio JSON-RPC (деталі в `rust_mcp/README.md`).
 - `powershell -ExecutionPolicy Bypass -File run_tests.ps1 -Quick` → 22 passed (smoke; фільтр
   `help or test_cli_fetch_single_url_json or test_search_olx_single_query_tsv or blacklist_rejects`).
 - Rust PoC: `powershell -ExecutionPolicy Bypass -File rust_poc\run_poc.ps1`.
 
 ## Знімок репо
-- `dev` = `d0f7fd0` (релізний зріз, запушено в `github`): 0.2.0 (`98f4a3c`, тег `v0.2.0`) + 0.2.1 (merge
-  `feature/olx-mcp-0.2.1-release`, `d0f7fd0`) + STATUS-коміти `01a3c59`, `8b75235`, далі — merge
-  `feature/status-0.2.1-snapshot-fix`; тег `v0.2.1` (annotated, `9455130`) → `d0f7fd0`.
+- Worktree `/tmp/opencode/olx-022` — гілка `feature/olx-mcp-0.2.2` (від `dev` `57cbabd`), версія 0.2.2,
+  коміт `84dac88`, не запушено.
+- `dev` = `57cbabd` (релізний зріз 0.2.1 `d0f7fd0` + STATUS-коміти, merge `feature/status-0.2.1-snapshot-fix`):
+  0.2.0 (`98f4a3c`, тег `v0.2.0`) + 0.2.1 (merge `feature/olx-mcp-0.2.1-release`, `d0f7fd0`) + STATUS-коміти
+  `01a3c59`, `8b75235`; тег `v0.2.1` (annotated, `9455130`) → `d0f7fd0`.
 - `feature/release-0.2.1-notes` — STATUS-коміт про реліз 0.2.1 (запушено в `github`).
 - `feature/status-0.2.1-snapshot-fix` — STATUS-коміт: уточнення, що `dev` = релізний зріз `d0f7fd0`
   + STATUS-коміти (запушено в `github`).
