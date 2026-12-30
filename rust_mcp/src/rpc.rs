@@ -63,6 +63,26 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     Value::Object(m)
 }
 
+/// Response for a request line whose handling panicked (main.rs recovers it
+/// with catch_unwind). Best-effort id extraction from the raw line; when the
+/// id is missing/null — or the line is not JSON at all — there is nothing to
+/// answer, consistent with handle_line's notification handling.
+pub fn panic_error_response(line: &str) -> Option<String> {
+    let id = serde_json::from_str::<Value>(line.trim())
+        .ok()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or(Value::Null);
+    if id.is_null() {
+        return None;
+    }
+    serde_json::to_string(&rpc_error(
+        id,
+        INTERNAL_ERROR,
+        "Internal server error (recovered panic)",
+    ))
+    .ok()
+}
+
 /// Structured tool-error object: code, message, retryable, hint (+ status when
 /// known). retryable/hint come from crate::olx::error_hint so the agent can
 /// decide whether to retry the same request or change the arguments.
@@ -736,9 +756,14 @@ fn load_state_file(path: &str) -> Result<Map<String, Value>, String> {
 }
 
 /// Write the versioned state format to `path`, creating parent directories
-/// when missing. I/O errors are Err(msg).
+/// when missing. The write is atomic: the new content goes to a sibling temp
+/// file (`<path>.<pid>.tmp`) and is renamed over the target, so a crash
+/// mid-write can never truncate or corrupt an existing state file. rename()
+/// replaces an existing target on both Windows and Unix. I/O errors are
+/// Err(msg); the temp file is removed when the rename fails.
 fn save_state_file(path: &str, offers: &Map<String, Value>) -> Result<(), String> {
-    let parent = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
+    let target = std::path::Path::new(path);
+    let parent = target.parent().unwrap_or(std::path::Path::new("."));
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create state file directory '{}': {}", parent.display(), e))?;
@@ -746,7 +771,15 @@ fn save_state_file(path: &str, offers: &Map<String, Value>) -> Result<(), String
     let root = json!({ "version": 1, "offers": offers });
     let text = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("cannot serialize state file '{}': {}", path, e))?;
-    std::fs::write(path, text).map_err(|e| format!("cannot write state file '{}': {}", path, e))
+    let mut tmp_name = target.as_os_str().to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = std::path::Path::new(&tmp_name);
+    std::fs::write(tmp, &text)
+        .map_err(|e| format!("cannot write state file '{}': {}", path, e))?;
+    std::fs::rename(tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        format!("cannot replace state file '{}': {}", path, e)
+    })
 }
 
 /// Insert/overwrite state entries for every fetched row: {p, u, t, seen, cur},
@@ -2287,6 +2320,17 @@ mod tests {
         std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), n))
     }
 
+    /// Every `.tmp` file name still present in `dir`: a successful save (and a
+    /// failed rename) must leave none behind.
+    fn tmp_files_in(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
     #[test]
     fn state_id_key_variants() {
         assert_eq!(state_id_key(&json!(12345)), Some("12345".to_string()));
@@ -2348,6 +2392,343 @@ mod tests {
         assert_eq!(root_json["version"], json!(1));
         assert!(root_json["offers"].is_object());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_is_atomic_and_leaves_no_temp_files() {
+        let root = unique_temp("state_atomic");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let mut offers = Map::new();
+        offers.insert(
+            "1".to_string(),
+            json!({"p": 100, "u": "u1", "t": "t1", "seen": 1, "cur": "UAH"}),
+        );
+        save_state_file(p, &offers).expect("save ok");
+        // content is valid and complete
+        let text = std::fs::read_to_string(&file).expect("read file");
+        let v: Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(v["version"], json!(1));
+        assert_eq!(v["offers"]["1"]["p"], json!(100));
+        // a second save replaces the old file (rename semantics) and stays valid
+        offers.insert(
+            "2".to_string(),
+            json!({"p": 200, "u": "", "t": "", "seen": 2, "cur": null}),
+        );
+        save_state_file(p, &offers).expect("save ok again");
+        let loaded = load_state_file(p).expect("load ok");
+        assert_eq!(loaded.len(), 2);
+        // no leftover temp files in the directory
+        let strays: Vec<String> = std::fs::read_dir(&root)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "no .tmp files left: {:?}", strays);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_writes_versioned_json_and_roundtrips_all_entries() {
+        let root = unique_temp("state_shape");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let mut offers = Map::new();
+        offers.insert(
+            "1".to_string(),
+            json!({"p": 100, "u": "https://www.olx.ua/one.html", "t": "First", "seen": 1700000000, "cur": "UAH"}),
+        );
+        offers.insert(
+            "2".to_string(),
+            json!({"p": 200, "u": "https://www.olx.ua/two.html", "t": "Second", "seen": 1700000001, "cur": "USD"}),
+        );
+        offers.insert(
+            "3".to_string(),
+            json!({"p": null, "u": "", "t": "No price", "seen": 1700000002, "cur": null}),
+        );
+        save_state_file(p, &offers).expect("save ok");
+        assert!(file.exists(), "the file exists after a successful save");
+        // versioned, human-readable shape: {"version": 1, "offers": {...}}
+        let text = std::fs::read_to_string(&file).expect("read file");
+        let v: Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(v["version"], json!(1));
+        assert_eq!(v["offers"], json!(offers));
+        // every entry round-trips through load_state_file
+        let loaded = load_state_file(p).expect("load ok");
+        assert_eq!(loaded.len(), offers.len());
+        for (k, val) in &offers {
+            assert_eq!(loaded.get(k), Some(val), "entry '{}' round-trips", k);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_leaves_no_tmp_after_save_and_overwrite() {
+        let root = unique_temp("state_notmp");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let mut first = Map::new();
+        first.insert("1".to_string(), json!({"p": 1, "u": "", "t": "", "seen": 1, "cur": null}));
+        save_state_file(p, &first).expect("first save");
+        assert!(
+            tmp_files_in(&root).is_empty(),
+            "no .tmp left after the first save: {:?}",
+            tmp_files_in(&root)
+        );
+        let mut second = Map::new();
+        second.insert("2".to_string(), json!({"p": 2, "u": "", "t": "", "seen": 2, "cur": null}));
+        save_state_file(p, &second).expect("overwrite save");
+        assert!(
+            tmp_files_in(&root).is_empty(),
+            "no .tmp left after the overwrite save: {:?}",
+            tmp_files_in(&root)
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_overwrite_replaces_instead_of_merging() {
+        let root = unique_temp("state_overwrite");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let mut first = Map::new();
+        first.insert("old-1".to_string(), json!({"p": 1, "u": "", "t": "", "seen": 1, "cur": null}));
+        first.insert("old-2".to_string(), json!({"p": 2, "u": "", "t": "", "seen": 2, "cur": null}));
+        save_state_file(p, &first).expect("first save");
+        let mut second = Map::new();
+        second.insert("new-1".to_string(), json!({"p": 10, "u": "", "t": "", "seen": 10, "cur": null}));
+        save_state_file(p, &second).expect("second save");
+        // rename() replaces the target: only the second state survives
+        let loaded = load_state_file(p).expect("load ok");
+        assert_eq!(loaded, second, "the file holds exactly the second save's state");
+        assert!(!loaded.contains_key("old-1"), "first-save entry old-1 is gone");
+        assert!(!loaded.contains_key("old-2"), "first-save entry old-2 is gone");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_creates_missing_parent_directories() {
+        let root = unique_temp("state_parents");
+        assert!(!root.exists(), "unique_temp does not create anything");
+        let file = root.join("a").join("b").join("c").join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let mut offers = Map::new();
+        offers.insert("1".to_string(), json!({"p": 5, "u": "", "t": "", "seen": 1, "cur": null}));
+        save_state_file(p, &offers).expect("save creates missing parents");
+        assert!(file.is_file(), "the file lands at the requested path");
+        let loaded = load_state_file(p).expect("load ok");
+        assert_eq!(loaded, offers);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_preserves_utf8_titles_emoji_and_quotes() {
+        let root = unique_temp("state_utf8");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let mut offers = Map::new();
+        offers.insert(
+            "ukr-1".to_string(),
+            json!({"p": 1234, "u": "https://www.olx.ua/d/uk/obyavlenie/ukr.html", "t": "Смартфон Google Pixel 9 \"Pro\" 🇺🇦", "seen": 1700000000, "cur": "UAH"}),
+        );
+        offers.insert(
+            "emoji-2".to_string(),
+            json!({"p": 999, "u": "", "t": "🔥 Лайка \"м'ясо\" 🔥", "seen": 1700000001, "cur": "UAH"}),
+        );
+        save_state_file(p, &offers).expect("save ok");
+        let loaded = load_state_file(p).expect("load ok");
+        assert_eq!(loaded, offers, "Ukrainian titles, emoji and quotes round-trip unchanged");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_empty_offers_map_roundtrips() {
+        let root = unique_temp("state_empty");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let offers = Map::new();
+        save_state_file(p, &offers).expect("saving an empty map is ok");
+        let text = std::fs::read_to_string(&file).expect("read file");
+        let v: Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(v, json!({"version": 1, "offers": {}}));
+        let loaded = load_state_file(p).expect("load ok");
+        assert!(loaded.is_empty(), "empty offers load back as an empty map");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_target_is_existing_directory_errors_and_cleans_tmp() {
+        let root = unique_temp("state_dir_target");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let dir = root.join("state.json");
+        std::fs::create_dir(&dir).expect("create a directory at the target path");
+        let p = dir.to_str().expect("utf-8 path");
+        let mut offers = Map::new();
+        offers.insert("1".to_string(), json!({"p": 1, "u": "", "t": "", "seen": 1, "cur": null}));
+        let err = save_state_file(p, &offers)
+            .expect_err("renaming a file over a directory must fail, never panic");
+        assert!(err.contains(p), "the error mentions the target path: {}", err);
+        // the temp file was cleaned up: no leftovers in the directory
+        let strays = tmp_files_in(&root);
+        assert!(strays.is_empty(), "no .tmp leftovers: {:?}", strays);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_parent_chain_through_regular_file_errors() {
+        let root = unique_temp("state_file_in_chain");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let blocker = root.join("afile");
+        std::fs::write(&blocker, "not a directory").expect("write blocker file");
+        let file = blocker.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let mut offers = Map::new();
+        offers.insert("1".to_string(), json!({"p": 1, "u": "", "t": "", "seen": 1, "cur": null}));
+        let err = save_state_file(p, &offers)
+            .expect_err("create_dir_all through a regular file must fail, never panic");
+        assert!(err.contains("afile"), "the error mentions the blocking path: {}", err);
+        assert!(!file.exists(), "nothing was written under the blocking file");
+        let strays = tmp_files_in(&root);
+        assert!(strays.is_empty(), "no .tmp leftovers: {:?}", strays);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_state_file_bulk_1000_entries_roundtrip() {
+        let root = unique_temp("state_bulk");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("state.json");
+        let p = file.to_str().expect("utf-8 path");
+        let mut offers = Map::new();
+        for i in 0..1000u32 {
+            offers.insert(
+                format!("bulk-{}", i),
+                json!({"p": i, "u": format!("https://www.olx.ua/bulk-{}.html", i), "t": format!("Offer {}", i), "seen": 1700000000 + i, "cur": "UAH"}),
+            );
+        }
+        save_state_file(p, &offers).expect("bulk save ok");
+        let loaded = load_state_file(p).expect("bulk load ok");
+        assert_eq!(loaded.len(), 1000, "all 1000 keys survive");
+        for i in 0..1000u32 {
+            assert!(loaded.contains_key(&format!("bulk-{}", i)), "key bulk-{} is kept", i);
+        }
+        assert_eq!(loaded, offers, "values round-trip unchanged");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn panic_error_response_extracts_id_and_skips_notifications() {
+        let line = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"olx_search"}}"#;
+        let resp = panic_error_response(line).expect("request gets a response");
+        let v: Value = serde_json::from_str(&resp).expect("valid JSON");
+        assert_eq!(v["id"], json!(7));
+        assert_eq!(v["error"]["code"], json!(INTERNAL_ERROR));
+        assert!(v["error"]["message"].as_str().unwrap().contains("panic"));
+        // notification (no id) -> no response
+        assert!(panic_error_response(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        )
+        .is_none());
+        // explicit null id -> no response (same rule as handle_line)
+        assert!(panic_error_response(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).is_none());
+        // unparseable line -> no response
+        assert!(panic_error_response("not json at all").is_none());
+    }
+
+    #[test]
+    fn panic_error_response_numeric_id_full_error_shape() {
+        let line = r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"olx_search"}}"#;
+        let resp = panic_error_response(line).expect("numeric id gets a response");
+        let v: Value = serde_json::from_str(&resp).expect("valid JSON");
+        assert_eq!(v["jsonrpc"], json!("2.0"));
+        assert_eq!(v["id"], json!(42), "id preserved verbatim");
+        assert_eq!(v["error"]["code"], json!(INTERNAL_ERROR));
+        assert_eq!(INTERNAL_ERROR, -32603);
+        assert!(v["error"]["message"].as_str().unwrap().contains("panic"));
+        assert!(v.get("result").is_none(), "an error response carries no result");
+    }
+
+    #[test]
+    fn panic_error_response_preserves_string_and_float_ids() {
+        let s = panic_error_response(r#"{"jsonrpc":"2.0","id":"abc-123","method":"ping"}"#)
+            .expect("string id gets a response");
+        let v: Value = serde_json::from_str(&s).expect("valid JSON");
+        assert_eq!(v["id"], json!("abc-123"), "string id preserved verbatim");
+        let f = panic_error_response(r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#)
+            .expect("float id gets a response");
+        let v: Value = serde_json::from_str(&f).expect("valid JSON");
+        assert_eq!(v["id"], json!(1.5), "float id preserved verbatim");
+        assert!(v["id"].is_number());
+    }
+
+    #[test]
+    fn panic_error_response_silent_without_usable_id() {
+        // notification shape: no id at all
+        assert!(panic_error_response(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        )
+        .is_none());
+        // explicit null id (handle_line's has_id rule treats this as a notification)
+        assert!(panic_error_response(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).is_none());
+        // non-JSON line
+        assert!(panic_error_response("not json at all").is_none());
+        // empty line
+        assert!(panic_error_response("").is_none());
+        // whitespace-only line
+        assert!(panic_error_response("   \t  \n  ").is_none());
+    }
+
+    #[test]
+    fn panic_error_response_trims_surrounding_whitespace_and_newlines() {
+        let line = "  \n\t{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\r\n  ";
+        let resp = panic_error_response(line).expect("the trimmed line still parses");
+        let v: Value = serde_json::from_str(&resp).expect("valid JSON");
+        assert_eq!(v["id"], json!(9));
+        assert_eq!(v["error"]["code"], json!(INTERNAL_ERROR));
+    }
+
+    #[test]
+    fn panic_error_response_id_parity_with_handle_line() {
+        // handle_line answers any present non-null id; panic_error_response
+        // must mirror that rule exactly on the same input ("ping" keeps both
+        // offline).
+        let lines = [
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":"s","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1.25,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[1,2],"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":{"k":1},"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":"ping"}"#,
+        ];
+        for line in lines {
+            let via_handle = handle_line(line);
+            let via_panic = panic_error_response(line);
+            assert_eq!(
+                via_handle.is_some(),
+                via_panic.is_some(),
+                "response/no-response parity for line: {}",
+                line
+            );
+            if let (Some(h), Some(p)) = (via_handle, via_panic) {
+                let hv: Value = serde_json::from_str(&h).expect("handle_line JSON");
+                let pv: Value = serde_json::from_str(&p).expect("panic_error JSON");
+                assert_eq!(hv["id"], pv["id"], "id preserved verbatim on both paths: {}", line);
+            }
+        }
+        // non-standard id `true`: both paths answer and keep the bool verbatim
+        let pe = panic_error_response(r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#)
+            .expect("a bool id is answered");
+        let pv: Value = serde_json::from_str(&pe).expect("valid JSON");
+        assert_eq!(pv["id"], json!(true));
     }
 
     #[test]

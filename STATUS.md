@@ -1,6 +1,31 @@
 # olx_agent_tool — статус
 
-Оновлено: 2026-12-26
+Оновлено: 2026-12-30
+
+## Доопрацювання 2026-12-30 (надійність сервера + CI)
+
+- **Атомарний запис стану:** `save_state_file` (`rust_mcp/src/rpc.rs`) пише
+  через `<path>.<pid>.tmp` + `rename` поверх цільового файлу — краш під час
+  запису більше не псує існуючий `state_file` (нові тести: атомарність і
+  відсутність tmp-сміття).
+- **Стійкість до panic:** `panic = "abort"` прибрано з release-профілю;
+  `main.rs` обгортає `handle_line` у `catch_unwind` — panic у запиті тепер
+  повертає `INTERNAL_ERROR` (нова функція `rpc::panic_error_response`), сервер
+  продовжує роботу; діагностика лишається у stderr.
+- **Lenient marked sections (Python):** `_CleanHTMLParser.parse_marked_section`
+  override — stdlib кидає AssertionError на невідомі status keywords
+  (`<![foo[...]]>`), тож fuzz-корпус падав; тепер секція толерується і
+  паралсюється далі (3 регресійні тести + 13 probe-тестів у
+  `test_web_agent_tool_fixes.py`).
+- **CI:** `.github/workflows/ci.yml` — `cargo test --locked` + `pytest -q`
+  на кожен push/PR (`dev`, `main`).
+- Тести: Rust 164 → **181** (+2 на атомарність/panic-відповідь, +14 probe-тестів
+  у `rpc.rs`, +1 інтеграційний stdio-лооп `rust_mcp/tests/server_loop.rs`);
+  Python 749 → **766** (+3 регресії marked sections, +13 probe-тестів →
+  14 items з параметризацією). README та `rust_mcp/README.md` оновлено під
+  нові числа. Обидва сьюти прогнані локально: 181 passed / 766 passed,
+  0 failed; product-код під час написання probe-тестів не змінювався — усі
+  специфіковані поведінки вже трималися.
 
 ## Де зупинились
 Rust MCP-сервер `olx-mcp` **0.2.0** у `rust_mcp/` (на гілці `dev`, `98f4a3c`; розробка —

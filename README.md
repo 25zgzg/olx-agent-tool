@@ -4,8 +4,8 @@
 
 **An agent-ready OLX.ua toolkit. The product is `olx-mcp`: a low-memory Rust MCP server exposing five OLX tools over stdio. The Python CLIs stay in the repo as the reference implementation / prototype, and the `olx-marketplace` skill teaches an agent how to drive the server.**
 
-![Rust tests](https://img.shields.io/badge/rust%20tests-164%20passed-orange?logo=rust&logoColor=white)
-![Python tests](https://img.shields.io/badge/python%20tests-749%20passed-2ea043?logo=python&logoColor=white)
+![Rust tests](https://img.shields.io/badge/rust%20tests-181%20passed-orange?logo=rust&logoColor=white)
+![Python tests](https://img.shields.io/badge/python%20tests-766%20passed-2ea043?logo=python&logoColor=white)
 ![Version](https://img.shields.io/badge/version-0.2.0-blue)
 ![Offline](https://img.shields.io/badge/test%20suite-offline%20%C2%B7%20no%20network-1f6feb)
 ![Status](https://img.shields.io/badge/status-active-brightgreen)
@@ -18,12 +18,12 @@
 protocol `2024-11-05`) exposing five tools for searching and analyzing listings on olx.ua.
 It talks to the public OLX search API (`https://www.olx.ua/api/v1/offers`) with an HTML
 fallback chain when the API blocks (403/bot detection). The release binary is ~2 MB,
-has no runtime dependencies, runs with a low RSS, and is covered by 164 offline tests.
+has no runtime dependencies, runs with a low RSS, and is covered by 181 offline tests.
 
 The Python tools in the repo root are the **reference implementation and prototype layer**:
 they are where every feature was first explored and where behaviour is verified, and the
 Rust server was ported to reach parity with them (the full Python suite is kept and still
-passes — 749 tests). They are not the production runtime, but they remain the executable
+passes — 766 tests). They are not the production runtime, but they remain the executable
 specification of the tool behaviour.
 
 The `olx-marketplace` skill (`skill/olx-marketplace/SKILL.md`) accompanies the MCP server:
@@ -35,11 +35,11 @@ the server and the skill.
 
 ```
 rust_mcp/            ← PRODUCT / runtime: Rust MCP server (binary `olx-mcp`,
-                         stdio JSON-RPC 2.0, 5 tools, 164 offline tests)
+                         stdio JSON-RPC 2.0, 5 tools, 181 offline tests)
 skill/               ← agent instructions: opencode skill `olx-marketplace`
 web_agent_tool.py    ← reference / prototype: general-purpose web & OLX parser CLI
 olx_agent_tool.py    ← reference / prototype: GPU-focused OLX watcher CLI
-tests/               ← extra Python suite + HTML fixtures (part of the 749 tests)
+tests/               ← extra Python suite + HTML fixtures (part of the 766 tests)
 ```
 
 - **Rust MCP server** — the only thing an agent needs at runtime: one binary, no interpreter,
@@ -152,10 +152,10 @@ Both suites run **offline** (no DNS, no external network; HTTP is mocked or serv
 local fixture).
 
 ```bash
-# Rust MCP server — 164 passed
+# Rust MCP server — 181 passed
 cd rust_mcp && cargo test            # or: cargo test --offline
 
-# Python reference tools — 749 passed (repo root)
+# Python reference tools — 766 passed (repo root)
 pytest -q
 ```
 

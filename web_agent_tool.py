@@ -74,6 +74,12 @@ BOT_CHALLENGE_RE = re.compile(
 # consulted together with error statuses 403/429/503 (and with strong signatures for 403);
 # `cf-mitigated: challenge` blocks on its own, on any status.
 CAPTCHA_HINT_RE = re.compile(r"captcha", re.IGNORECASE)
+# Mirrors of CPython _markupbase's private marked-section terminators
+# (`]\s*]\s*>` and `]\s*>`), used by the lenient parse_marked_section
+# override below: the stdlib raises AssertionError on unknown status
+# keywords such as `<![foo[...]]>`, which must not escape parse_html.
+_MARKED_SECTION_CLOSE = re.compile(r"]\s*]\s*>")
+_MS_MARKED_SECTION_CLOSE = re.compile(r"]\s*>")
 INJECTION_HINT_RE = re.compile(
     r"(ignore (?:all )?previous instructions|system prompt|you are now|forget your instructions)",
     re.IGNORECASE,
@@ -573,6 +579,37 @@ class _CleanHTMLParser(HTMLParser):
         self.json_ld: list[Any] = []
         self._current_table: list[list[str]] = []
         self._current_row: list[str] = []
+
+    def parse_marked_section(self, i: int, report: int = 1) -> int:
+        """Lenient marked-section parser (fuzz hardening).
+
+        CPython's ``ParserBase.parse_marked_section`` raises AssertionError
+        on unknown status keywords (e.g. ``<![foo[...]]>``). The contract of
+        ``parse_html`` is "never raises", so unknown keywords are tolerated:
+        the section is skipped to the next ``]]>`` terminator (``]>`` for the
+        MS Office if/else/endif family), exactly like the stdlib's known
+        families, and an unterminated section keeps the stdlib's ``-1``
+        (wait-for-more-data) semantics instead of raising.
+        """
+        rawdata = self.rawdata
+        assert rawdata[i:i + 3] == "<![", "unexpected call to parse_marked_section()"
+        try:
+            sect_name, j = self._scan_name(i + 3, i)
+            if j < 0:
+                return -1  # incomplete name; wait for more data (stdlib semantics)
+        except AssertionError:
+            # _scan_name raises on a malformed name token (e.g. `<![!`);
+            # tolerate it and handle the section as an unknown keyword.
+            sect_name = None
+        if sect_name in {"if", "else", "endif"}:
+            match = _MS_MARKED_SECTION_CLOSE.search(rawdata, i + 3)
+        else:
+            match = _MARKED_SECTION_CLOSE.search(rawdata, i + 3)
+        if match is None:
+            return -1  # unterminated section: stdlib semantics, no exception
+        if report:
+            self.unknown_decl(rawdata[i + 3:match.start()])
+        return match.end()
 
     def _is_skipped(self) -> bool:
         return any(s for _, s in self.stack)

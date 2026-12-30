@@ -7,6 +7,8 @@
 
 Залежності: conftest (OLXRouter, run_cli, parse_json_output, MODULE_NAME, SEARCH_CMD).
 """
+import json
+
 import pytest
 
 from conftest import (
@@ -304,3 +306,170 @@ def test_tsv_compact_after_code_column(tool):
     rc, out, _ = run_cli(tool, [SEARCH_CMD, "tesla"], http_side_effect=router)
     assert rc == 0
     assert len(out) < 4000, f"TSV задовгий після code+cleanup: {len(out)} символів"
+
+
+# ---------------------------------------------------------------------
+# Regression (fuzz corpus, 2026-12-30): CPython's parse_marked_section
+# raises AssertionError on unknown status keywords (e.g. <![foo[...]]>);
+# _CleanHTMLParser must tolerate them without breaking the parse.
+# ---------------------------------------------------------------------
+
+def test_marked_section_unknown_keyword_tolerated(tool):
+    doc = tool.parse_html("<p>before</p><![foo[ignored]]><p>after</p>", base_url="")
+    assert "before" in doc["text"]
+    assert "after" in doc["text"]
+
+
+def test_marked_section_unterminated_does_not_raise(tool):
+    doc = tool.parse_html("<p>x</p><![unterminated", base_url="")
+    assert "x" in doc["text"]
+
+
+def test_marked_section_known_families_unchanged(tool):
+    # cdata-style sections stay invisible in the text, like the stdlib
+    doc = tool.parse_html("<p>a</p><![CDATA[raw]]><p>b</p>", base_url="")
+    assert "a" in doc["text"]
+    assert "b" in doc["text"]
+    assert "raw" not in doc["text"]
+
+
+def test_marked_section_unknown_keyword_no_leak(tool):
+    doc = tool.parse_html("<p>before</p><![foo[ignored]]><p>after</p>", base_url="")
+    assert "before" in doc["text"]
+    assert "after" in doc["text"]
+    assert "foo" not in doc["text"], "section name leaked into text"
+    assert "ignored" not in doc["text"], "section payload leaked into text"
+
+
+def test_marked_section_unterminated_unknown_keyword(tool):
+    # unterminated section: stdlib keeps the raw tail as data at EOF, but
+    # nothing may raise and the preceding paragraph must survive
+    doc = tool.parse_html("<p>x</p><![unterminated", base_url="")
+    assert "x" in doc["text"]
+
+
+def test_marked_section_incomplete_name_at_eof(tool):
+    # feed() and close() must both survive a section name that never completes
+    parser = tool._CleanHTMLParser(base_url="")
+    parser.feed("<p>y</p><![partial")
+    parser.close()
+    doc = parser.finalize()
+    assert "y" in doc["text"]
+
+
+@pytest.mark.parametrize(
+    "html, kept, leaked",
+    [
+        ("<p>z</p><![!bad]]><p>end</p>", ["z", "end"], ["bad"]),
+        ("<p>z2</p><![ 1]]><p>end2</p>", ["z2", "end2"], ["1"]),
+    ],
+)
+def test_marked_section_malformed_name_tokens(tool, html, kept, leaked):
+    # stdlib _scan_name raises AssertionError on these tokens; the override
+    # tolerates them and skips the section like an unknown keyword.
+    doc = tool.parse_html(html, base_url="")
+    for token in kept:
+        assert token in doc["text"], f"{token!r} lost from text"
+    for token in leaked:
+        assert token not in doc["text"], f"marker junk {token!r} leaked into text"
+
+
+def test_marked_section_whitespace_tolerant_terminator(tool):
+    # `] ]>` (space between the brackets) terminates like the stdlib `]\s*]\s*>`
+    doc = tool.parse_html("<p>w</p><![foo[a ] ]><p>v</p>", base_url="")
+    assert "w" in doc["text"]
+    assert "v" in doc["text"]
+    assert "]" not in doc["text"], "section terminator leaked into text"
+
+
+def test_marked_section_ms_office_family(tool):
+    # `<![if x]>` / `<![endif]>` are consumed via the `]\s*>` terminator;
+    # the content between them is ordinary document text (stdlib semantics).
+    doc = tool.parse_html("<p>a</p><![if x]>data<![endif]><p>c</p>", base_url="")
+    assert "a" in doc["text"]
+    assert "data" in doc["text"], "MS Office section content must stay as text"
+    assert "c" in doc["text"]
+    assert "if x" not in doc["text"], "MS marker leaked into text"
+    assert "endif" not in doc["text"], "MS marker leaked into text"
+
+
+def test_marked_section_known_families_skip_raw(tool):
+    for fam in ("cdata", "ignore", "temp", "include", "rcdata"):
+        doc = tool.parse_html(f"<p>k</p><![{fam}[raw]]><p>l</p>", base_url="")
+        assert "k" in doc["text"], fam
+        assert "l" in doc["text"], fam
+        assert "raw" not in doc["text"], f"{fam} payload leaked into text"
+
+
+def test_marked_section_report_zero_skips_unknown_decl(tool):
+    class CountingParser(tool._CleanHTMLParser):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.unknown_calls: list[str] = []
+
+        def unknown_decl(self, data):
+            self.unknown_calls.append(data)
+
+    raw = "<p>x</p><![foo[raw]]><p>y</p>"
+    i = raw.find("<![")
+    end = raw.find("]]>") + 3  # index just after the terminator
+
+    quiet = CountingParser(base_url="")
+    quiet.rawdata = raw  # white-box: the section is still unconsumed
+    assert quiet.parse_marked_section(i, report=0) == end
+    assert quiet.unknown_calls == [], "report=0 must not call unknown_decl"
+
+    loud = CountingParser(base_url="")
+    loud.rawdata = raw
+    assert loud.parse_marked_section(loud.rawdata.find("<![", ), report=1) == end
+    assert loud.unknown_calls == ["foo[raw"], "report=1 reports the section head"
+
+
+def test_marked_section_incremental_feed_across_chunks(tool):
+    parser = tool._CleanHTMLParser(base_url="")
+    parser.feed("<p>inc</p><![fo")   # name incomplete -> parser waits for more data
+    parser.feed("o[x]]><p>tail</p>") # the section now completes and is skipped
+    parser.close()
+    doc = parser.finalize()
+    assert "inc" in doc["text"]
+    assert "tail" in doc["text"]
+    assert "foo" not in doc["text"], "section name leaked across the chunk boundary"
+    assert "x]]" not in doc["text"], "section payload leaked across the chunk boundary"
+
+
+def test_marked_section_adjacent_sections(tool):
+    doc = tool.parse_html("<p>m</p><![a]]><![b]]><p>n</p>", base_url="")
+    assert "m" in doc["text"]
+    assert "n" in doc["text"]
+    assert "]]" not in doc["text"], "adjacent section terminators leaked into text"
+
+
+def test_marked_section_charrefs_around_section(tool):
+    doc = tool.parse_html("<p>a&amp;b</p><![foo[x]]><p>c</p>", base_url="")
+    assert "a&b" in doc["text"], "charref conversion must survive marked sections"
+    assert "foo" not in doc["text"]
+
+
+def test_parse_olx_html_detail_with_marked_sections(tool):
+    html = (
+        "<html><head><title>Pixel</title></head><body>"
+        "<![CDATA[cdata secret payload]]>"
+        '<a href="https://www.olx.ua/d/uk/obyavlenie/promoted-pixel-ID11UZjS.html?search_reason=search|promoted">Promoted pixel</a>'
+        "<![foo[ignored section]]>"
+        "<p>Опис товару &#8212; стан відмінний</p>"
+        "</body></html>"
+    )
+    url = "https://www.olx.ua/d/uk/obyavlenie/promoted-pixel-ID11UZjS.html"
+    out = tool.parse_olx_html_detail(html, url, max_desc_chars=100)
+    assert isinstance(out, dict)
+    assert out.get("code") == "ID11UZjS"
+    assert "cdata secret payload" not in json.dumps(out, ensure_ascii=False), \
+        "CDATA payload leaked into the detail fields"
+
+
+def test_marked_section_doc_serializable_and_injection_check(tool):
+    doc = tool.parse_html("<p>hello world</p><![foo[x]]>", base_url="")
+    assert isinstance(json.dumps(doc), str)  # output contract: JSON-serializable
+    hits = tool.detect_prompt_injection(doc)
+    assert isinstance(hits, list)
+    assert hits == [], "a clean doc must not trip the injection detector"

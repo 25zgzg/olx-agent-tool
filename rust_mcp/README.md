@@ -4,7 +4,7 @@ A stdio JSON-RPC 2.0 server (MCP protocol `2024-11-05`, server version **0.2.0**
 
 - **Binary:** `target/release/olx-mcp` (~2.1 MB, stripped)
 - **Deps:** `ureq` 2 (json), `serde_json`, `url`, `urlencoding` — unchanged from 0.1.x, nothing added
-- **Release profile:** `strip = true`, `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`
+- **Release profile:** `strip = true`, `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "unwind"` — `main.rs` wraps `handle_line` in `catch_unwind`, so a panic becomes an `INTERNAL_ERROR` response (`rpc::panic_error_response`) instead of killing the server; diagnostics still go to stderr
 - **No runtime installs, no shelling out, no code eval.** Diagnostics go to stderr only; stdout carries JSON-RPC lines exclusively.
 
 ## Build
@@ -172,7 +172,7 @@ Returns `{query, scanned, facets: [{cat_id, count, sample}]}` — `sample` is th
 ## Tests
 
 ```bash
-cargo test --offline   # 164 passed, 0 failed
+cargo test --offline   # 181 passed, 0 failed
 ```
 
 All tests use inline fixtures and call the pure parsing/validation functions only — no network access (host validation is tested without DNS resolution). Fixture names and coverage live in `src/olx_tests.rs` plus inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`, `src/fetch.rs`.
