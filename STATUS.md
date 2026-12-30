@@ -27,6 +27,27 @@
   0 failed; product-код під час написання probe-тестів не змінювався — усі
   специфіковані поведінки вже трималися.
 
+## Доопрацювання 2026-12-30 (2): productивність і стійкість до rate-limit
+
+- **Паралельний `olx_details_batch`** (`rust_mcp/src/rpc.rs`): новий `par_map`
+  на `std::thread::scope` (по воркеру на цілю, результати суворо в input-
+  порядку, panic воркера прокидається через `catch_unwind` у `main.rs`);
+  усі цілі парсяться уперед, невалідні дають per-item `INVALID_INPUT` без
+  мережі. Batch із 10 оферів тепер ≈ час найдовшого запиту, а не їх суми.
+- **`Retry-After` на 429/5xx** (`rust_mcp/src/fetch.rs`): `retry_after_secs`
+  (цілі секунди, trim, clamp 30s; HTTP-date/дробові/overflow → None) і
+  `retry_delay_ms(attempt, retry_after)` = max(лінійний 0.4→3.0s, серверний).
+- **Кеш `ureq::Agent`** (`rust_mcp/src/fetch.rs`): `agent_for(timeout)` —
+  один агент (і пул з'єднань) на таймаут, стійкий до poison; TLS-handshake
+  більше не робиться на кожен запит у живому сервері.
+- Тести: Rust 181 → **209** (+11 базових par_map/retry/agent-тестів та
+  +17 probe-тестів: exactly-once counter, вкладені scopes, `Arc<Mutex>`
+  collect, unicode-цифри/NBSP, `i32::MAX` без overflow, concurrent
+  `agent_for` через Barrier, stdio-інтеграція batch-порядку). Python без
+  змін: **766**. Обидва сьюти прогнані локально: 209 / 766 passed,
+  0 failed; product-код під час probe-раунду не змінювався. Описи тулів
+  «sequential → parallel» оновлені в schema та README (root і rust_mcp).
+
 ## Де зупинились
 Rust MCP-сервер `olx-mcp` **0.2.0** у `rust_mcp/` (на гілці `dev`, `98f4a3c`; розробка —
 `feature/local-qwen-rust-mcp`, `45fae67`): усі 17 пунктів ТЗ закрито (5 тулів: `olx_search`,

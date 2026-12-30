@@ -148,7 +148,7 @@ Fetch strategy and `status` values (`active`, `removed`, `not_found`):
 
 ### `olx_details_batch`
 
-Fetch details for 1..10 targets (offer ids or olx listing URLs) in one call, **sequentially**. Arguments are validated up front; per-target failures are reported inside `results` without stopping the loop.
+Fetch details for 1..10 targets (offer ids or olx listing URLs) in one call, **in parallel** (one scoped thread per target; `results` keep the input order). Arguments are validated up front; per-target failures are reported inside `results` without stopping the batch.
 
 | Argument | Type | Range | Default | Notes |
 |---|---|---|---|---|
@@ -172,7 +172,7 @@ Returns `{query, scanned, facets: [{cat_id, count, sample}]}` — `sample` is th
 ## Tests
 
 ```bash
-cargo test --offline   # 181 passed, 0 failed
+cargo test --offline   # 209 passed, 0 failed
 ```
 
 All tests use inline fixtures and call the pure parsing/validation functions only — no network access (host validation is tested without DNS resolution). Fixture names and coverage live in `src/olx_tests.rs` plus inline `#[cfg(test)]` modules in `src/html.rs`, `src/urls.rs`, `src/rpc.rs`, `src/fetch.rs`.

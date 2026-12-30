@@ -5,10 +5,14 @@
 // redirects(0)) so every hop passes the SSRF gate: http/https scheme only, olx.ua / *.olx.ua
 // allowlist, no embedded credentials, and no private/loopback/link-local/multicast/
 // unspecified/CGNAT/IPv4-mapped IPs (checked after DNS resolution for hostnames).
+// Retries honor the server's Retry-After header (integer seconds, capped), and
+// ureq agents are cached per timeout so TCP/TLS connections are reused across
+// requests instead of handshaking a fresh connection for every fetch.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -91,10 +95,33 @@ fn bot_blocked_in_sample(sample: &str) -> bool {
     BOT_CHALLENGE_TOKENS.iter().any(|t| lower.contains(t))
 }
 
-fn retry_delay_ms(attempt: i32) -> Duration {
-    // time.sleep(min(0.4 * (attempt + 1), 3.0))
-    let d = 0.4 * (attempt as f64 + 1.0);
-    Duration::from_secs_f64(d.min(3.0))
+// Upper bound (seconds) for a server-provided Retry-After: a misbehaving or
+// malicious server cannot stall the retry loop for longer than this.
+const RETRY_AFTER_MAX_SECS: u64 = 30;
+
+/// Parse a Retry-After header value. Only the integer-seconds form is
+/// supported (the HTTP-date form gives None); values are clamped to
+/// RETRY_AFTER_MAX_SECS. Missing, empty, non-numeric, negative and overflowed
+/// values give None.
+fn retry_after_secs(header: Option<&str>) -> Option<u64> {
+    let v = header?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let secs: u64 = v.parse().ok()?;
+    Some(secs.min(RETRY_AFTER_MAX_SECS))
+}
+
+fn retry_delay_ms(attempt: i32, retry_after: Option<u64>) -> Duration {
+    // Linear backoff, unchanged from the Python port:
+    // time.sleep(min(0.4 * (attempt + 1), 3.0)), clamped at 0 for safety.
+    let linear = Duration::from_secs_f64((0.4 * (attempt as f64 + 1.0)).clamp(0.0, 3.0));
+    match retry_after {
+        // A server-specified wait wins when it is longer than the linear
+        // backoff; otherwise the linear schedule applies.
+        Some(secs) => linear.max(Duration::from_secs(secs)),
+        None => linear,
+    }
 }
 
 fn make_agent(timeout_secs: u64) -> ureq::Agent {
@@ -104,6 +131,32 @@ fn make_agent(timeout_secs: u64) -> ureq::Agent {
         .redirects(0) // redirects are followed manually (see redirect_hop) so each hop
                       // can pass the SSRF validation
         .build()
+}
+
+// Shared agents: the server process is long-lived, so keep one ureq::Agent
+// (and its connection pool) per distinct timeout_secs instead of handshaking
+// a new TLS connection for every request. ureq::Agent shares its config and
+// state through Arc internally, so every handle from this cache hits the same
+// pool. The mutex poison is intentionally recovered (into_inner): a panicking
+// request must not disable HTTP for the rest of the server's life.
+fn agent_cache() -> &'static Mutex<HashMap<u64, Arc<ureq::Agent>>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<ureq::Agent>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Agent for `timeout_secs`, cached per timeout value (see agent_cache).
+fn agent_for(timeout_secs: u64) -> Arc<ureq::Agent> {
+    let mut cache = agent_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(timeout_secs)
+        .or_insert_with(|| Arc::new(make_agent(timeout_secs)))
+        .clone()
+}
+
+/// Number of distinct cached agents (test hook for the cache behaviour).
+#[cfg(test)]
+fn cached_agent_count() -> usize {
+    agent_cache().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +361,7 @@ pub fn fetch_url(url: &str, timeout_secs: u64, retries: i32, max_bytes: usize) -
     }
     let clean_url = validate_url(url)?;
     let retries = retries.max(0) as i32;
-    let agent = make_agent(timeout_secs);
+    let agent = agent_for(timeout_secs);
     let mut last_err: Option<FetchError> = None;
     'attempt: for attempt in 0..=retries {
         let t0 = Instant::now();
@@ -371,7 +424,8 @@ pub fn fetch_url(url: &str, timeout_secs: u64, retries: i32, max_bytes: usize) -
                 Err(ureq::Error::Status(code, resp)) => {
                     last_err = Some(FetchError::new("HTTP_ERROR", format!("HTTP {} at {}", code, url), Some(code)));
                     if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < retries {
-                        std::thread::sleep(retry_delay_ms(attempt));
+                        let retry_after = retry_after_secs(resp.header("Retry-After"));
+                        std::thread::sleep(retry_delay_ms(attempt, retry_after));
                         continue 'attempt;
                     }
                     // read up to 2048 bytes of the error body for bot detection
@@ -400,7 +454,7 @@ pub fn fetch_url(url: &str, timeout_secs: u64, retries: i32, max_bytes: usize) -
                     // Transport error (connect/read/timeout/cert)
                     last_err = Some(FetchError::new("NETWORK_ERROR", format!("Request failed for {}: {}", url, e), None));
                     if attempt < retries {
-                        std::thread::sleep(retry_delay_ms(attempt));
+                        std::thread::sleep(retry_delay_ms(attempt, None));
                         continue 'attempt;
                     }
                     return Err(last_err.unwrap());
@@ -533,5 +587,172 @@ mod tests {
         // protocol-relative Location inherits the scheme (fresh path: /y is already visited)
         assert_eq!(redirect_hop("https://www.olx.ua/x", "//www.olx.ua/prec", 0, 302, &mut visited, &validate_no_dns).unwrap(),
                    "https://www.olx.ua/prec");
+    }
+
+    #[test]
+    fn retry_after_parses_integer_seconds_and_clamps() {
+        assert_eq!(retry_after_secs(None), None);
+        assert_eq!(retry_after_secs(Some("5")), Some(5));
+        assert_eq!(retry_after_secs(Some(" 7 ")), Some(7));
+        assert_eq!(retry_after_secs(Some("0")), Some(0));
+        assert_eq!(retry_after_secs(Some("007")), Some(7));
+        assert_eq!(retry_after_secs(Some("30")), Some(30));
+        assert_eq!(retry_after_secs(Some("31")), Some(30)); // clamped
+        assert_eq!(retry_after_secs(Some("99999")), Some(30)); // clamped
+        assert_eq!(retry_after_secs(Some("99999999999999999999")), None); // overflow -> parse error
+        assert_eq!(retry_after_secs(Some("-3")), None);
+        assert_eq!(retry_after_secs(Some("1.5")), None);
+        // u64::from_str accepts a leading '+': tolerate it like the stdlib does
+        assert_eq!(retry_after_secs(Some("+5")), Some(5));
+        assert_eq!(retry_after_secs(Some("")), None);
+        assert_eq!(retry_after_secs(Some("   ")), None);
+        assert_eq!(retry_after_secs(Some("1 2")), None);
+        // HTTP-date form is not supported -> None
+        assert_eq!(retry_after_secs(Some("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        assert_eq!(retry_after_secs(Some("abc")), None);
+    }
+
+    #[test]
+    fn retry_delay_linear_backoff_unchanged() {
+        assert_eq!(retry_delay_ms(0, None), Duration::from_millis(400));
+        assert_eq!(retry_delay_ms(1, None), Duration::from_millis(800));
+        assert_eq!(retry_delay_ms(6, None), Duration::from_millis(2800));
+        assert_eq!(retry_delay_ms(10, None), Duration::from_secs(3)); // 3.0s cap
+        assert_eq!(retry_delay_ms(1000, None), Duration::from_secs(3)); // cap holds
+        assert_eq!(retry_delay_ms(-5, None), Duration::from_secs(0)); // clamped at 0
+    }
+
+    #[test]
+    fn retry_delay_uses_server_retry_after_when_longer() {
+        assert_eq!(retry_delay_ms(0, Some(5)), Duration::from_secs(5));
+        assert_eq!(retry_delay_ms(2, Some(12)), Duration::from_secs(12));
+        assert_eq!(retry_delay_ms(0, Some(30)), Duration::from_secs(30));
+        // linear backoff wins when the server value is shorter
+        assert_eq!(retry_delay_ms(10, Some(1)), Duration::from_secs(3));
+        assert_eq!(retry_delay_ms(0, Some(0)), Duration::from_millis(400));
+    }
+
+    #[test]
+    fn retry_after_unicode_and_whitespace_edges() {
+        // Arabic-Indic five (U+0665): u64 parsing accepts ASCII digits only.
+        assert_eq!(retry_after_secs(Some("\u{0665}")), None);
+        assert_eq!(retry_after_secs(Some("\u{0665}\u{0665}")), None);
+        // U+00A0 (NBSP) has the White_Space property, so str::trim removes
+        // it and the remaining digits parse normally.
+        assert_eq!(retry_after_secs(Some("5\u{00A0}")), Some(5));
+        assert_eq!(retry_after_secs(Some("\u{00A0}5")), Some(5));
+    }
+
+    #[test]
+    fn retry_after_zero_padding_u64_max_and_negative_zero() {
+        // leading zeros parse like the stdlib does
+        assert_eq!(retry_after_secs(Some("00005")), Some(5));
+        // u64::MAX parses, then clamps to the 30s cap
+        assert_eq!(retry_after_secs(Some("18446744073709551615")), Some(30));
+        // "-0": u64 parsing rejects the minus sign -> parse error -> None
+        assert_eq!(retry_after_secs(Some("-0")), None);
+    }
+
+    #[test]
+    fn retry_delay_i32_max_does_not_overflow() {
+        // 0.4 * (i32::MAX + 1) is plain f64 math (no overflow) and the 3.0s
+        // cap keeps the delay exact.
+        assert_eq!(retry_delay_ms(i32::MAX, None), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn retry_delay_server_wait_and_linear_cap_interaction() {
+        // the full server wait wins over the first linear step
+        assert_eq!(retry_delay_ms(0, Some(30)), Duration::from_secs(30));
+        // linear 0.4*8 = 3.2 -> clamped to 3.0s, which beats the server's 2s
+        assert_eq!(retry_delay_ms(7, Some(2)), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn retry_after_max_secs_constant_is_30() {
+        assert_eq!(RETRY_AFTER_MAX_SECS, 30);
+    }
+
+    #[test]
+    fn agent_for_caches_one_agent_per_timeout() {
+        let a1 = agent_for(15);
+        let a2 = agent_for(15);
+        assert!(Arc::ptr_eq(&a1, &a2), "same timeout must reuse the cached agent");
+        let b = agent_for(20);
+        assert!(!Arc::ptr_eq(&a1, &b), "different timeouts get different agents");
+        // The cache is process-global and tests run in parallel threads, so
+        // only a lower bound is assertable; identity proves reuse.
+        assert!(cached_agent_count() >= 2);
+        let a3 = agent_for(15);
+        assert!(Arc::ptr_eq(&a1, &a3), "cache hit keeps the very same agent");
+    }
+
+    #[test]
+    fn agent_cache_recovers_from_poison() {
+        // Poison the cache mutex from a panicking thread; agent_for must still
+        // work afterwards (into_inner recovery), never deadlock or panic.
+        let _ = std::panic::catch_unwind(|| {
+            let mut c = agent_cache().lock().unwrap();
+            c.insert(999, Arc::new(make_agent(999)));
+            panic!("poison the cache");
+        });
+        let a = agent_for(999);
+        let b = agent_for(999);
+        assert!(Arc::ptr_eq(&a, &b), "poisoned cache still serves the same cached agent");
+        assert!(cached_agent_count() >= 1);
+    }
+
+    #[test]
+    fn agent_for_zero_timeout_is_cached() {
+        // Edge timeout: the cache must treat 0 like any other key.
+        let a1 = agent_for(0);
+        let a2 = agent_for(0);
+        assert!(Arc::ptr_eq(&a1, &a2), "timeout 0 is cached and reused");
+    }
+
+    #[test]
+    fn agent_for_concurrent_same_timeout_shares_one_agent() {
+        // 8 threads race through a barrier into agent_for(42): no deadlock or
+        // panic, and every handle is the very same cached Arc.
+        let collected = Arc::new(Mutex::new(Vec::<Arc<ureq::Agent>>::new()));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let collected = collected.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let a = agent_for(42);
+                    collected.lock().unwrap().push(a);
+                });
+            }
+        });
+        let agents = collected.lock().unwrap();
+        assert_eq!(agents.len(), 8, "every thread got a handle");
+        for a in agents.iter().skip(1) {
+            assert!(Arc::ptr_eq(&agents[0], a), "concurrent agent_for(42) shares one cached agent");
+        }
+    }
+
+    #[test]
+    fn agent_cache_repeated_hit_does_not_grow_for_key() {
+        // Repeated hits on one key must not re-create the agent. The total
+        // count is process-global and other tests insert in parallel, so the
+        // robust check is pointer identity; the count itself can only grow
+        // (entries are never removed, and key 77 is unique to this test, so
+        // the first call must add at least one entry).
+        let before = cached_agent_count();
+        let first = agent_for(77);
+        for _ in 1..5 {
+            let again = agent_for(77);
+            assert!(Arc::ptr_eq(&first, &again), "cache hit keeps the very same agent");
+        }
+        let after = cached_agent_count();
+        assert!(
+            after >= before + 1,
+            "the first call inserted the key-77 entry (before={}, after={})",
+            before,
+            after
+        );
     }
 }
